@@ -21,13 +21,20 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("KEYSTORE_FILE") ?: "bossing-release.jks"
-            val ksFile = file(ksPath)
-            if (ksFile.exists()) {
+            val envPath = System.getenv("KEYSTORE_FILE")
+            val ksFile = when {
+                !envPath.isNullOrBlank() && File(envPath).isAbsolute -> File(envPath)
+                !envPath.isNullOrBlank() && rootProject.file(envPath).exists() -> rootProject.file(envPath)
+                !envPath.isNullOrBlank() && file(envPath).exists() -> file(envPath)
+                rootProject.file("bossing-release.jks").exists() -> rootProject.file("bossing-release.jks")
+                file("bossing-release.jks").exists() -> file("bossing-release.jks")
+                else -> null
+            }
+            if (ksFile != null && ksFile.exists()) {
                 storeFile = ksFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("KEY_PASSWORD") ?: ""
+                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "bossing123"
+                keyAlias = System.getenv("KEY_ALIAS") ?: "bossing"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: "bossing123"
             }
         }
     }
@@ -37,9 +44,9 @@ android {
             optimization {
                 enable = true
             }
-            val ksPath = System.getenv("KEYSTORE_FILE") ?: "bossing-release.jks"
-            if (file(ksPath).exists()) {
-                signingConfig = signingConfigs.getByName("release")
+            val releaseSigning = signingConfigs.getByName("release")
+            if (releaseSigning.storeFile != null && releaseSigning.storeFile!!.exists()) {
+                signingConfig = releaseSigning
             }
         }
     }
