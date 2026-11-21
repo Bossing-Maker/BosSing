@@ -33,11 +33,13 @@ jobs:
         run: chmod +x gradlew
 
       - name: Decode Release Keystore
-        if: env.KEYSTORE_BASE64 != ''
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > app/bossing-release.jks
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > app/bossing-release.jks
+            echo "Keystore decoded successfully. Size: $(wc -c < app/bossing-release.jks) bytes"
+          else
+            echo "::error::KEYSTORE_BASE64 secret is missing in GitHub Secrets!"
+          fi
 
       - name: Build Release APK
         env:
