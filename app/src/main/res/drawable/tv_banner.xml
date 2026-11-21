@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Background Gradient (Dark Charcoal / Midnight Navy) -->
+    <path
+        android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180"
+                android:type="linear">
+                <item android:color="#FF080B12" android:offset="0.0" />
+                <item android:color="#FF131826" android:offset="0.6" />
+                <item android:color="#FF0C101A" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Accent Glow Arc at Top Right -->
+    <path
+        android:pathData="M180,0 C240,0 320,50 320,120 L320,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="320"
+                android:startY="0"
+                android:endX="220"
+                android:endY="80"
+                android:type="linear">
+                <item android:color="#2500BFFF" android:offset="0.0" />
+                <item android:color="#00000000" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bottom Stage Glow Line -->
+    <path
+        android:pathData="M0,176 L320,176 L320,180 L0,180 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="178"
+                android:endX="320"
+                android:endY="178"
+                android:type="linear">
+                <item android:color="#0000BFFF" android:offset="0.0" />
+                <item android:color="#CC00BFFF" android:offset="0.5" />
+                <item android:color="#0000BFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left Decorative Musical Icon / Microphone Visualizer Circle -->
+    <!-- Outer Glow Ring -->
+    <path
+        android:pathData="M64,90 m-34,0 a34,34 0 1,0 68,0 a34,34 0 1,0 -68,0"
+        android:strokeWidth="2.5"
+        android:strokeColor="#5500BFFF"
+        android:fillColor="#1500BFFF" />
+
+    <!-- Inner Core Circle -->
+    <path
+        android:pathData="M64,90 m-26,0 a26,26 0 1,0 52,0 a26,26 0 1,0 -52,0"
+        android:strokeWidth="1.5"
+        android:strokeColor="#9900BFFF"
+        android:fillColor="#2500E676" />
+
+    <!-- Stylized Microphone Center -->
+    <!-- Mic Capsule -->
+    <path
+        android:pathData="M59,77 C59,74.2 61.2,72 64,72 C66.8,72 69,74.2 69,77 L69,87 C69,89.8 66.8,92 64,92 C61.2,92 59,89.8 59,87 Z"
+        android:fillColor="#FFFFFFFF" />
+    <!-- Mic Cradle -->
+    <path
+        android:pathData="M55,83 C55,90 60,95 64,95 C68,95 73,90 73,83"
+        android:strokeWidth="2"
+        android:strokeColor="#FF00BFFF"
+        android:fillColor="#00000000" />
+    <!-- Mic Stand -->
+    <path
+        android:pathData="M64,95 L64,103 M58,103 L70,103"
+        android:strokeWidth="2"
+        android:strokeColor="#FF00BFFF"
+        android:fillColor="#00000000" />
+
+    <!-- Sound Wave Bars (Visualizer Effect) -->
+    <!-- Left Waves -->
+    <path
+        android:pathData="M20,83 L20,97 M14,87 L14,93"
+        android:strokeWidth="2"
+        android:strokeColor="#8800BFFF"
+        android:strokeLineCap="round" />
+    <!-- Right Waves -->
+    <path
+        android:pathData="M108,83 L108,97 M114,87 L114,93"
+        android:strokeWidth="2"
+        android:strokeColor="#8800BFFF"
+        android:strokeLineCap="round" />
+
+    <!-- Primary Brand Badge Text: "BosSing" (Large Stylized Geometric Lettering) -->
+    <!-- B -->
+    <path
+        android:pathData="M130,68 L144,68 C148,68 151,70 151,74 C151,76.5 149.5,78 147,79 C150.5,80 152,82.5 152,86 C152,90.5 148,93 143,93 L130,93 Z M136,73 L136,77 L143,77 C144.5,77 146,76 146,74.5 C146,73 144.5,73 143,73 Z M136,82 L136,88 L143.5,88 C145.5,88 147,87 147,85 C147,83 145.5,82 143.5,82 Z"
+        android:fillColor="#FFFFFFFF" />
+
+    <!-- O -->
+    <path
+        android:pathData="M165,80.5 C165,73 170.5,67.5 178.5,67.5 C186.5,67.5 192,73 192,80.5 C192,88 186.5,93.5 178.5,93.5 C170.5,93.5 165,88 165,80.5 Z M171.5,80.5 C171.5,85 174.5,88.5 178.5,88.5 C182.5,88.5 185.5,85 185.5,80.5 C185.5,76 182.5,72.5 178.5,72.5 C174.5,72.5 171.5,76 171.5,80.5 Z"
+        android:fillColor="#FFFFFFFF" />
+
+    <!-- S -->
+    <path
+        android:pathData="M200,89 L205,89 C205.5,90.5 207,91.5 209.5,91.5 C212,91.5 213.5,90.5 213.5,89 C213.5,87.5 212,86.5 208.5,85.5 C203.5,84 200.5,82 200.5,77.5 C200.5,72 205,68 210.5,68 C216,68 220,71.5 220.5,77 L215,77 C214.5,74.5 213,73 210.5,73 C208.5,73 207,74 207,75.5 C207,77 208.5,77.8 212,78.8 C217,80.2 220,82.5 220,87 C220,93 215,94 209.5,94 C203.5,94 199.5,91 200,89 Z"
+        android:fillColor="#FFFFFFFF" />
+
+    <!-- SING (Vivid Neon Cyan) -->
+    <!-- S -->
+    <path
+        android:pathData="M228,89 L233,89 C233.5,90.5 235,91.5 237.5,91.5 C240,91.5 241.5,90.5 241.5,89 C241.5,87.5 240,86.5 236.5,85.5 C231.5,84 228.5,82 228.5,77.5 C228.5,72 233,68 238.5,68 C244,68 248,71.5 248.5,77 L243,77 C242.5,74.5 241,73 238.5,73 C236.5,73 235,74 235,75.5 C235,77 236.5,77.8 240,78.8 C245,80.2 248,82.5 248,87 C248,93 243,94 237.5,94 C231.5,94 227.5,91 228,89 Z"
+        android:fillColor="#FF00BFFF" />
+
+    <!-- I -->
+    <path
+        android:pathData="M255,68 L261,68 L261,93 L255,93 Z"
+        android:fillColor="#FF00BFFF" />
+
+    <!-- N -->
+    <path
+        android:pathData="M268,68 L274,68 L283,84 L283,68 L289,68 L289,93 L283,93 L274,77 L274,93 L268,93 Z"
+        android:fillColor="#FF00BFFF" />
+
+    <!-- G -->
+    <path
+        android:pathData="M305,79 L311,79 L311,90 C308.5,92.5 304.5,94 300,94 C292,94 286.5,88.5 286.5,80.5 C286.5,72.5 292,67.5 300.5,67.5 C306,67.5 310,70.5 311,75 L305,75 C304,72.5 302,71 299.5,71 C295.5,71 292.5,74.5 292.5,80.5 C292.5,86.5 295.5,90.5 299.5,90.5 C302,90.5 304,89.5 305,88 L305,84 L300,84 L300,79 Z"
+        android:fillColor="#FF00BFFF" />
+
+    <!-- Subtitle: "PRO MIDI KARAOKE PLAYER" (Crisp Warm Gold / Neon Accent) -->
+    <!-- Horizontal Subtitle Glow Line -->
+    <path
+        android:pathData="M130,105 L290,105"
+        android:strokeWidth="1.2"
+        android:strokeColor="#5500BFFF" />
+
+    <path
+        android:pathData="M130,114 L138,114 C140.5,114 142,115.5 142,118 C142,120.5 140.5,122 138,122 L133,122 L133,126 L130,126 Z M133,116.5 L133,119.5 L137.5,119.5 C139,119.5 139.5,119 139.5,118 C139.5,117 139,116.5 137.5,116.5 Z"
+        android:fillColor="#FFFFD54F" />
+
+    <!-- Musical Note Accents at Bottom Right -->
+    <path
+        android:pathData="M298,114 L298,122 C297,121.5 296,121 294.5,121 C292.5,121 291,122.5 291,124.5 C291,126.5 292.5,128 294.5,128 C296.5,128 298,126.5 298,124.5 L298,117 L304,115 L304,120 C303,119.5 302,119 300.5,119 C298.5,119 297,120.5 297,122.5 C297,124.5 298.5,126 300.5,126 C302.5,126 304,124.5 304,122.5 L304,112 Z"
+        android:fillColor="#8800E676" />
+
+</vector>

@@ -1,0 +1,38 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+build/
+**/build/
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Build artifacts
+*.apk
+*.aab
+*.class
+.kotlin/
+app/release/
+desktop/build/
+release/
+
+# Heavy karaoke data files (never bundle into APK / git)
+*shubidx*
+*shubblob*
+*.blob
+*.idx
+*.sf2
+
+# Keystores and private signing keys (never commit to git)
+*.jks
+*.keystore
+*base64*.txt
