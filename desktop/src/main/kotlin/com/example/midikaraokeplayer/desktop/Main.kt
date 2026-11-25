@@ -53,8 +53,10 @@ fun main(args: Array<String>) {
             )
             stageWindow.isVisible = true
             println("🖥️ BosSingKaraokePC Master Videoke Console active.")
+            writeStartupHandshakeSignal()
         } catch (e: Exception) {
             println("Headless or UI initialization warning: ${e.message}")
+            writeStartupHandshakeSignal()
         }
     }
 
@@ -63,4 +65,46 @@ fun main(args: Array<String>) {
         server.stop()
         midiPlayer.close()
     })
+}
+
+fun writeStartupHandshakeSignal() {
+    try {
+        val appDataDir = File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "BosSingKaraokePC")
+        appDataDir.mkdirs()
+
+        val launchGuid = System.getProperty("bossing.launch.guid")?.trim()
+
+        if (!launchGuid.isNullOrBlank()) {
+            val tmpFile = File(appDataDir, "startup_$launchGuid.tmp")
+            val readyFile = File(appDataDir, "startup_$launchGuid.ready")
+
+            tmpFile.writeText("READY $launchGuid ${System.currentTimeMillis()}")
+
+            try {
+                java.nio.file.Files.move(
+                    tmpFile.toPath(),
+                    readyFile.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: Exception) {
+                java.nio.file.Files.move(
+                    tmpFile.toPath(),
+                    readyFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } else {
+            val tmpFile = File(appDataDir, "startup.tmp")
+            val readyFile = File(appDataDir, "startup.ready")
+            tmpFile.writeText("READY ${System.currentTimeMillis()}")
+            try {
+                java.nio.file.Files.move(
+                    tmpFile.toPath(),
+                    readyFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: Exception) {}
+        }
+    } catch (_: Exception) {}
 }

@@ -7,6 +7,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Inflater
 
 /**
@@ -29,6 +30,17 @@ class DesktopBlobSongLibraryRepository(
         private const val MAGIC_HEADER = "SHUB"
         private const val RECORD_SIZE = 116
         const val USER_SONG_START_NUMBER = 800001
+
+        // Precompiled Regex singletons for high-performance sanitization and parsing
+        private val REGEX_LEADING_TRAILING_UNDERSCORES = Regex("^_+|_+$")
+        private val REGEX_ARTIST_UNDERSCORE = Regex("([a-zA-Z0-9])_([a-zA-Z0-9])")
+        private val REGEX_TITLE_PAREN_UNDERSCORE = Regex("_([^_]+)_")
+        private val REGEX_CONTRACTION_UNDERSCORE = Regex("([a-zA-Z])_([a-zA-Z])")
+        private val REGEX_STRAY_SYMBOLS = Regex("[`~^*|\\\\<>]")
+        private val REGEX_MULTIPLE_SPACES = Regex("\\s+")
+
+        private val REGEX_SONG_NUM_PARSER = Regex("""^(\d{1,6})\s*[-_.]?\s*(.+)$""")
+        private val REGEX_HYPHEN_SPLITTER = Regex("""\s*[-–—]\s*""")
     }
 
     data class BlobEntry(
@@ -41,6 +53,8 @@ class DesktopBlobSongLibraryRepository(
 
     private val blobEntries = ArrayList<BlobEntry>(48000)
     private val looseEntries = ArrayList<DesktopSongItem>()
+    private val blobMap = ConcurrentHashMap<Int, BlobEntry>(48000)
+    private val looseMap = ConcurrentHashMap<Int, DesktopSongItem>()
     private var blobFile: File? = null
 
     var activeBosSingDirectory: File? = null
@@ -53,70 +67,108 @@ class DesktopBlobSongLibraryRepository(
         get() = totalSongCount > 0
 
     /**
-     * Finds or creates the primary BosSing root directory on Windows PC (Default: E:\BosSingKaraokePC\Assets or E:\BosSingKaraokePC).
+     * Validates whether a given songs.idx and songs.blob pair represents a valid, non-corrupted song data pack.
+     */
+    fun isValidSongDataPack(idx: File?, blob: File?): Boolean {
+        if (idx == null || blob == null) return false
+        if (!idx.exists() || !blob.exists() || !idx.isFile || !blob.isFile) return false
+        if (idx.length() < 8 || blob.length() == 0L) return false
+
+        try {
+            RandomAccessFile(idx, "r").use { raf ->
+                val magicBytes = ByteArray(4)
+                raf.readFully(magicBytes)
+                val magic = String(magicBytes, StandardCharsets.US_ASCII)
+                if (magic != MAGIC_HEADER) return false
+
+                val firstInt = Integer.reverseBytes(raf.readInt()) // Little-Endian Int
+                val (songCount, headerOffset) = if (firstInt == 1 && idx.length() >= 16) {
+                    Pair(Integer.reverseBytes(raf.readInt()), 16)
+                } else {
+                    Pair(firstInt, 8)
+                }
+
+                if (songCount <= 0) return false
+                val expectedMinIdxSize = headerOffset.toLong() + (songCount.toLong() * RECORD_SIZE.toLong())
+                if (idx.length() < expectedMinIdxSize) return false
+            }
+            return true
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    /**
+     * Finds or creates the primary BosSing root directory on Windows PC with portable priority.
+     * Priority Order:
+     * 1. Explicitly configured custom library directory
+     * 2. %USERPROFILE%\Documents\BosSing\Assets or %USERPROFILE%\Documents\BosSing
+     * 3. <application installation directory>\Assets or <application installation directory>
+     * 4. Legacy directories (E:/BosSingKaraokePC, C:/BosSing, D:/BosSing)
      */
     fun resolveBosSingDirectory(): File {
         if (customLibraryDir != null && customLibraryDir.exists()) {
             activeBosSingDirectory = customLibraryDir
+            ensureFolderStructure(customLibraryDir)
             return customLibraryDir
         }
 
-        val assetsDefault = File("E:/BosSingKaraokePC/Assets")
-        if (assetsDefault.exists()) {
-            activeBosSingDirectory = assetsDefault
-            ensureFolderStructure(assetsDefault)
-            return assetsDefault
-        }
+        val userHome = System.getProperty("user.home") ?: ""
+        val docsBosSingAssets = File(userHome, "Documents/BosSing/Assets")
+        val docsBosSing = File(userHome, "Documents/BosSing")
+        val userHomeBosSing = File(userHome, "BosSing")
 
-        val primaryDefault = File("E:/BosSingKaraokePC")
-        if (primaryDefault.exists()) {
-            activeBosSingDirectory = primaryDefault
-            ensureFolderStructure(primaryDefault)
-            return primaryDefault
-        }
+        val appBaseDir = File(System.getProperty("user.dir") ?: ".")
+        val appAssets = File(appBaseDir, "Assets")
+        val appData = File(appBaseDir, "Data")
 
-        val legacyDefault = File("E:/BosSing")
-        if (legacyDefault.exists()) {
-            activeBosSingDirectory = legacyDefault
-            ensureFolderStructure(legacyDefault)
-            return legacyDefault
-        }
+        val legacyEAssets = File("E:/BosSingKaraokePC/Assets")
+        val legacyE = File("E:/BosSingKaraokePC")
+        val legacyELegacy = File("E:/BosSing")
+        val legacyCAssets = File("C:/BosSing/Assets")
+        val legacyC = File("C:/BosSing")
+        val legacyD = File("D:/BosSing")
 
         val candidates = listOf(
-            assetsDefault,
-            primaryDefault,
-            File("E:/BosSing/Assets"),
-            legacyDefault,
-            File("C:/BosSing/Assets"),
-            File("C:/BosSing"),
-            File("D:/BosSing"),
-            File(System.getProperty("user.home"), "Documents/BosSing"),
-            File(System.getProperty("user.home"), "BosSing"),
-            File(".", "BosSing")
+            // Priority 2: Standard Portable User Documents Locations
+            docsBosSingAssets,
+            docsBosSing,
+            userHomeBosSing,
+            // Priority 3: Application Installation / Working Directory Locations
+            appAssets,
+            appData,
+            appBaseDir,
+            File(appBaseDir, "BosSing"),
+            // Priority 4: Legacy Fallback Locations
+            legacyEAssets,
+            legacyE,
+            legacyELegacy,
+            legacyCAssets,
+            legacyC,
+            legacyD
         )
 
-        // Find existing directory with songs or files
         for (dir in candidates) {
-            if (dir.exists()) {
+            if (dir.exists() && dir.isDirectory) {
                 activeBosSingDirectory = dir
                 ensureFolderStructure(dir)
                 return dir
             }
         }
 
-        // Otherwise create primary at E:\BosSingKaraokePC\Assets
-        val primary = try {
-            if (assetsDefault.mkdirs() || assetsDefault.exists()) assetsDefault
-            else if (primaryDefault.mkdirs() || primaryDefault.exists()) primaryDefault
-            else File("C:/BosSing")
+        // Priority 5: Default Creation Directory if no existing directory found
+        val primaryDefault = try {
+            if (docsBosSingAssets.mkdirs() || docsBosSingAssets.exists()) docsBosSingAssets
+            else if (docsBosSing.mkdirs() || docsBosSing.exists()) docsBosSing
+            else File(appBaseDir, "BosSing")
         } catch (_: Exception) {
             File("C:/BosSing")
         }
 
-        primary.mkdirs()
-        ensureFolderStructure(primary)
-        activeBosSingDirectory = primary
-        return primary
+        primaryDefault.mkdirs()
+        ensureFolderStructure(primaryDefault)
+        activeBosSingDirectory = primaryDefault
+        return primaryDefault
     }
 
     /**
@@ -228,15 +280,15 @@ class DesktopBlobSongLibraryRepository(
                                 val title = rs.getString("title") ?: "Unknown"
                                 val artist = rs.getString("artist") ?: "Popular Artist"
                                 val filePath = rs.getString("file_path") ?: ""
-                                looseEntries.add(
-                                    DesktopSongItem(
-                                        id = "shub_$code",
-                                        title = title,
-                                        artist = artist,
-                                        songNumber = code,
-                                        filePath = filePath
-                                    )
+                                val item = DesktopSongItem(
+                                    id = "shub_$code",
+                                    title = title,
+                                    artist = artist,
+                                    songNumber = code,
+                                    filePath = filePath
                                 )
+                                looseEntries.add(item)
+                                looseMap.putIfAbsent(code, item)
                                 existingCodes.add(code)
                             }
                         }
@@ -251,43 +303,50 @@ class DesktopBlobSongLibraryRepository(
     }
 
     private fun findBlobFiles(root: File): Pair<File?, File?> {
+        val userHome = System.getProperty("user.home") ?: ""
+        val appBaseDir = File(System.getProperty("user.dir") ?: ".")
+
         val candidateDirs = if (customLibraryDir != null) {
             listOf(
                 File(root, "Assets/Data"),
                 File(root, "assets/data"),
                 File(root, "Data"),
                 File(root, "data"),
-                root,
-                File("E:/BosSingKaraokePC/Assets/Data"),
-                File("E:/BosSingKaraokePC/Data"),
-                File("E:/BosSingKaraokePC"),
-                File("E:/BosSing/Data"),
-                File("E:/BosSing")
+                root
             )
         } else {
             listOf(
-                File("E:/BosSingKaraokePC/Assets/Data"),
-                File("E:/BosSingKaraokePC/Data"),
-                File("E:/BosSingKaraokePC"),
+                // Priority 1: User Documents locations
+                File(userHome, "Documents/BosSing/Assets/Data"),
+                File(userHome, "Documents/BosSing/Data"),
+                File(userHome, "Documents/BosSing"),
+                File(userHome, "BosSing/Data"),
+                File(userHome, "BosSing"),
+                // Priority 2: Active BosSing Root Directory
                 File(root, "Assets/Data"),
                 File(root, "Data"),
                 File(root, "data"),
                 root,
+                // Priority 3: Application Installation / Working Directory
+                File(appBaseDir, "Assets/Data"),
+                File(appBaseDir, "Data"),
+                appBaseDir,
+                File(appBaseDir, "songs"),
+                // Priority 4: Legacy Fallback Locations
+                File("E:/BosSingKaraokePC/Assets/Data"),
+                File("E:/BosSingKaraokePC/Data"),
+                File("E:/BosSingKaraokePC"),
                 File("E:/BosSing/Data"),
                 File("E:/BosSing"),
                 File("C:/BosSing/Data"),
-                File("C:/BosSing"),
-                File("."),
-                File("songs"),
-                File(System.getProperty("user.home"), "Documents/BosSing/Data"),
-                File(System.getProperty("user.home"), "Documents/BosSing")
+                File("C:/BosSing")
             )
         }
 
         for (dir in candidateDirs) {
             val idx = File(dir, "songs.idx")
             val blob = File(dir, "songs.blob")
-            if (idx.exists() && blob.exists() && idx.length() >= 8 && blob.length() > 0) {
+            if (isValidSongDataPack(idx, blob)) {
                 return Pair(idx, blob)
             }
         }
@@ -313,6 +372,7 @@ class DesktopBlobSongLibraryRepository(
             }
 
             blobEntries.clear()
+            blobMap.clear()
             blobEntries.ensureCapacity(songCount)
 
             var pos = headerOffset
@@ -349,10 +409,18 @@ class DesktopBlobSongLibraryRepository(
                 val offset = runningBlobOffset
                 runningBlobOffset += (compLen.toLong() and 0xFFFFFFFFL)
 
-                blobEntries.add(BlobEntry(songId, title, artist, offset, compLen))
+                val entry = BlobEntry(songId, title, artist, offset, compLen)
+                blobEntries.add(entry)
+                blobMap.putIfAbsent(songId, entry)
                 pos += RECORD_SIZE
             }
             blobFile = targetBlob
+
+            if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+                runCatching {
+                    com.example.midikaraokeplayer.RustBridge.initSearchIndex(bytes)
+                }
+            }
         } catch (_: Exception) {}
     }
 
@@ -405,15 +473,15 @@ class DesktopBlobSongLibraryRepository(
             existingCodes.add(assignedNumber)
             existingPaths.add(normalizedPath)
 
-            looseEntries.add(
-                DesktopSongItem(
-                    id = "file_$assignedNumber",
-                    title = parsed.title,
-                    artist = parsed.artist,
-                    songNumber = assignedNumber,
-                    filePath = file.absolutePath
-                )
+            val item = DesktopSongItem(
+                id = "file_$assignedNumber",
+                title = parsed.title,
+                artist = parsed.artist,
+                songNumber = assignedNumber,
+                filePath = file.absolutePath
             )
+            looseEntries.add(item)
+            looseMap.putIfAbsent(assignedNumber, item)
         }
     }
 
@@ -423,12 +491,12 @@ class DesktopBlobSongLibraryRepository(
         val clean = raw.trim()
 
         // Pattern 1: "1001 Anak - Freddie Aguilar" or "1001 - Anak - Freddie Aguilar"
-        val numMatch = Regex("""^(\d{1,6})\s*[-_.]?\s*(.+)$""").find(clean)
+        val numMatch = REGEX_SONG_NUM_PARSER.find(clean)
         if (numMatch != null) {
             val num = numMatch.groupValues[1].toIntOrNull() ?: fallbackNumber
             val rest = numMatch.groupValues[2].trim()
 
-            val parts = rest.split(Regex("""\s*[-–—]\s*"""))
+            val parts = rest.split(REGEX_HYPHEN_SPLITTER)
             return if (parts.size >= 2) {
                 ParsedName(num, cleanSongText(parts[0], isArtist = false), cleanSongText(parts[1], isArtist = true))
             } else {
@@ -437,7 +505,7 @@ class DesktopBlobSongLibraryRepository(
         }
 
         // Pattern 2: "Dancing Queen - ABBA"
-        val parts = clean.split(Regex("""\s*[-–—]\s*"""))
+        val parts = clean.split(REGEX_HYPHEN_SPLITTER)
         return if (parts.size >= 2) {
             ParsedName(fallbackNumber, cleanSongText(parts[0], isArtist = false), cleanSongText(parts[1], isArtist = true))
         } else {
@@ -465,7 +533,21 @@ class DesktopBlobSongLibraryRepository(
             }
         }
 
-        // 2. Search packed binary blob entries
+        // 2. High-speed native Rust SIMD fuzzy search over pre-initialized catalog index
+        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded &&
+            com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()
+        ) {
+            val rustIds = runCatching {
+                com.example.midikaraokeplayer.RustBridge.fuzzySearchInitializedCatalog(query, limit)
+            }.getOrNull()
+
+            if (rustIds != null && rustIds.isNotEmpty()) {
+                val mapped = rustIds.map { findSongByNumber(it) }.filterNotNull()
+                if (mapped.isNotEmpty()) return mapped
+            }
+        }
+
+        // 3. Fallback Kotlin search over packed binary blob entries
         for (e in blobEntries) {
             val numMatch = (numQuery != null && e.songId == numQuery) || e.songId.toString().contains(q)
             val titleMatch = q.isEmpty() || e.title.lowercase().contains(q)
@@ -490,10 +572,10 @@ class DesktopBlobSongLibraryRepository(
     }
 
     fun findSongByNumber(number: Int): DesktopSongItem? {
-        val fromLoose = looseEntries.find { it.songNumber == number }
+        val fromLoose = looseMap[number]
         if (fromLoose != null) return fromLoose
 
-        val fromBlob = blobEntries.find { it.songId == number }
+        val fromBlob = blobMap[number]
         if (fromBlob != null) {
             return DesktopSongItem(
                 id = "blob_${fromBlob.songId}",
@@ -522,6 +604,20 @@ class DesktopBlobSongLibraryRepository(
         // B. If packed binary blob entry
         val targetBlob = blobFile ?: return null
         if (!targetBlob.exists()) return null
+
+        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+            val rustBytes = runCatching {
+                com.example.midikaraokeplayer.RustBridge.extractSongFromBlob(
+                    blobPath = targetBlob.absolutePath,
+                    offset = item.blobOffset,
+                    compressedLength = item.blobLength
+                )
+            }.getOrNull()
+
+            if (rustBytes != null) {
+                return rustBytes
+            }
+        }
 
         return try {
             RandomAccessFile(targetBlob, "r").use { raf ->
@@ -706,10 +802,10 @@ class DesktopBlobSongLibraryRepository(
 
         if (isArtist) {
             // Remove leading or trailing underscores: e.g. "_wizard of Oz_" -> "Wizard of Oz"
-            s = s.replace(Regex("^_+|_+$"), "")
+            s = s.replace(REGEX_LEADING_TRAILING_UNDERSCORES, "")
 
             // Underscore between artists: e.g. "Santana_product GB" -> "Santana & Product GB"
-            s = s.replace(Regex("([a-zA-Z0-9])_([a-zA-Z0-9])")) {
+            s = s.replace(REGEX_ARTIST_UNDERSCORE) {
                 val g1 = it.groupValues[1]
                 val g2 = it.groupValues[2].replaceFirstChar { c -> c.uppercase() }
                 "$g1 & $g2"
@@ -725,13 +821,13 @@ class DesktopBlobSongLibraryRepository(
             }
         } else {
             // Title: parenthetical underscores like "_titanic_" -> "(Titanic)"
-            s = s.replace(Regex("_([^_]+)_")) {
+            s = s.replace(REGEX_TITLE_PAREN_UNDERSCORE) {
                 val inner = it.groupValues[1].trim().replaceFirstChar { c -> c.uppercase() }
                 "($inner)"
             }
 
             // Underscore in contraction: "Don_t" -> "Don't"
-            s = s.replace(Regex("([a-zA-Z])_([a-zA-Z])"), "$1'$2")
+            s = s.replace(REGEX_CONTRACTION_UNDERSCORE, "$1'$2")
 
             // Trailing underscore on questions -> "?"
             if (s.endsWith("_")) {
@@ -752,10 +848,10 @@ class DesktopBlobSongLibraryRepository(
         }
 
         // 3. Remove unwanted stray symbols like `, ~, ^, *, |, \, <, >
-        s = s.replace(Regex("[`~^*|\\\\<>]"), " ")
+        s = s.replace(REGEX_STRAY_SYMBOLS, " ")
 
         // 4. Normalize consecutive spaces
-        s = s.replace(Regex("\\s+"), " ").trim()
+        s = s.replace(REGEX_MULTIPLE_SPACES, " ").trim()
 
         return if (s.isBlank()) (if (isArtist) "Popular Artist" else "Untitled Song") else s
     }

@@ -20,6 +20,9 @@ import java.nio.charset.StandardCharsets
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -32,9 +35,25 @@ class DesktopKaraokeHttpServer(
     private val repository: DesktopBlobSongLibraryRepository,
     private val midiPlayer: DesktopMidiPlayer
 ) {
+    companion object {
+        const val MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024 // 2 MB safety cap
+
+        private fun createBoundedThreadPool(): ThreadPoolExecutor {
+            val pool = ThreadPoolExecutor(
+                4, // Core pool size
+                16, // Maximum worker threads
+                30L, TimeUnit.SECONDS,
+                LinkedBlockingQueue<Runnable>(100), // Bounded request queue capacity
+                ThreadPoolExecutor.CallerRunsPolicy() // Safe rejection strategy: caller thread handles task if saturated
+            )
+            pool.allowCoreThreadTimeOut(true)
+            return pool
+        }
+    }
+
     val isRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private var threadPool = Executors.newCachedThreadPool()
+    private var threadPool: ThreadPoolExecutor = createBoundedThreadPool()
     var activePort: Int = port
         private set
 
@@ -67,7 +86,9 @@ class DesktopKaraokeHttpServer(
 
             serverSocket = created ?: throw IllegalStateException("Could not bind HTTP server to port $port..${port + 5}")
             isRunning.set(true)
-            if (threadPool.isShutdown) threadPool = Executors.newCachedThreadPool()
+            if (threadPool.isShutdown || threadPool.isTerminated) {
+                threadPool = createBoundedThreadPool()
+            }
 
             threadPool.execute {
                 while (isRunning.get()) {
@@ -93,12 +114,19 @@ class DesktopKaraokeHttpServer(
         isRunning.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
-        try { threadPool.shutdownNow() } catch (_: Exception) {}
+        try {
+            threadPool.shutdown()
+            if (!threadPool.awaitTermination(2, TimeUnit.SECONDS)) {
+                threadPool.shutdownNow()
+            }
+        } catch (_: Exception) {
+            try { threadPool.shutdownNow() } catch (_: Exception) {}
+        }
     }
 
     private fun handleClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 3000
+            client.soTimeout = 8000
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
@@ -127,6 +155,11 @@ class DesktopKaraokeHttpServer(
                 if (lines[i].startsWith("Content-Length:", ignoreCase = true)) {
                     contentLength = lines[i].substringAfter(":").trim().toIntOrNull() ?: 0
                 }
+            }
+
+            if (contentLength > MAX_REQUEST_BODY_BYTES) {
+                writeResponse(output, "413 Payload Too Large", "text/plain", "Payload Too Large".toByteArray())
+                return
             }
 
             val body = if (contentLength > 0) {

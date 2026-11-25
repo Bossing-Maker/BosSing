@@ -728,4 +728,142 @@ class DesktopCoreEngineTest {
             stageWin.dispose()
         }
     }
+
+    @Test
+    fun testFastSongIdMapLookupAndFallback() {
+        val repo = repository ?: return
+        // Verify O(1) map lookup matches expected items
+        val s1001 = repo.findSongByNumber(1001)
+        assertNotNull(s1001)
+        assertEquals("Anak", s1001?.title)
+        assertEquals("Freddie Aguilar", s1001?.artist)
+
+        val s1002 = repo.findSongByNumber(1002)
+        assertNotNull(s1002)
+        assertEquals("Halik", s1002?.title)
+        assertEquals("Aegis", s1002?.artist)
+
+        val s1003 = repo.findSongByNumber(1003)
+        assertNotNull(s1003)
+        assertEquals("Pusong Bato", s1003?.title)
+
+        // Non-existent song ID returns null safely
+        val nonExistent = repo.findSongByNumber(999999)
+        assertNull(nonExistent)
+    }
+
+    @Test
+    fun testHttpServerConcurrentRequestsAndPayloadLimit() {
+        val s = server ?: return
+        val baseUrl = "http://127.0.0.1:${s.activePort}"
+
+        // 1. Concurrent GET requests to verify bounded worker pool responsiveness
+        val threads = (1..10).map {
+            Thread {
+                val conn = URL("$baseUrl/api/status").openConnection() as HttpURLConnection
+                assertEquals(200, conn.responseCode)
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                assertTrue(body.contains("sessionId"))
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(3000) }
+
+        // 2. Oversized Content-Length header should return 413 Payload Too Large
+        val socket = java.net.Socket("127.0.0.1", s.activePort)
+        socket.soTimeout = 3000
+        val out = socket.getOutputStream()
+        val rawRequest = "POST /api/reserve HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3145728\r\n\r\n"
+        out.write(rawRequest.toByteArray(Charsets.US_ASCII))
+        out.flush()
+
+        val responseHeader = socket.getInputStream().bufferedReader().readLine() ?: ""
+        socket.close()
+        assertTrue("Server must return 413 Payload Too Large: $responseHeader", responseHeader.contains("413 Payload Too Large"))
+    }
+
+    @Test
+    fun testPortableSongDataPackValidationAndPriority() {
+        val testDir = File.createTempFile("bossing_pack_test", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val repo = DesktopBlobSongLibraryRepository(testDir, scanGlobalDirectories = false)
+
+            // 1. Verify missing or empty files are rejected
+            val missingIdx = File(testDir, "missing.idx")
+            val missingBlob = File(testDir, "missing.blob")
+            assertFalse(repo.isValidSongDataPack(missingIdx, missingBlob))
+
+            // 2. Verify corrupted magic header is rejected
+            val badIdx = File(testDir, "bad.idx").apply { writeBytes("BADM00000000".toByteArray()) }
+            val dummyBlob = File(testDir, "dummy.blob").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            assertFalse(repo.isValidSongDataPack(badIdx, dummyBlob))
+
+            // 3. Verify valid mock pack passes validation
+            val validIdx = File(testDir, "songs.idx")
+            val validBlob = File(testDir, "songs.blob")
+
+            val headerSize = 16
+            val recordSize = 116
+            val songCount = 1
+            val buffer = ByteBuffer.allocate(headerSize + recordSize).order(ByteOrder.LITTLE_ENDIAN)
+            buffer.put("SHUB".toByteArray(StandardCharsets.US_ASCII))
+            buffer.putInt(1)
+            buffer.putInt(songCount)
+            buffer.putInt(0)
+
+            buffer.putInt(1001)
+            val paddedTitle = ByteArray(52); System.arraycopy("Anak".toByteArray(), 0, paddedTitle, 0, 4)
+            buffer.put(paddedTitle)
+            val paddedArtist = ByteArray(52); System.arraycopy("Freddie Aguilar".toByteArray(), 0, paddedArtist, 0, 15)
+            buffer.put(paddedArtist)
+            buffer.putInt(0)
+            buffer.putInt(128)
+
+            validIdx.writeBytes(buffer.array())
+            validBlob.writeBytes(ByteArray(128) { 0x55 })
+
+            assertTrue("Valid song pack must pass validation", repo.isValidSongDataPack(validIdx, validBlob))
+
+            // 4. Test priority resolution with customLibraryDir
+            val resolvedDir = repo.resolveBosSingDirectory()
+            assertEquals(testDir.absolutePath, resolvedDir.absolutePath)
+        } finally {
+            testDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testStartupHandshakeSignal() {
+        val appDataDir = File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"), "BosSingKaraokePC")
+        appDataDir.mkdirs()
+
+        // 1. Test GUID-specific atomic signal creation
+        val guid1 = "testguid11111111111111111111111"
+        val guid2 = "testguid22222222222222222222222"
+
+        System.setProperty("bossing.launch.guid", guid1)
+        com.example.midikaraokeplayer.desktop.writeStartupHandshakeSignal()
+
+        val readyFile1 = File(appDataDir, "startup_$guid1.ready")
+        val readyFile2 = File(appDataDir, "startup_$guid2.ready")
+
+        assertTrue("GUID 1 signal file must exist", readyFile1.exists())
+        assertFalse("GUID 2 signal file must NOT exist", readyFile2.exists())
+
+        val text1 = readyFile1.readText()
+        assertTrue("GUID 1 signal must contain READY and guid1", text1.contains("READY") && text1.contains(guid1))
+
+        readyFile1.delete()
+
+        // 2. Test fallback when bossing.launch.guid is unset
+        System.clearProperty("bossing.launch.guid")
+        com.example.midikaraokeplayer.desktop.writeStartupHandshakeSignal()
+
+        val fallbackReady = File(appDataDir, "startup.ready")
+        assertTrue("Fallback ready file must exist when GUID property is clear", fallbackReady.exists())
+        fallbackReady.delete()
+    }
 }

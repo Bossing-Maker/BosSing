@@ -1,5 +1,14 @@
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import javax.inject.Inject
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
 
 plugins {
     kotlin("jvm")
@@ -71,13 +80,280 @@ tasks.register<Exec>("compileWindowsInstaller") {
     }
 }
 
-tasks.register<Copy>("bundleRuntime") {
+object DesktopRuntimeResolver {
+    data class DesktopJavaRuntimeInfo(
+        val dir: File,
+        val majorVersion: Int?,
+        val osName: String?,
+        val osArch: String?,
+        val javaExeArch: String?,
+        val javawExeArch: String?,
+        val hasWindowsExe: Boolean
+    )
+
+    private fun inspectPeExecutableArchitecture(exeFile: File): String? {
+        if (!exeFile.exists() || !exeFile.isFile || exeFile.length() < 512) return null
+        return try {
+            RandomAccessFile(exeFile, "r").use { raf ->
+                val magic0 = raf.readByte().toInt() and 0xFF
+                val magic1 = raf.readByte().toInt() and 0xFF
+                if (magic0 != 0x4D || magic1 != 0x5A) return null // Must start with 'MZ'
+
+                raf.seek(0x3C)
+                val peOffset = Integer.reverseBytes(raf.readInt()) // PE header pointer
+                if (peOffset <= 0 || peOffset + 24 > raf.length()) return null
+
+                raf.seek(peOffset.toLong())
+                val peSig = Integer.reverseBytes(raf.readInt())
+                if (peSig != 0x4550) return null // Must be 'PE\0\0' (0x4550)
+
+                val rawShort = raf.readShort().toInt() and 0xFFFF
+                val machine = ((rawShort and 0xFF) shl 8) or ((rawShort ushr 8) and 0xFF)
+                when (machine) {
+                    0x8664 -> "x86_64" // AMD64 / Intel 64-bit
+                    0x014C -> "x86"    // 32-bit x86
+                    0xAA64 -> "aarch64"// ARM 64-bit
+                    else -> "unknown_0x" + Integer.toHexString(machine)
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun inspectDesktopJavaRuntime(dir: File): DesktopJavaRuntimeInfo {
+        var majorVer: Int? = null
+        var osName: String? = null
+        var osArch: String? = null
+
+        val releaseFile = File(dir, "release")
+        if (releaseFile.exists()) {
+            try {
+                val lines = releaseFile.readLines()
+                for (line in lines) {
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("JAVA_VERSION=")) {
+                        val verStr = trimmed.substringAfter("=").trim('"')
+                        val parts = verStr.split(".")
+                        val first = parts.firstOrNull()?.toIntOrNull()
+                        majorVer = if (first == 1 && parts.size > 1) {
+                            parts[1].toIntOrNull()
+                        } else {
+                            first
+                        }
+                    } else if (trimmed.startsWith("OS_NAME=")) {
+                        osName = trimmed.substringAfter("=").trim('"')
+                    } else if (trimmed.startsWith("OS_ARCH=")) {
+                        osArch = trimmed.substringAfter("=").trim('"')
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        val javaWinExe = File(dir, "bin/java.exe")
+        val javawWinExe = File(dir, "bin/javaw.exe")
+        val hasWinExe = javaWinExe.exists() || javawWinExe.exists()
+
+        val javaExeArch = if (javaWinExe.exists()) inspectPeExecutableArchitecture(javaWinExe) else null
+        val javawExeArch = if (javawWinExe.exists()) inspectPeExecutableArchitecture(javawWinExe) else null
+
+        val resolvedOsName = osName ?: if (hasWinExe) "Windows" else null
+        val peArch = javaExeArch ?: javawExeArch
+        val resolvedOsArch = osArch ?: peArch
+
+        return DesktopJavaRuntimeInfo(
+            dir = dir,
+            majorVersion = majorVer,
+            osName = resolvedOsName,
+            osArch = resolvedOsArch,
+            javaExeArch = javaExeArch,
+            javawExeArch = javawExeArch,
+            hasWindowsExe = hasWinExe
+        )
+    }
+
+    fun validateDesktopJavaRuntime(dir: File, label: String = "Candidate"): DesktopJavaRuntimeInfo {
+        if (!dir.exists() || !dir.isDirectory) {
+            throw GradleException("ERROR [$label]: Runtime path does not exist or is not a directory: ${dir.absolutePath}")
+        }
+        val info = inspectDesktopJavaRuntime(dir)
+
+        if (!info.hasWindowsExe) {
+            throw GradleException("ERROR [$label]: Runtime path '${dir.absolutePath}' missing bin/java.exe or bin/javaw.exe for Windows.")
+        }
+        if (info.majorVersion != 17) {
+            val foundVer = info.majorVersion?.toString() ?: "unknown"
+            throw GradleException("ERROR [$label]: Runtime path '${dir.absolutePath}' is Java $foundVer. Strict Java 17 is required.")
+        }
+        val osName = info.osName
+        if (osName == null || !osName.contains("Windows", ignoreCase = true)) {
+            throw GradleException("ERROR [$label]: Runtime path '${dir.absolutePath}' OS metadata '${osName ?: "unknown"}' is invalid. Windows OS required.")
+        }
+
+        // Validate PE executable binary machine types explicitly
+        val javaExe = File(dir, "bin/java.exe")
+        val javawExe = File(dir, "bin/javaw.exe")
+
+        if (javaExe.exists() && info.javaExeArch != "x86_64") {
+            throw GradleException("ERROR [$label]: Executable '${javaExe.absolutePath}' PE machine type is '${info.javaExeArch ?: "invalid/unreadable"}'. Strict x64 (0x8664) required.")
+        }
+        if (javawExe.exists() && info.javawExeArch != "x86_64") {
+            throw GradleException("ERROR [$label]: Executable '${javawExe.absolutePath}' PE machine type is '${info.javawExeArch ?: "invalid/unreadable"}'. Strict x64 (0x8664) required.")
+        }
+        if (info.javaExeArch != null && info.javawExeArch != null && info.javaExeArch != info.javawExeArch) {
+            throw GradleException("ERROR [$label]: Architecture mismatch between java.exe (${info.javaExeArch}) and javaw.exe (${info.javawExeArch}) in '${dir.absolutePath}'.")
+        }
+
+        val osArch = info.osArch
+        if (osArch == null || !setOf("x86_64", "amd64", "x64").any { osArch.contains(it, ignoreCase = true) }) {
+            throw GradleException("ERROR [$label]: Runtime path '${dir.absolutePath}' architecture metadata '${osArch ?: "unknown"}' is invalid. x64 architecture required.")
+        }
+
+        return info
+    }
+
+    fun resolveDesktopJavaRuntime(explicitPath: String? = null, userHome: String = ""): Pair<File, String> {
+        val explicitProp = if (!explicitPath.isNullOrBlank()) explicitPath else System.getenv("DESKTOP_RUNTIME_PATH")
+        if (!explicitProp.isNullOrBlank()) {
+            val expFile = File(explicitProp)
+            val info = validateDesktopJavaRuntime(expFile, "Explicit Property/ENV (DESKTOP_RUNTIME_PATH)")
+            println("✅ Selected Explicit Java 17 Windows x64 Runtime for BosSingKaraokePC: ${expFile.absolutePath}")
+            return Pair(expFile, "Explicit Property/ENV (DESKTOP_RUNTIME_PATH)")
+        }
+
+        val candidateSources = mutableListOf<Pair<String, File>>()
+
+        val javaHome = System.getenv("JAVA_HOME")
+        if (!javaHome.isNullOrBlank()) {
+            candidateSources.add(Pair("JAVA_HOME environment variable", File(javaHome)))
+        }
+
+        val currentJvm = System.getProperty("java.home")
+        if (!currentJvm.isNullOrBlank()) {
+            candidateSources.add(Pair("Current Gradle JVM (java.home)", File(currentJvm)))
+        }
+
+        val effectiveUserHome = if (userHome.isNotBlank()) userHome else (System.getProperty("user.home") ?: "")
+        val gradleJdksDir = File(effectiveUserHome, ".gradle/jdks")
+        if (gradleJdksDir.exists() && gradleJdksDir.isDirectory) {
+            gradleJdksDir.listFiles { f -> f.isDirectory && f.name.contains("17") }?.forEach { jdkDir ->
+                candidateSources.add(Pair("Gradle Auto-Provisioned Toolchain (${jdkDir.name})", jdkDir))
+            }
+        }
+
+        candidateSources.add(Pair("System JDK 17 (C:/Program Files/Java/jdk-17)", File("C:/Program Files/Java/jdk-17")))
+        candidateSources.add(Pair("Android Studio Default JBR (C:/Program Files/Android/Android Studio/jbr)", File("C:/Program Files/Android/Android Studio/jbr")))
+        candidateSources.add(Pair("Android Studio JBR (E:/Android Studio/jbr)", File("E:/Android Studio/jbr")))
+
+        val diagnostics = mutableListOf<String>()
+
+        for (candidate in candidateSources) {
+            val label = candidate.first
+            val dir = candidate.second
+            if (!dir.exists() || !dir.isDirectory) {
+                diagnostics.add(" • [$label] Path does not exist: ${dir.absolutePath}")
+                continue
+            }
+            try {
+                val info = validateDesktopJavaRuntime(dir, label)
+                println("✅ Selected Java 17 Windows x64 Runtime for BosSingKaraokePC [$label]: ${dir.absolutePath}")
+                return Pair(dir, label)
+            } catch (e: Exception) {
+                diagnostics.add(" • [$label] ${dir.absolutePath} -> ${e.message}")
+            }
+        }
+
+        val summary = diagnostics.joinToString("\n")
+        throw GradleException(
+            "ERROR: No compatible Java 17 Windows x64 runtime found for bundling BosSingKaraokePC.\n" +
+            "Strict Requirements: Java 17, Windows OS, x64 architecture, with bin/java.exe present.\n" +
+            "Checked Candidates Summary:\n$summary\n\n" +
+            "Please specify a valid Java 17 installation using -PdesktopRuntimePath=\"/path/to/jdk-17\" or set JAVA_HOME environment variable."
+        )
+    }
+}
+
+abstract class BundleDesktopRuntimeTask : DefaultTask() {
+    @get:Inject
+    abstract val fs: FileSystemOperations
+
+    @get:Input
+    @get:Optional
+    abstract val runtimePropPath: Property<String>
+
+    @get:Input
+    abstract val userHome: Property<String>
+
+    @get:OutputDirectory
+    abstract val runtimeDestDir: DirectoryProperty
+
+    @TaskAction
+    fun bundle() {
+        val destDir = runtimeDestDir.get().asFile
+        val propPath = runtimePropPath.orNull
+        val uHome = userHome.get()
+
+        val (srcDir, label) = DesktopRuntimeResolver.resolveDesktopJavaRuntime(propPath, uHome)
+        println("📦 Bundling Desktop Runtime from [$label]: ${srcDir.absolutePath}")
+
+        fs.copy {
+            from(srcDir)
+            into(destDir)
+        }
+
+        println("🔍 Validating copied desktop runtime destination: ${destDir.absolutePath}")
+        val destInfo = DesktopRuntimeResolver.validateDesktopJavaRuntime(destDir, "Copied Destination Runtime")
+        println("✅ Bundled Desktop Runtime Destination Verified: ${destDir.absolutePath} (Java ${destInfo.majorVersion}, ${destInfo.osName} ${destInfo.osArch})")
+    }
+}
+
+val desktopRuntimePropPath = (findProperty("desktopRuntimePath") ?: findProperty("desktop.runtime.path"))?.toString()
+val desktopUserHome = System.getProperty("user.home") ?: ""
+
+tasks.register<BundleDesktopRuntimeTask>("bundleRuntime") {
+    group = "distribution"
+    description = "Bundles Java 17 Windows x64 Runtime for BosSingKaraokePC"
     dependsOn("installDist")
-    from("E:/Android Studio/jbr")
-    into("build/install/desktop/runtime")
+    runtimePropPath.set(desktopRuntimePropPath)
+    userHome.set(desktopUserHome)
+    runtimeDestDir.set(layout.buildDirectory.dir("install/desktop/runtime"))
+}
+
+val buildRustDesktop = tasks.register<Exec>("buildRustDesktop") {
+    group = "rust"
+    description = "Compiles rust_core for Windows host in release mode when Rust sources change"
+
+    val rustDir = File(rootProject.projectDir, "rust_core")
+    workingDir = rustDir
+
+    inputs.dir(File(rustDir, "src"))
+    inputs.file(File(rustDir, "Cargo.toml"))
+    val cargoLock = File(rustDir, "Cargo.lock")
+    if (cargoLock.exists()) {
+        inputs.file(cargoLock)
+    }
+
+    val outputDll = File(rustDir, "target/release/rust_core.dll")
+    outputs.file(outputDll)
+
+    val cargoBin = File(System.getProperty("user.home"), ".cargo/bin/cargo.exe")
+    val cargoCmd = if (cargoBin.exists()) cargoBin.absolutePath else "cargo"
+
+    commandLine(cargoCmd, "build", "--release")
+}
+
+tasks.register<Copy>("copyRustDll") {
+    dependsOn("installDist", buildRustDesktop)
+    from(File(rootProject.projectDir, "rust_core/target/release"))
+    include("rust_core.dll", "librust_core.so", "librust_core.dylib")
+    into("build/install/desktop")
 }
 
 tasks.register("packageExe") {
-    dependsOn("installDist", "bundleRuntime", "compileWindowsLauncher", "compileWindowsInstaller")
+    dependsOn("installDist", "bundleRuntime", "copyRustDll", "compileWindowsLauncher", "compileWindowsInstaller")
 }
+
+
+
+
 
