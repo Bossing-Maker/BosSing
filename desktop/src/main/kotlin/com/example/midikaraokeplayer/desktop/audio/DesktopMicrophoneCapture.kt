@@ -24,7 +24,7 @@ class DesktopMicrophoneCapture(
     private var selectedMixerIndex: Int = -1
 
     var gain: Float = 1.0f
-    var silenceThreshold: Float = 0.015f
+    var silenceThreshold: Float = 0.008f
 
     // Listeners
     var onAudioBuffer: ((FloatArray, Float) -> Unit)? = null // buffer, rmsLevel

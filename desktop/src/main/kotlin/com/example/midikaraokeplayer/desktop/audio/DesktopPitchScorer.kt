@@ -79,13 +79,25 @@ class DesktopPitchScorer(
         return ok
     }
 
+    var isTwoFrameValidationEnabled: Boolean = false
+    private var previousVoicedFrame: YinPitchDetector.PitchResult? = null
+    private var previousVoicedPositionMs: Long = 0L
+    private var previousTargetMidiNote: Int? = null
+
     fun stop() {
         micCapture.stop()
+        clearPendingValidation()
         _scoreState.value = _scoreState.value.copy(
             isMicEnabled = false,
             isSinging = false,
             rating = null
         )
+    }
+
+    fun clearPendingValidation() {
+        previousVoicedFrame = null
+        previousVoicedPositionMs = 0L
+        previousTargetMidiNote = null
     }
 
     fun resetAccumulators() {
@@ -95,6 +107,7 @@ class DesktopPitchScorer(
         missFrames = 0
         accumulatedScoreSum = 0f
         evaluatedFrameCount = 0
+        clearPendingValidation()
         pitchHistoryList.clear()
         _scoreState.value = LiveScoreState(isMicEnabled = micCapture.isActive)
     }
@@ -109,6 +122,7 @@ class DesktopPitchScorer(
         val pitchResult = pitchDetector.process(buffer, micCapture.silenceThreshold)
 
         if (!pitchResult.isVoiced || pitchResult.pitchHz <= 0f) {
+            clearPendingValidation()
             _scoreState.value = _scoreState.value.copy(
                 isSinging = false,
                 rating = null
@@ -116,40 +130,76 @@ class DesktopPitchScorer(
             return
         }
 
-        totalVocalFrames++
-
         // Find target melody note at current playback position
         val targetNote = currentLyricsData.getActiveMelodyNote(currentPlaybackPositionMs)
-        val (transposedTarget, rating) = if (targetNote != null) {
-            val transposed = (targetNote.noteNumber + currentSongKeyTranspose).coerceIn(0, 127)
-            val singerNote = pitchResult.midiNote
-            val diffRaw = abs(singerNote - transposed)
-            val diffInOctave = (diffRaw % 12f)
-            val diffSemitones = min(diffInOctave, 12f - diffInOctave)
+        if (targetNote == null) {
+            clearPendingValidation()
+            _scoreState.value = _scoreState.value.copy(
+                isSinging = true,
+                singerMidiNote = pitchResult.midiNote,
+                singerNoteName = pitchResult.noteName,
+                rating = null
+            )
+            return
+        }
 
-            val r = when {
-                diffSemitones < 0.85f -> {
-                    perfectHitFrames++
-                    accumulatedScoreSum += 100f
-                    evaluatedFrameCount++
-                    "PERFECT"
-                }
-                diffSemitones < 1.75f -> {
-                    goodHitFrames++
-                    accumulatedScoreSum += 82f
-                    evaluatedFrameCount++
-                    "GOOD"
-                }
-                else -> {
-                    missFrames++
-                    accumulatedScoreSum += 55f
-                    evaluatedFrameCount++
-                    "MISS"
-                }
+        val currentTargetNoteNumber = (targetNote.noteNumber + currentSongKeyTranspose).coerceIn(0, 127)
+
+        if (isTwoFrameValidationEnabled) {
+            val prev = previousVoicedFrame
+            val prevPos = previousVoicedPositionMs
+            val prevTarget = previousTargetMidiNote
+
+            val isSameTarget = (prevTarget == currentTargetNoteNumber)
+            val isValidTwoFrames = prev != null &&
+                    prev.isVoiced &&
+                    isSameTarget &&
+                    prev.certainty >= 0.60f &&
+                    pitchResult.certainty >= 0.60f &&
+                    (currentPlaybackPositionMs - prevPos) in 0L..250L
+
+            previousVoicedFrame = pitchResult
+            previousVoicedPositionMs = currentPlaybackPositionMs
+            previousTargetMidiNote = currentTargetNoteNumber
+
+            if (!isValidTwoFrames) {
+                _scoreState.value = _scoreState.value.copy(
+                    isSinging = true,
+                    singerMidiNote = pitchResult.midiNote,
+                    singerNoteName = pitchResult.noteName,
+                    rating = null
+                )
+                return
             }
-            Pair(transposed, r)
-        } else {
-            Pair(0, null)
+        }
+
+        totalVocalFrames++
+
+        val transposedTarget = currentTargetNoteNumber
+        val singerNote = pitchResult.midiNote
+        val diffRaw = abs(singerNote - transposedTarget)
+        val diffInOctave = (diffRaw % 12f)
+        val diffSemitones = min(diffInOctave, 12f - diffInOctave)
+
+        val rating = when {
+            diffSemitones < 0.85f -> {
+                perfectHitFrames++
+                accumulatedScoreSum += 100f
+                evaluatedFrameCount++
+                "PERFECT"
+            }
+            diffSemitones < 1.75f -> {
+                goodHitFrames++
+                accumulatedScoreSum += 82f
+                evaluatedFrameCount++
+                "GOOD"
+            }
+            else -> {
+                missFrames++
+                accumulatedScoreSum += 55f
+                evaluatedFrameCount++
+                "MISS"
+            }
         }
 
         synchronized(pitchHistoryList) {
@@ -160,35 +210,21 @@ class DesktopPitchScorer(
             }
         }
 
-        if (targetNote != null && rating != null) {
-            val targetName = YinPitchDetector.midiNoteToName(transposedTarget.toFloat())
-            val singerNote = pitchResult.midiNote
-            val diffRaw = abs(singerNote - transposedTarget)
-            val diffInOctave = (diffRaw % 12f)
-            val diffSemitones = min(diffInOctave, 12f - diffInOctave)
+        val targetName = YinPitchDetector.midiNoteToName(transposedTarget.toFloat())
+        val running = if (evaluatedFrameCount > 0) {
+            (accumulatedScoreSum / evaluatedFrameCount).toInt().coerceIn(50, 100)
+        } else 0
 
-            val running = if (evaluatedFrameCount > 0) {
-                (accumulatedScoreSum / evaluatedFrameCount).toInt().coerceIn(50, 100)
-            } else 0
-
-            _scoreState.value = _scoreState.value.copy(
-                isSinging = true,
-                singerMidiNote = singerNote,
-                singerNoteName = pitchResult.noteName,
-                targetMidiNote = transposedTarget,
-                targetNoteName = targetName,
-                pitchDiffSemitones = diffSemitones,
-                rating = rating,
-                runningScore = running
-            )
-        } else {
-            _scoreState.value = _scoreState.value.copy(
-                isSinging = true,
-                singerMidiNote = pitchResult.midiNote,
-                singerNoteName = pitchResult.noteName,
-                rating = null
-            )
-        }
+        _scoreState.value = _scoreState.value.copy(
+            isSinging = true,
+            singerMidiNote = singerNote,
+            singerNoteName = pitchResult.noteName,
+            targetMidiNote = transposedTarget,
+            targetNoteName = targetName,
+            pitchDiffSemitones = diffSemitones,
+            rating = rating,
+            runningScore = running
+        )
     }
 
     /**
