@@ -63,18 +63,52 @@ object DesktopStageSettingsManager {
         LyricHighlightPalette("Electric Blue", "#00BFFF", Color(0x00, 0xBF, 0xFF))
     )
 
-    private fun resolveSettingsFile(): File {
-        val candidates = listOf(
+    fun getPrimarySettingsFile(): File {
+        val localAppData = System.getenv("LOCALAPPDATA")
+        val baseDir = if (!localAppData.isNullOrBlank()) {
+            File(localAppData, "BosSingKaraokePC")
+        } else {
+            val userHome = System.getProperty("user.home") ?: ""
+            File(userHome, "Documents/BosSing")
+        }
+        if (!baseDir.exists()) {
+            try { baseDir.mkdirs() } catch (_: Exception) {}
+        }
+        return File(baseDir, "bossing_pc_settings.json")
+    }
+
+    fun getLegacySettingsFiles(): List<File> {
+        return listOf(
             File("E:/BosSingKaraokePC/Assets/bossing_pc_settings.json"),
             File("E:/BosSingKaraokePC/bossing_pc_settings.json"),
             File("bossing_pc_settings.json")
         )
-        for (f in candidates) {
-            if (f.exists()) return f
+    }
+
+    private fun resolveSettingsFile(): File {
+        val primary = getPrimarySettingsFile()
+        if (primary.exists()) {
+            return primary
         }
-        val defaultDir = File("E:/BosSingKaraokePC/Assets")
-        if (!defaultDir.exists()) defaultDir.mkdirs()
-        return File(defaultDir, "bossing_pc_settings.json")
+
+        // Primary file missing — check for legacy settings files for one-time migration
+        for (legacy in getLegacySettingsFiles()) {
+            if (legacy.exists() && legacy.isFile && legacy.length() > 0) {
+                try {
+                    val legacySettings = loadSettings(legacy)
+                    saveSettings(legacySettings, primary)
+                    if (primary.exists() && primary.length() > 0) {
+                        println("✅ Migrated BosSingKaraokePC settings from ${legacy.absolutePath} -> ${primary.absolutePath}")
+                        return primary
+                    }
+                } catch (e: Exception) {
+                    println("⚠️ Could not migrate legacy settings: ${e.message}")
+                    return legacy
+                }
+            }
+        }
+
+        return primary
     }
 
     fun loadSettings(targetFile: File? = null): DesktopStageSettings {

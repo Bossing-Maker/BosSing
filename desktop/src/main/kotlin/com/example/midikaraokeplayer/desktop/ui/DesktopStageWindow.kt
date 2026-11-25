@@ -1877,96 +1877,97 @@ class DesktopStageWindow(
             val ribbonX = (w - ribbonW) / 2f
             val ribbonY = (h * 0.38f)
 
-            val oldClip = g2.clip
-            val oldComp = g2.composite
+            // Create isolated child graphics context to guarantee parent g2 state protection
+            val ribbonG2 = g2.create() as Graphics2D
+            try {
+                ribbonG2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
 
-            // 1. Translucent Dark Acrylic Ribbon Container
-            g2.color = Color(8, 12, 22, 190)
-            g2.fill(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
-            g2.color = Color(0x00, 0xBF, 0xFF, 120)
-            g2.stroke = BasicStroke(1.2f)
-            g2.draw(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
+                // 1. Translucent Dark Acrylic Ribbon Container
+                ribbonG2.color = Color(8, 12, 22, 190)
+                ribbonG2.fill(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
+                ribbonG2.color = Color(0x00, 0xBF, 0xFF, 120)
+                ribbonG2.stroke = BasicStroke(1.2f)
+                ribbonG2.draw(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
 
-            // Playhead position at 33.33% from left
-            val playheadX = ribbonX + (ribbonW * 0.3333f)
+                // Playhead position at 33.33% from left
+                val playheadX = ribbonX + (ribbonW * 0.3333f)
 
-            // Clip drawing inside ribbon bounds
-            g2.clip = RoundRectangle2D.Float(ribbonX + 1f, ribbonY + 1f, ribbonW - 2f, ribbonH - 2f, 10f, 10f)
+                // Safe rectangular clip inside ribbon bounds
+                ribbonG2.clipRect(ribbonX.toInt() + 1, ribbonY.toInt() + 1, ribbonW.toInt() - 2, ribbonH.toInt() - 2)
 
-            // 2. Draw Target Melody Note Pills (Cyan #00F5FF)
-            val windowStart = posMs - 1000L
-            val windowEnd = posMs + 2000L
-            val visibleNotes = if (lyricsData.hasMelody) lyricsData.melodyNotes.filter { it.endMs >= windowStart && it.startMs <= windowEnd } else emptyList()
+                // 2. Draw Target Melody Note Pills (Cyan #00F5FF)
+                val windowStart = posMs - 1000L
+                val windowEnd = posMs + 2000L
+                val visibleNotes = if (lyricsData.hasMelody) lyricsData.melodyNotes.filter { it.endMs >= windowStart && it.startMs <= windowEnd } else emptyList()
 
-            // Center Y pitch range dynamically around active or upcoming melody note
-            val activeNote = lyricsData.getActiveMelodyNote(posMs)
-            val refNote = activeNote ?: visibleNotes.firstOrNull()
-            val centerNote = if (refNote != null) (refNote.noteNumber + keyTranspose) else 60 // Middle C
-            val minNote = centerNote - 8
-            val maxNote = centerNote + 8
-            val noteRange = (maxNote - minNote).coerceAtLeast(1)
+                // Center Y pitch range dynamically around active or upcoming melody note
+                val activeNote = lyricsData.getActiveMelodyNote(posMs)
+                val refNote = activeNote ?: visibleNotes.firstOrNull()
+                val centerNote = if (refNote != null) (refNote.noteNumber + keyTranspose) else 60 // Middle C
+                val minNote = centerNote - 8
+                val maxNote = centerNote + 8
+                val noteRange = (maxNote - minNote).coerceAtLeast(1)
 
-            fun pitchToY(midiPitch: Float): Float {
-                val clamped = midiPitch.coerceIn(minNote.toFloat(), maxNote.toFloat())
-                val frac = (clamped - minNote) / noteRange.toFloat()
-                return (ribbonY + ribbonH - 10f) - (frac * (ribbonH - 20f))
-            }
-
-            if (visibleNotes.isNotEmpty()) {
-                for (note in visibleNotes) {
-                    val transposed = (note.noteNumber + keyTranspose).coerceIn(0, 127)
-                    val nx = playheadX + (((note.startMs - posMs) / 3000.0f) * ribbonW)
-                    val nw = ((note.durationMs / 3000.0f) * ribbonW).coerceAtLeast(10f)
-                    val ny = pitchToY(transposed.toFloat()) - 6f
-
-                    g2.color = Color(0x00, 0xAC, 0xC1, 180)
-                    g2.fill(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
-                    g2.color = Color(0x00, 0xF5, 0xFF)
-                    g2.stroke = BasicStroke(1.2f)
-                    g2.draw(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
+                fun pitchToY(midiPitch: Float): Float {
+                    val clamped = midiPitch.coerceIn(minNote.toFloat(), maxNote.toFloat())
+                    val frac = (clamped - minNote) / noteRange.toFloat()
+                    return (ribbonY + ribbonH - 10f) - (frac * (ribbonH - 20f))
                 }
-            }
 
-            // 3. Draw Playhead Vertical Guide Line (Glowing Neon Cyan)
-            g2.color = Color(0x00, 0xF5, 0xFF, 200)
-            g2.stroke = BasicStroke(2f)
-            g2.draw(java.awt.geom.Line2D.Float(playheadX, ribbonY, playheadX, ribbonY + ribbonH))
+                if (visibleNotes.isNotEmpty()) {
+                    for (note in visibleNotes) {
+                        val transposed = (note.noteNumber + keyTranspose).coerceIn(0, 127)
+                        val nx = playheadX + (((note.startMs - posMs) / 3000.0f) * ribbonW)
+                        val nw = ((note.durationMs / 3000.0f) * ribbonW).coerceAtLeast(10f)
+                        val ny = pitchToY(transposed.toFloat()) - 6f
 
-            // 4. Draw Singer Pitch Trajectory Points (Neon Green / Gold / Amber)
-            val pitchHistory = midiPlayer.pitchScorer.getPitchHistorySnapshot()
-            if (pitchHistory.isNotEmpty()) {
-                var prevX = -1f
-                var prevY = -1f
-
-                for (pt in pitchHistory) {
-                    val ageMs = posMs - pt.timestampMs
-                    if (ageMs in 0L..1000L) {
-                        val px = playheadX - ((ageMs / 3000.0f) * ribbonW)
-                        val py = pitchToY(pt.midiNote)
-
-                        val ptColor = when (pt.rating) {
-                            "PERFECT" -> Color(0xFF, 0xD7, 0x00)
-                            "GOOD" -> Color(0x00, 0xF5, 0xA0)
-                            else -> Color(0xFF, 0x98, 0x00)
-                        }
-
-                        g2.color = ptColor
-                        g2.fill(Ellipse2D.Float(px - 3f, py - 3f, 6f, 6f))
-
-                        if (prevX > 0f && prevY > 0f && kotlin.math.abs(px - prevX) < 60f) {
-                            g2.stroke = BasicStroke(2.5f)
-                            g2.draw(java.awt.geom.Line2D.Float(prevX, prevY, px, py))
-                        }
-
-                        prevX = px
-                        prevY = py
+                        ribbonG2.color = Color(0x00, 0xAC, 0xC1, 180)
+                        ribbonG2.fill(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
+                        ribbonG2.color = Color(0x00, 0xF5, 0xFF)
+                        ribbonG2.stroke = BasicStroke(1.2f)
+                        ribbonG2.draw(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
                     }
                 }
-            }
 
-            // Restore clip and composite
-            g2.clip = oldClip
-            g2.composite = oldComp
+                // 3. Draw Playhead Vertical Guide Line (Glowing Neon Cyan)
+                ribbonG2.color = Color(0x00, 0xF5, 0xFF, 200)
+                ribbonG2.stroke = BasicStroke(2f)
+                ribbonG2.draw(java.awt.geom.Line2D.Float(playheadX, ribbonY, playheadX, ribbonY + ribbonH))
+
+                // 4. Draw Singer Pitch Trajectory Points (Neon Green / Gold / Amber)
+                val pitchHistory = midiPlayer.pitchScorer.getPitchHistorySnapshot()
+                if (pitchHistory.isNotEmpty()) {
+                    var prevX = -1f
+                    var prevY = -1f
+
+                    for (pt in pitchHistory) {
+                        val ageMs = posMs - pt.timestampMs
+                        if (ageMs in 0L..1000L) {
+                            val px = playheadX - ((ageMs / 3000.0f) * ribbonW)
+                            val py = pitchToY(pt.midiNote)
+
+                            val ptColor = when (pt.rating) {
+                                "PERFECT" -> Color(0xFF, 0xD7, 0x00)
+                                "GOOD" -> Color(0x00, 0xF5, 0xA0)
+                                else -> Color(0xFF, 0x98, 0x00)
+                            }
+
+                            ribbonG2.color = ptColor
+                            ribbonG2.fill(Ellipse2D.Float(px - 3f, py - 3f, 6f, 6f))
+
+                            if (prevX > 0f && prevY > 0f && kotlin.math.abs(px - prevX) < 60f) {
+                                ribbonG2.stroke = BasicStroke(2.5f)
+                                ribbonG2.draw(java.awt.geom.Line2D.Float(prevX, prevY, px, py))
+                            }
+
+                            prevX = px
+                            prevY = py
+                        }
+                    }
+                }
+            } finally {
+                ribbonG2.dispose() // 100% clean restoration of parent g2 context
+            }
         }
 
         private fun drawLivePitchGuide(g2: Graphics2D, w: Int, h: Int) {

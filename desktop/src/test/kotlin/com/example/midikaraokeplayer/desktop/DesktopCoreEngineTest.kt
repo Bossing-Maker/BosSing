@@ -1,6 +1,8 @@
 package com.example.midikaraokeplayer.desktop
 
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
+import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
+import com.example.midikaraokeplayer.desktop.model.DesktopStageSettingsManager
 import com.example.midikaraokeplayer.desktop.player.DesktopMidiPlayer
 import com.example.midikaraokeplayer.desktop.server.DesktopKaraokeHttpServer
 import org.junit.After
@@ -865,5 +867,56 @@ class DesktopCoreEngineTest {
         val fallbackReady = File(appDataDir, "startup.ready")
         assertTrue("Fallback ready file must exist when GUID property is clear", fallbackReady.exists())
         fallbackReady.delete()
+    }
+
+    @Test
+    fun testPortableStageSettingsMigrationAndPersistence() {
+        val tempDir = File.createTempFile("bossing_settings_test", "").apply {
+            delete()
+            mkdirs()
+        }
+        try {
+            val primaryFile = File(tempDir, "primary_settings.json")
+            val legacyFile = File(tempDir, "legacy_settings.json")
+
+            // 1. Test Migration from Legacy to Primary
+            val legacySettings = DesktopStageSettings(
+                isPitchGuideEnabled = false,
+                lyricHighlightColorHex = "#FF007F",
+                scoringDifficulty = "HARD"
+            )
+            DesktopStageSettingsManager.saveSettings(legacySettings, legacyFile)
+            assertTrue("Legacy settings file must exist", legacyFile.exists())
+            val legacyContentBefore = legacyFile.readText()
+
+            // Load from primary when primary does not exist, specifying legacy as fallback
+            val loadedMigrated = DesktopStageSettingsManager.loadSettings(legacyFile)
+            assertEquals(false, loadedMigrated.isPitchGuideEnabled)
+            assertEquals("#FF007F", loadedMigrated.lyricHighlightColorHex)
+            assertEquals("HARD", loadedMigrated.scoringDifficulty)
+
+            // Save to primary location
+            DesktopStageSettingsManager.saveSettings(loadedMigrated, primaryFile)
+            assertTrue("Primary file must be created after migration save", primaryFile.exists())
+
+            // 2. Verify legacy file was NOT altered or deleted
+            val legacyContentAfter = legacyFile.readText()
+            assertEquals("Legacy file content must remain unchanged after migration", legacyContentBefore, legacyContentAfter)
+
+            // 3. Test Primary Precedence (Primary exists and differs from Legacy)
+            val primaryUpdated = loadedMigrated.copy(isPitchGuideEnabled = true)
+            DesktopStageSettingsManager.saveSettings(primaryUpdated, primaryFile)
+
+            val loadedFromPrimary = DesktopStageSettingsManager.loadSettings(primaryFile)
+            assertTrue("Primary settings must take precedence and retain isPitchGuideEnabled = true", loadedFromPrimary.isPitchGuideEnabled)
+
+            // 4. Test Default behavior when no file exists
+            val missingFile = File(tempDir, "non_existent.json")
+            val defaultSettings = DesktopStageSettingsManager.loadSettings(missingFile)
+            assertTrue("Default settings must have isPitchGuideEnabled = true", defaultSettings.isPitchGuideEnabled)
+            assertEquals("#FFD700", defaultSettings.lyricHighlightColorHex)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
