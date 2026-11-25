@@ -30,8 +30,22 @@ class DesktopPitchScorer(
         val isMicEnabled: Boolean = false
     )
 
+    data class PitchPoint(
+        val midiNote: Float,
+        val timestampMs: Long,
+        val rating: String?
+    )
+
     private val _scoreState = MutableStateFlow(LiveScoreState())
     val scoreState: StateFlow<LiveScoreState> = _scoreState.asStateFlow()
+
+    private val pitchHistoryList = java.util.Collections.synchronizedList(mutableListOf<PitchPoint>())
+
+    fun getPitchHistorySnapshot(): List<PitchPoint> {
+        synchronized(pitchHistoryList) {
+            return pitchHistoryList.toList()
+        }
+    }
 
     // Scoring accumulators
     private var totalVocalFrames = 0
@@ -81,6 +95,7 @@ class DesktopPitchScorer(
         missFrames = 0
         accumulatedScoreSum = 0f
         evaluatedFrameCount = 0
+        pitchHistoryList.clear()
         _scoreState.value = LiveScoreState(isMicEnabled = micCapture.isActive)
     }
 
@@ -105,17 +120,14 @@ class DesktopPitchScorer(
 
         // Find target melody note at current playback position
         val targetNote = currentLyricsData.getActiveMelodyNote(currentPlaybackPositionMs)
-        if (targetNote != null) {
-            val transposedTarget = (targetNote.noteNumber + currentSongKeyTranspose).coerceIn(0, 127)
-            val targetName = YinPitchDetector.midiNoteToName(transposedTarget.toFloat())
-
-            // Octave-neutral pitch difference comparison (singing an octave up/down is accepted)
+        val (transposedTarget, rating) = if (targetNote != null) {
+            val transposed = (targetNote.noteNumber + currentSongKeyTranspose).coerceIn(0, 127)
             val singerNote = pitchResult.midiNote
-            val diffRaw = abs(singerNote - transposedTarget)
+            val diffRaw = abs(singerNote - transposed)
             val diffInOctave = (diffRaw % 12f)
             val diffSemitones = min(diffInOctave, 12f - diffInOctave)
 
-            val rating = when {
+            val r = when {
                 diffSemitones < 0.85f -> {
                     perfectHitFrames++
                     accumulatedScoreSum += 100f
@@ -135,6 +147,25 @@ class DesktopPitchScorer(
                     "MISS"
                 }
             }
+            Pair(transposed, r)
+        } else {
+            Pair(0, null)
+        }
+
+        synchronized(pitchHistoryList) {
+            pitchHistoryList.add(PitchPoint(pitchResult.midiNote, currentPlaybackPositionMs, rating))
+            pitchHistoryList.removeIf { currentPlaybackPositionMs - it.timestampMs > 1000L || currentPlaybackPositionMs < it.timestampMs }
+            while (pitchHistoryList.size > 60) {
+                pitchHistoryList.removeAt(0)
+            }
+        }
+
+        if (targetNote != null && rating != null) {
+            val targetName = YinPitchDetector.midiNoteToName(transposedTarget.toFloat())
+            val singerNote = pitchResult.midiNote
+            val diffRaw = abs(singerNote - transposedTarget)
+            val diffInOctave = (diffRaw % 12f)
+            val diffSemitones = min(diffInOctave, 12f - diffInOctave)
 
             val running = if (evaluatedFrameCount > 0) {
                 (accumulatedScoreSum / evaluatedFrameCount).toInt().coerceIn(50, 100)
@@ -151,7 +182,6 @@ class DesktopPitchScorer(
                 runningScore = running
             )
         } else {
-            // Singing outside of melody note window (freeform or between lines)
             _scoreState.value = _scoreState.value.copy(
                 isSinging = true,
                 singerMidiNote = pitchResult.midiNote,

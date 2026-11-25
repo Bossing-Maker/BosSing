@@ -195,6 +195,7 @@ class DesktopKaraokeWindow(
             val btn = JButton(lbl)
             btn.font = Font("Segoe UI", Font.BOLD, 15)
             btn.isFocusable = false
+            btn.isFocusPainted = false
 
             when (lbl) {
                 "PLAY" -> {
@@ -286,6 +287,7 @@ class DesktopKaraokeWindow(
         btnStage.background = Color(0x00, 0xBF, 0xFF)
         btnStage.foreground = Color(0x08, 0x0B, 0x12)
         btnStage.isFocusable = false
+        btnStage.isFocusPainted = false
         btnStage.font = Font("Segoe UI", Font.BOLD, 12)
         btnStage.toolTipText = "Toggle Stage Screen between TV (Screen 2) and Host Screen (Screen 1)"
         btnStage.addActionListener {
@@ -300,6 +302,7 @@ class DesktopKaraokeWindow(
         btnOpenBosSing.background = Color(0x16, 0x1D, 0x2E)
         btnOpenBosSing.foreground = Color(0xFF, 0xD7, 0x00)
         btnOpenBosSing.isFocusable = false
+        btnOpenBosSing.isFocusPainted = false
         btnOpenBosSing.font = Font("Segoe UI", Font.BOLD, 12)
         btnOpenBosSing.toolTipText = "Open E:\\BosSingKaraokePC\\Assets master folder in Windows Explorer"
         btnOpenBosSing.addActionListener {
@@ -312,6 +315,7 @@ class DesktopKaraokeWindow(
         btnOpenFolder.background = Color(0x16, 0x1D, 0x2E)
         btnOpenFolder.foreground = Color(0x00, 0xF5, 0xA0)
         btnOpenFolder.isFocusable = false
+        btnOpenFolder.isFocusPainted = false
         btnOpenFolder.font = Font("Segoe UI", Font.BOLD, 12)
         btnOpenFolder.toolTipText = "Open Songs in Windows Explorer to drop your MIDI files (.mid)"
         btnOpenFolder.addActionListener {
@@ -329,6 +333,7 @@ class DesktopKaraokeWindow(
         btnRefresh.background = Color(0x16, 0x1D, 0x2E)
         btnRefresh.foreground = Color(0x00, 0xBF, 0xFF)
         btnRefresh.isFocusable = false
+        btnRefresh.isFocusPainted = false
         btnRefresh.font = Font("Segoe UI", Font.BOLD, 12)
         btnRefresh.toolTipText = "Rescan E:\\BosSingKaraokePC\\Assets for songs and SoundFonts"
         btnRefresh.addActionListener {
@@ -343,6 +348,7 @@ class DesktopKaraokeWindow(
         btnSoundFont.background = Color(0x16, 0x1D, 0x2E)
         btnSoundFont.foreground = if (midiPlayer.isSoundFontActive) Color(0x00, 0xF5, 0xA0) else Color(0xFF, 0xD7, 0x00)
         btnSoundFont.isFocusable = false
+        btnSoundFont.isFocusPainted = false
         btnSoundFont.font = Font("Segoe UI", Font.BOLD, 12)
         btnSoundFont.toolTipText = "Configure SoundFont (.sf2) bank or reload E:\\BosSingKaraokePC\\Assets\\SoundFonts"
         btnSoundFont.addActionListener {
@@ -353,6 +359,7 @@ class DesktopKaraokeWindow(
         btnSwitchBgv.background = Color(0x16, 0x1D, 0x2E)
         btnSwitchBgv.foreground = Color(0x00, 0xBF, 0xFF)
         btnSwitchBgv.isFocusable = false
+        btnSwitchBgv.isFocusPainted = false
         btnSwitchBgv.font = Font("Segoe UI", Font.BOLD, 12)
         btnSwitchBgv.toolTipText = "Switch background video (Falls, Sand, SpaceMan, Trees)"
         btnSwitchBgv.addActionListener {
@@ -364,7 +371,7 @@ class DesktopKaraokeWindow(
         btnKiosk.background = Color(0x16, 0x1D, 0x2E)
         btnKiosk.foreground = Color(0xFF, 0xD7, 0x00)
         btnKiosk.isFocusable = false
-        btnKiosk.font = Font("Segoe UI", Font.BOLD, 12)
+        btnKiosk.isFocusPainted = false
         btnKiosk.toolTipText = "Launch Fullscreen Stage View on TV via Microsoft Edge / Chrome"
         btnKiosk.addActionListener {
             val url = "${server.serverUrl}/stage"

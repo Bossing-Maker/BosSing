@@ -106,6 +106,24 @@ class DesktopStageWindow(
     private var lastBgvTimeProgressMs = 0L
 
     init {
+        // Global Swing UIManager Configuration: Remove focus square borders from all buttons
+        try {
+            UIManager.put("Button.focus", Color(0, 0, 0, 0))
+            UIManager.put("Button.focusPainted", false)
+            UIManager.put("Button.select", Color(0, 0, 0, 0))
+            UIManager.put("ToggleButton.focus", Color(0, 0, 0, 0))
+            UIManager.put("RadioButton.focus", Color(0, 0, 0, 0))
+            UIManager.put("CheckBox.focus", Color(0, 0, 0, 0))
+        } catch (_: Exception) {}
+
+        // Auto-load custom SoundFont if saved in persistent stage settings
+        if (stageSettings.customSoundFontPath.isNotEmpty()) {
+            val sfFile = File(stageSettings.customSoundFontPath)
+            if (sfFile.exists() && sfFile.isFile) {
+                midiPlayer.loadSoundFont(sfFile)
+            }
+        }
+
         defaultCloseOperation = EXIT_ON_CLOSE
         setSize(1280, 720)
         minimumSize = Dimension(960, 540)
@@ -935,6 +953,26 @@ class DesktopStageWindow(
                     renderStageFrame()
                     return
                 }
+                // Row 6: SoundFont (.sf2) Bank Picker & Actions (Y ~ 360..398)
+                if (y in 360..398 && isAction) {
+                    if (x in 288..332) {
+                        // Reset SoundFont to default GM soundbank
+                        stageSettings = stageSettings.copy(customSoundFontPath = "")
+                        DesktopStageSettingsManager.saveSettings(stageSettings)
+                        val defaultSf = repository.findSoundFontFile()
+                        if (defaultSf != null) {
+                            midiPlayer.loadSoundFont(defaultSf)
+                        }
+                    } else if (x in 336..380) {
+                        // Open SoundFonts directory in Windows Explorer
+                        openSoundFontsFolder()
+                    } else {
+                        // Browse file chooser for .sf2 SoundFont
+                        showSoundFontChooserDialog()
+                    }
+                    renderStageFrame()
+                    return
+                }
             }
             2 -> { // 📱 PARTY & SYSTEM
                 // Row 0: Scoring Difficulty (Y ~ 96..134)
@@ -982,6 +1020,59 @@ class DesktopStageWindow(
                     return
                 }
             }
+        }
+    }
+
+    fun showSoundFontChooserDialog() {
+        val initialDir = if (stageSettings.customSoundFontPath.isNotEmpty() && File(stageSettings.customSoundFontPath).exists()) {
+            File(stageSettings.customSoundFontPath).parentFile
+        } else {
+            val assetsSf = File("E:/BosSingKaraokePC/Assets/SoundFonts")
+            if (assetsSf.exists()) assetsSf else File("E:/BosSingKaraokePC")
+        }
+
+        val chooser = JFileChooser(initialDir)
+        chooser.dialogTitle = "Select SoundFont (.sf2) Bank for BosSingKaraokePC"
+        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("SoundFont Files (*.sf2)", "sf2")
+
+        val res = chooser.showOpenDialog(this)
+        if (res == JFileChooser.APPROVE_OPTION) {
+            val selected = chooser.selectedFile
+            if (selected != null && selected.exists()) {
+                val ok = midiPlayer.loadSoundFont(selected)
+                if (ok) {
+                    stageSettings = stageSettings.copy(customSoundFontPath = selected.absolutePath)
+                    DesktopStageSettingsManager.saveSettings(stageSettings)
+                    JOptionPane.showMessageDialog(
+                        this,
+                        "✅ SoundFont Loaded Successfully!\nBank: ${selected.name}\nInstruments: ${midiPlayer.activeInstrumentCount}\nLocation: ${selected.absolutePath}",
+                        "SoundFont Active — BosSingKaraokePC",
+                        JOptionPane.INFORMATION_MESSAGE
+                    )
+                } else {
+                    JOptionPane.showMessageDialog(
+                        this,
+                        "⚠️ Could not load SoundFont bank: ${selected.name}",
+                        "SoundFont Error",
+                        JOptionPane.ERROR_MESSAGE
+                    )
+                }
+            }
+        }
+    }
+
+    fun openSoundFontsFolder() {
+        val sfFolder = repository.findSoundFontFile()?.parentFile
+            ?: File(System.getProperty("user.home"), "Documents/BosSing/SoundFonts")
+        if (!sfFolder.exists()) sfFolder.mkdirs()
+        try {
+            if (Desktop.isDesktopSupported()) {
+                Desktop.getDesktop().open(sfFolder)
+            } else {
+                JOptionPane.showMessageDialog(this, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
+            }
+        } catch (e: Exception) {
+            JOptionPane.showMessageDialog(this, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
         }
     }
 
@@ -1776,7 +1867,111 @@ class DesktopStageWindow(
             }
         }
 
+        private fun drawLivePitchRibbon(g2: Graphics2D, w: Int, h: Int) {
+            val lyricsData = midiPlayer.playbackState.value.lyricsData
+            val posMs = midiPlayer.playbackState.value.currentPositionMs
+            val keyTranspose = midiPlayer.playbackState.value.currentKey
+
+            val ribbonW = (w * 0.70f).coerceIn(400f, 900f)
+            val ribbonH = 64f
+            val ribbonX = (w - ribbonW) / 2f
+            val ribbonY = (h * 0.38f)
+
+            val oldClip = g2.clip
+            val oldComp = g2.composite
+
+            // 1. Translucent Dark Acrylic Ribbon Container
+            g2.color = Color(8, 12, 22, 190)
+            g2.fill(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
+            g2.color = Color(0x00, 0xBF, 0xFF, 120)
+            g2.stroke = BasicStroke(1.2f)
+            g2.draw(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
+
+            // Playhead position at 33.33% from left
+            val playheadX = ribbonX + (ribbonW * 0.3333f)
+
+            // Clip drawing inside ribbon bounds
+            g2.clip = RoundRectangle2D.Float(ribbonX + 1f, ribbonY + 1f, ribbonW - 2f, ribbonH - 2f, 10f, 10f)
+
+            // 2. Draw Target Melody Note Pills (Cyan #00F5FF)
+            val windowStart = posMs - 1000L
+            val windowEnd = posMs + 2000L
+            val visibleNotes = if (lyricsData.hasMelody) lyricsData.melodyNotes.filter { it.endMs >= windowStart && it.startMs <= windowEnd } else emptyList()
+
+            // Center Y pitch range dynamically around active or upcoming melody note
+            val activeNote = lyricsData.getActiveMelodyNote(posMs)
+            val refNote = activeNote ?: visibleNotes.firstOrNull()
+            val centerNote = if (refNote != null) (refNote.noteNumber + keyTranspose) else 60 // Middle C
+            val minNote = centerNote - 8
+            val maxNote = centerNote + 8
+            val noteRange = (maxNote - minNote).coerceAtLeast(1)
+
+            fun pitchToY(midiPitch: Float): Float {
+                val clamped = midiPitch.coerceIn(minNote.toFloat(), maxNote.toFloat())
+                val frac = (clamped - minNote) / noteRange.toFloat()
+                return (ribbonY + ribbonH - 10f) - (frac * (ribbonH - 20f))
+            }
+
+            if (visibleNotes.isNotEmpty()) {
+                for (note in visibleNotes) {
+                    val transposed = (note.noteNumber + keyTranspose).coerceIn(0, 127)
+                    val nx = playheadX + (((note.startMs - posMs) / 3000.0f) * ribbonW)
+                    val nw = ((note.durationMs / 3000.0f) * ribbonW).coerceAtLeast(10f)
+                    val ny = pitchToY(transposed.toFloat()) - 6f
+
+                    g2.color = Color(0x00, 0xAC, 0xC1, 180)
+                    g2.fill(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
+                    g2.color = Color(0x00, 0xF5, 0xFF)
+                    g2.stroke = BasicStroke(1.2f)
+                    g2.draw(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
+                }
+            }
+
+            // 3. Draw Playhead Vertical Guide Line (Glowing Neon Cyan)
+            g2.color = Color(0x00, 0xF5, 0xFF, 200)
+            g2.stroke = BasicStroke(2f)
+            g2.draw(java.awt.geom.Line2D.Float(playheadX, ribbonY, playheadX, ribbonY + ribbonH))
+
+            // 4. Draw Singer Pitch Trajectory Points (Neon Green / Gold / Amber)
+            val pitchHistory = midiPlayer.pitchScorer.getPitchHistorySnapshot()
+            if (pitchHistory.isNotEmpty()) {
+                var prevX = -1f
+                var prevY = -1f
+
+                for (pt in pitchHistory) {
+                    val ageMs = posMs - pt.timestampMs
+                    if (ageMs in 0L..1000L) {
+                        val px = playheadX - ((ageMs / 3000.0f) * ribbonW)
+                        val py = pitchToY(pt.midiNote)
+
+                        val ptColor = when (pt.rating) {
+                            "PERFECT" -> Color(0xFF, 0xD7, 0x00)
+                            "GOOD" -> Color(0x00, 0xF5, 0xA0)
+                            else -> Color(0xFF, 0x98, 0x00)
+                        }
+
+                        g2.color = ptColor
+                        g2.fill(Ellipse2D.Float(px - 3f, py - 3f, 6f, 6f))
+
+                        if (prevX > 0f && prevY > 0f && kotlin.math.abs(px - prevX) < 60f) {
+                            g2.stroke = BasicStroke(2.5f)
+                            g2.draw(java.awt.geom.Line2D.Float(prevX, prevY, px, py))
+                        }
+
+                        prevX = px
+                        prevY = py
+                    }
+                }
+            }
+
+            // Restore clip and composite
+            g2.clip = oldClip
+            g2.composite = oldComp
+        }
+
         private fun drawLivePitchGuide(g2: Graphics2D, w: Int, h: Int) {
+            drawLivePitchRibbon(g2, w, h)
+
             val scoreState = midiPlayer.pitchScorer.scoreState.value
             if (!scoreState.isSinging || scoreState.rating == null) return
 
@@ -1872,40 +2067,77 @@ class DesktopStageWindow(
         }
 
         private fun drawLyrics(g2: Graphics2D, w: Int, h: Int, state: DesktopMidiPlayer.State) {
-            val line1 = state.activeLine?.text ?: "♪ ♪ ♪"
-            val line2 = state.nextLine?.text ?: ""
+            val lyricsData = state.lyricsData
+            val activeLine = state.activeLine
+            val nextLine = state.nextLine
 
-            val baseSize = (h * 0.065f).coerceIn(24f, 52f)
-            val fontSize = (baseSize * stageSettings.lyricFontScale).coerceIn(20f, 75f)
-            val font = Font("Segoe UI", Font.BOLD, fontSize.toInt())
+            // Determine active line's chronological index in song lyrics list
+            val activeIdx = if (activeLine != null && lyricsData.lines.isNotEmpty()) {
+                lyricsData.lines.indexOf(activeLine).coerceAtLeast(0)
+            } else 0
+
+            val isEvenActive = (activeIdx % 2 == 0)
+
+            // Determine Top Line (Line 1) and Bottom Line (Line 2) text
+            val activeText = activeLine?.text ?: "♪ ♪ ♪"
+            val nextText = nextLine?.text ?: ""
+
+            val topTextRaw = if (isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "♪ ♪ ♪"
+            val botTextRaw = if (!isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "♪ ♪ ♪"
+
+            val topText = if (topTextRaw.isBlank()) "♪ ♪ ♪" else topTextRaw
+            val botText = if (botTextRaw.isBlank()) "♪ ♪ ♪" else botTextRaw
+
+            val baseSize = (h * 0.058f).coerceIn(22f, 48f)
+            val desiredSize = (baseSize * stageSettings.lyricFontScale).coerceIn(18f, 68f)
+
+            // Dynamic Font Bounds Protection to prevent overlapping or clipping
+            val maxSpaceH = (h * 0.30f).toInt()
+            var font = Font("Segoe UI", Font.BOLD, desiredSize.toInt())
             g2.font = font
+            var fm = g2.fontMetrics
 
-            val fm = g2.fontMetrics
-            val l1W = fm.stringWidth(line1)
-            val l2W = fm.stringWidth(line2)
-
-            val l1X = (w - l1W) / 2
-            val l1Y = (h * 0.65f).toInt()
-
-            val l2X = (w - l2W) / 2
-            val l2Y = l1Y + fm.height + 12
-
-            // Line 1: Base (Cyan with Black Outline)
-            drawOutlinedText(g2, line1, l1X, l1Y, Color(0x00, 0xBF, 0xFF), Color.BLACK)
-
-            // Line 1: Swept Active Syllables (Highlighted with stageSettings.highlightColor)
-            val sweep = state.sweepProgress.coerceIn(0f, 1f)
-            if (sweep > 0f) {
-                val clipW = (l1W * sweep).toInt()
-                val oldClip = g2.clip
-                g2.clipRect(l1X, l1Y - fm.ascent, clipW, fm.height + 8)
-                drawOutlinedText(g2, line1, l1X, l1Y, stageSettings.highlightColor, stageSettings.outlineColor)
-                g2.clip = oldClip
+            if (fm.height * 2 + 24 > maxSpaceH) {
+                val clampedSize = (maxSpaceH / 2.6f).coerceIn(18f, 54f)
+                font = Font("Segoe UI", Font.BOLD, clampedSize.toInt())
+                g2.font = font
+                fm = g2.fontMetrics
             }
 
-            // Line 2: Upcoming Line (Subdued White / Slate)
-            if (line2.isNotEmpty()) {
-                drawOutlinedText(g2, line2, l2X, l2Y, Color(0xCF, 0xD8, 0xDC), Color.BLACK)
+            val topW = fm.stringWidth(topText)
+            val botW = fm.stringWidth(botText)
+
+            val topX = (w - topW) / 2
+            val topY = (h * 0.62f).toInt()
+
+            val lineSpacing = (fm.height * 1.28f).toInt().coerceAtLeast(36)
+            val botX = (w - botW) / 2
+            val botY = topY + lineSpacing
+
+            val sweep = state.sweepProgress.coerceIn(0f, 1f)
+
+            if (isEvenActive) {
+                // Top Line is Active & Sweeping, Bottom Line is Subdued Next
+                drawOutlinedText(g2, topText, topX, topY, Color(0x00, 0xBF, 0xFF), Color.BLACK)
+                if (sweep > 0f) {
+                    val clipW = (topW * sweep).toInt()
+                    val oldClip = g2.clip
+                    g2.clipRect(topX, topY - fm.ascent, clipW, fm.height + 8)
+                    drawOutlinedText(g2, topText, topX, topY, stageSettings.highlightColor, stageSettings.outlineColor)
+                    g2.clip = oldClip
+                }
+                drawOutlinedText(g2, botText, botX, botY, Color(0xCF, 0xD8, 0xDC), Color.BLACK)
+            } else {
+                // Bottom Line is Active & Sweeping, Top Line is Subdued Next
+                drawOutlinedText(g2, topText, topX, topY, Color(0xCF, 0xD8, 0xDC), Color.BLACK)
+                drawOutlinedText(g2, botText, botX, botY, Color(0x00, 0xBF, 0xFF), Color.BLACK)
+                if (sweep > 0f) {
+                    val clipW = (botW * sweep).toInt()
+                    val oldClip = g2.clip
+                    g2.clipRect(botX, botY - fm.ascent, clipW, fm.height + 8)
+                    drawOutlinedText(g2, botText, botX, botY, stageSettings.highlightColor, stageSettings.outlineColor)
+                    g2.clip = oldClip
+                }
             }
         }
 
@@ -2365,41 +2597,55 @@ class DesktopStageWindow(
                     val realIdx = queueScrollOffset + i
                     val ry = (startY + (i * rowH)).toFloat()
                     val q = visibleQueue[i]
+                    val isNextSong = (realIdx == 0)
 
-                    g2.color = Color(0, 0, 0, 80)
+                    // Card Background Drop-Shadow & Metallic Dark Acrylic Fill
+                    g2.color = Color(0, 0, 0, 90)
                     g2.fill(RoundRectangle2D.Float(dx + 18, ry + 2f, 364f, 44f, 8f, 8f))
-                    g2.paint = GradientPaint(dx + 18, ry, Color(0x1F, 0x2A, 0x40), dx + 18, ry + 44f, Color(0x11, 0x18, 0x28))
+
+                    val topCardColor = if (isNextSong) Color(0x26, 0x33, 0x4D) else Color(0x1F, 0x2A, 0x40)
+                    val botCardColor = if (isNextSong) Color(0x15, 0x20, 0x33) else Color(0x11, 0x18, 0x28)
+                    g2.paint = GradientPaint(dx + 18, ry, topCardColor, dx + 18, ry + 44f, botCardColor)
                     g2.fill(RoundRectangle2D.Float(dx + 18, ry, 364f, 44f, 8f, 8f))
-                    g2.color = Color(40, 55, 80)
-                    g2.stroke = BasicStroke(1f)
+
+                    // Border Rim: Gold highlight for #1 UP NEXT song, deep navy for subsequent songs
+                    g2.color = if (isNextSong) Color(0xFF, 0xD7, 0x00) else Color(40, 58, 85)
+                    g2.stroke = BasicStroke(if (isNextSong) 1.5f else 1f)
                     g2.draw(RoundRectangle2D.Float(dx + 18, ry, 364f, 44f, 8f, 8f))
 
+                    // Index Badge / Rank Number
                     g2.font = Font("Segoe UI", Font.BOLD, 13)
-                    g2.color = Color(0x00, 0xF5, 0xA0)
-                    g2.drawString("#${realIdx + 1}", dx + 26, ry + 20f)
+                    g2.color = if (isNextSong) Color(0xFF, 0xD7, 0x00) else Color(0x00, 0xF5, 0xA0)
+                    g2.drawString("#${realIdx + 1}", dx + 24, ry + 20f)
 
+                    // Song Title
+                    g2.font = Font("Segoe UI", Font.BOLD, 12)
                     g2.color = Color.WHITE
-                    g2.drawString(q.title.take(16), dx + 56, ry + 20f)
+                    val displayTitle = if (q.title.length > 15) q.title.take(14) + "…" else q.title
+                    g2.drawString(displayTitle, dx + 54, ry + 18f)
 
+                    // Subtitle: Artist & Singer Attribution Badge
                     g2.font = Font("Segoe UI", Font.PLAIN, 10)
-                    g2.color = Color(160, 175, 195)
-                    g2.drawString("👤 ${q.singerName}", dx + 56, ry + 35f)
+                    val displayArtist = if (q.artist.isNotBlank() && q.artist != "Unknown") q.artist.take(12) else ""
+                    val subtitle = if (displayArtist.isNotEmpty()) "${displayArtist} • 👤 ${q.singerName.take(10)}" else "👤 ${q.singerName.take(14)}"
+                    g2.color = Color(160, 180, 205)
+                    g2.drawString(subtitle, dx + 54, ry + 34f)
 
-                    // 3D Play Button [▶]
+                    // 3D Play / Sing Now Button [▶] (Exact click bounds x in 250..292)
                     draw3DButton(
                         g2, text = "▶", x = dx + 250, y = ry + 8, w = 40f, h = 28f,
                         topColor = Color(0x00, 0xAC, 0xC1), bottomColor = Color(0x00, 0x60, 0x64),
                         rimColor = Color(0x00, 0xF5, 0xFF), fontSize = 12, cornerRadius = 6f
                     )
 
-                    // 3D Remove Button [✕]
+                    // 3D Remove Button [✕] (Exact click bounds x in 298..340)
                     draw3DButton(
                         g2, text = "✕", x = dx + 298, y = ry + 8, w = 40f, h = 28f,
                         topColor = Color(0xD8, 0x1B, 0x60), bottomColor = Color(0x88, 0x0E, 0x4F),
                         rimColor = Color(0xFF, 0x40, 0x81), fontSize = 12, cornerRadius = 6f
                     )
 
-                    // 3D Priority Up Button [▲]
+                    // 3D Priority Up Button [▲] (Exact click bounds x in 346..382)
                     draw3DButton(
                         g2, text = "▲", x = dx + 346, y = ry + 8, w = 34f, h = 28f,
                         topColor = Color(0xF5, 0x7C, 0x00), bottomColor = Color(0xA0, 0x40, 0x00),
@@ -2553,6 +2799,45 @@ class DesktopStageWindow(
 
                     // Row 5: Synthesizer Engine (Y = 316f)
                     draw3DCompactSettingRow(g2, dx, 316f, "Synthesizer Engine", stageSettings.synthEngine, Color(0xFF, 0xE6, 0x00))
+
+                    // Row 6: Active SoundFont (.sf2) Card & Quick Actions (Y = 360f)
+                    val sfY = 360f
+                    val sfH = 38f
+                    val sfName = midiPlayer.activeSoundFontName?.take(15) ?: "Default GM"
+                    val isSfActive = midiPlayer.isSoundFontActive
+                    val statusText = if (isSfActive) "LOADED" else "DEFAULT"
+                    val statusColor = if (isSfActive) Color(0x00, 0xF5, 0xA0) else Color(0xFF, 0xD7, 0x00)
+
+                    g2.color = Color(16, 24, 40)
+                    g2.fill(RoundRectangle2D.Float(dx + 16f, sfY, 368f, sfH, 8f, 8f))
+                    g2.color = Color(35, 50, 75)
+                    g2.stroke = BasicStroke(1.2f)
+                    g2.draw(RoundRectangle2D.Float(dx + 16f, sfY, 368f, sfH, 8f, 8f))
+
+                    g2.font = Font("Segoe UI", Font.BOLD, 11)
+                    g2.color = statusColor
+                    g2.drawString("🎹 [$statusText] $sfName", dx + 24f, sfY + 23f)
+
+                    // 3D Browse Button [📁]
+                    draw3DButton(
+                        g2, text = "📁", x = dx + 240f, y = sfY + 5f, w = 42f, h = 28f,
+                        topColor = Color(0x00, 0xAC, 0xC1), bottomColor = Color(0x00, 0x60, 0x64),
+                        rimColor = Color(0x00, 0xF5, 0xFF), fontSize = 12, cornerRadius = 5f
+                    )
+
+                    // 3D Reset Button [🔄]
+                    draw3DButton(
+                        g2, text = "🔄", x = dx + 288f, y = sfY + 5f, w = 42f, h = 28f,
+                        topColor = Color(0xF5, 0x7C, 0x00), bottomColor = Color(0xA0, 0x40, 0x00),
+                        rimColor = Color(0xFF, 0xB7, 0x4D), fontSize = 12, cornerRadius = 5f
+                    )
+
+                    // 3D Open Folder Button [📂]
+                    draw3DButton(
+                        g2, text = "📂", x = dx + 336f, y = sfY + 5f, w = 42f, h = 28f,
+                        topColor = Color(0x1E, 0x88, 0xE5), bottomColor = Color(0x0D, 0x47, 0xA1),
+                        rimColor = Color(0x64, 0xB5, 0xF6), fontSize = 12, cornerRadius = 5f
+                    )
                 }
                 2 -> { // 📱 PARTY & SYSTEM
                     // Row 0: Scoring Difficulty (Y = 96f)

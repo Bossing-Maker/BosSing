@@ -55,6 +55,40 @@ class YinPitchDetector(
             return PitchResult(0f, 0f, "--", 0f, false, 0f)
         }
 
+        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+            val shortBuf = ShortArray(n)
+            for (i in 0 until n) {
+                shortBuf[i] = (buffer[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+            }
+
+            val rustResult = runCatching {
+                com.example.midikaraokeplayer.RustBridge.detectPitch(
+                    pcm = shortBuf,
+                    length = n,
+                    sampleRate = sampleRate.toInt(),
+                    threshold = threshold,
+                    minRmsThreshold = silenceThreshold
+                )
+            }.getOrNull()
+
+            if (rustResult != null && rustResult.size >= 5) {
+                val freq = rustResult[0]
+                val midiFloat = rustResult[1]
+                val clarity = rustResult[2]
+                val rms = rustResult[3]
+                if (freq > 0f) {
+                    return PitchResult(
+                        pitchHz = freq,
+                        midiNote = midiFloat,
+                        noteName = midiNoteToName(midiFloat),
+                        rmsVolume = rms,
+                        isVoiced = true,
+                        certainty = clarity
+                    )
+                }
+            }
+        }
+
         // 1. Calculate RMS volume (energy)
         var sumSquares = 0f
         for (i in 0 until n) {

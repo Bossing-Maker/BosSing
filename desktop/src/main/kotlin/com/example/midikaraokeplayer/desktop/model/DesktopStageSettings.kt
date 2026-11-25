@@ -24,7 +24,8 @@ data class DesktopStageSettings(
     val masterVolume: Float = 0.80f, // 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00
     val midiReverbLevel: Float = 0.35f, // 0.0, 0.15, 0.35, 0.55, 0.75
     val isVocalDuckingEnabled: Boolean = true,
-    val synthEngine: String = "BASSMIDI HD"
+    val synthEngine: String = "BASSMIDI HD",
+    val customSoundFontPath: String = ""
 ) {
     val highlightColor: Color
         get() = try {
@@ -97,7 +98,8 @@ object DesktopStageSettingsManager {
                 masterVolume = json.optDouble("masterVolume", 0.80).toFloat(),
                 midiReverbLevel = json.optDouble("midiReverbLevel", 0.35).toFloat(),
                 isVocalDuckingEnabled = json.optBoolean("isVocalDuckingEnabled", true),
-                synthEngine = json.optString("synthEngine", "BASSMIDI HD")
+                synthEngine = json.optString("synthEngine", "BASSMIDI HD"),
+                customSoundFontPath = json.optString("customSoundFontPath", "")
             )
         } catch (_: Exception) {
             DesktopStageSettings()
@@ -123,6 +125,7 @@ object DesktopStageSettingsManager {
                 put("midiReverbLevel", settings.midiReverbLevel)
                 put("isVocalDuckingEnabled", settings.isVocalDuckingEnabled)
                 put("synthEngine", settings.synthEngine)
+                put("customSoundFontPath", settings.customSoundFontPath)
             }
             file.writeText(json.toString(2), StandardCharsets.UTF_8)
         } catch (_: Exception) {}

@@ -35,6 +35,45 @@ object DesktopLyricsExtractor {
     fun parseMidiBytes(bytes: ByteArray): DesktopLyricsData {
         if (bytes.size < 14) return DesktopLyricsData()
 
+        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+            val rustPayload = runCatching {
+                com.example.midikaraokeplayer.RustBridge.extractLyricsRaw(bytes)
+            }.getOrNull()
+
+            if (!rustPayload.isNullOrEmpty()) {
+                var timeDivision = 120
+                val tempoChanges = mutableListOf<TempoChange>()
+                val rawTokens = mutableListOf<RawLyricToken>()
+
+                rustPayload.lineSequence().forEach { line ->
+                    if (line.startsWith("DIV:")) {
+                        timeDivision = line.substring(4).toIntOrNull()?.coerceAtLeast(1) ?: 120
+                    } else if (line.startsWith("TEMPO:")) {
+                        val parts = line.substring(6).split(',')
+                        if (parts.size == 2) {
+                            val tick = parts[0].toLongOrNull() ?: 0L
+                            val us = parts[1].toLongOrNull() ?: 500000L
+                            tempoChanges.add(TempoChange(tick, us))
+                        }
+                    } else if (line.startsWith("TOKEN:")) {
+                        val tabIdx = line.indexOf('\t', 6)
+                        if (tabIdx != -1) {
+                            val tick = line.substring(6, tabIdx).toLongOrNull() ?: 0L
+                            val text = line.substring(tabIdx + 1)
+                            rawTokens.add(RawLyricToken(tick, text))
+                        }
+                    }
+                }
+
+                if (rawTokens.isNotEmpty()) {
+                    tempoChanges.sortBy { it.tick }
+                    rawTokens.sortBy { it.tick }
+                    val assembledLines = assembleSyllablesIntoLines(rawTokens, timeDivision, tempoChanges)
+                    return DesktopLyricsData(lines = assembledLines)
+                }
+            }
+        }
+
         val stream = ByteArrayInputStream(bytes)
 
         // 1. Read MThd Chunk
