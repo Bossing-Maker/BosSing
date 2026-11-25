@@ -49,7 +49,7 @@ class YinPitchDetector(
     /**
      * Analyzes a mono float buffer (normalized between -1.0f and 1.0f) and detects pitch.
      */
-    fun process(buffer: FloatArray, silenceThreshold: Float = 0.02f): PitchResult {
+    fun process(buffer: FloatArray, silenceThreshold: Float = 0.008f): PitchResult {
         val n = buffer.size.coerceAtMost(bufferSize)
         if (n < halfBuffer) {
             return PitchResult(0f, 0f, "--", 0f, false, 0f)
