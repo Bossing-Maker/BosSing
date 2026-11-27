@@ -73,8 +73,8 @@ class BassMidiSynthesizer(private val context: Context) {
                 if (font != 0) {
                     primaryFontHandle = font
                     loadedPrimaryPath = path
-                    // Slight presence boost on SoundFont samples so BASSMIDI HD sounds punchy and vivid
-                    BASSMIDI.BASS_MIDI_FontSetVolume(font, 1.15f)
+                    // Presence boost on SoundFont samples so BASSMIDI HD matches Sonivox loudness
+                    BASSMIDI.BASS_MIDI_FontSetVolume(font, 1.45f)
                     Log.i(TAG, "Mounted Primary SoundFont successfully: $path (Handle: $font)")
                     true
                 } else {
@@ -107,7 +107,7 @@ class BassMidiSynthesizer(private val context: Context) {
                     if (secFont != 0) {
                         secondaryFontHandle = secFont
                         loadedSecondaryPath = secPath
-                        BASSMIDI.BASS_MIDI_FontSetVolume(secFont, 1.15f)
+                        BASSMIDI.BASS_MIDI_FontSetVolume(secFont, 1.45f)
                         Log.i(TAG, "Mounted Secondary HD SoundFont successfully: $secPath (Handle: $secFont)")
                     }
                 }
@@ -155,8 +155,12 @@ class BassMidiSynthesizer(private val context: Context) {
 
         val arr = fontConfigs.toTypedArray()
         BASSMIDI.BASS_MIDI_StreamSetFonts(stream, arr, arr.size)
-        BASSMIDI.BASS_MIDI_StreamLoadSamples(stream)
     }
+
+    /**
+     * Returns true if SoundFonts are already loaded and mounted in the BASSMIDI synthesizer.
+     */
+    fun hasLoadedSoundFonts(): Boolean = primaryFontHandle != 0
 
     /**
      * Creates a high-definition BASSMIDI stream from a raw MIDI file with Sinc interpolation and reverb.
@@ -223,7 +227,8 @@ class BassMidiSynthesizer(private val context: Context) {
     fun setVolume(volumeFraction: Float): Boolean {
         val stream = activeStream
         if (stream == 0) return false
-        return BASS.BASS_ChannelSetAttribute(stream, BASS.BASS_ATTRIB_VOL, volumeFraction.coerceIn(0f, 1f))
+        // Allow up to 3.0f (Overdrive / High Gain boost) for maximum punch on stereo/TV amplifiers
+        return BASS.BASS_ChannelSetAttribute(stream, BASS.BASS_ATTRIB_VOL, volumeFraction.coerceIn(0f, 3f))
     }
 
     fun setSpeed(speedMultiplier: Float): Boolean {

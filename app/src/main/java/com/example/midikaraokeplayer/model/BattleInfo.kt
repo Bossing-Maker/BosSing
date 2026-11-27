@@ -35,7 +35,10 @@ data class BattleMatch(
 }
 
 object BattleHelper {
-    private val DELIMITERS = listOf(" vs ", " VS ", " Vs ", " ⚔️ ", " vs. ", " VS. ", " 🎤 ", " & ", " AND ", " and ", " + ")
+    private val DELIMITERS = listOf(
+        " vs ", " VS ", " Vs ", " ⚔️ ", " vs. ", " VS. ", " 🎤 ", " & ", " AND ", " and ", " + ",
+        " - ", "-", " / ", "/", " v ", " V "
+    )
 
     fun parseBattleSingers(raw: String?): Pair<String, String>? {
         if (raw.isNullOrBlank()) return null
@@ -60,9 +63,20 @@ object BattleHelper {
         if (voicedFrames <= 0) return 0
         val accuracy = (matchedFrames.toFloat() / voicedFrames).coerceIn(0f, 1f)
         val targetScore = (difficulty.baseScore + (accuracy * difficulty.maxBonus).toInt()).coerceIn(50, 100)
-        // Smoothly ramp the bar up over ~35 voiced frames (~1.2s of singing) so the bar visibly rises as they sing
-        val rampProgress = (voicedFrames / 35f).coerceIn(0.10f, 1.0f)
-        return (targetScore * rampProgress).toInt().coerceIn(1, 100)
+        // Responsive live bar climb (~25 active ticks = ~2.5s of singing to reach target live score)
+        val rampProgress = (voicedFrames / 25f).coerceIn(0.20f, 1.0f)
+        val rawScore = kotlin.math.ceil(targetScore * rampProgress).toInt()
+        return rawScore.coerceIn(15, 100)
+    }
+
+    fun computeFinalSingerScore(
+        voicedFrames: Int,
+        matchedFrames: Int,
+        difficulty: ScoringDifficulty
+    ): Int {
+        if (voicedFrames < 2) return 0
+        val accuracy = (matchedFrames.toFloat() / voicedFrames).coerceIn(0f, 1f)
+        return (difficulty.baseScore + (accuracy * difficulty.maxBonus).toInt()).coerceIn(50, 100)
     }
 
     fun calculateBattleMatch(

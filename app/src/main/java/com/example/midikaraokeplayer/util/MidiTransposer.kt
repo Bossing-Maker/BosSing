@@ -57,6 +57,22 @@ object MidiTransposer {
         }
         if (midiBytes.size < 14) return midiBytes.clone()
 
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_MIDI_TRANSPOSER) {
+            val rustBytes = runCatching {
+                com.example.midikaraokeplayer.RustBridge.processMidi(
+                    midiBytes = midiBytes,
+                    semitones = semitones,
+                    tempoMultiplier = tempoMultiplier,
+                    muteMelody = muteMelody,
+                    melodyVolumeMultiplier = melodyVolumeMultiplier
+                )
+            }.getOrNull()
+
+            if (rustBytes != null) {
+                return rustBytes
+            }
+        }
+
         val output = midiBytes.clone()
         val stream = ByteArrayInputStream(output)
 

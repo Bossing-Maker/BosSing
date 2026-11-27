@@ -371,7 +371,7 @@ class KaraokeHttpServer(
                 path == "/api/rate" && method == "POST" -> handleRateSong(output, requestBody)
                 path == "/api/greeting" && method == "POST" -> handleGreeting(output, requestBody)
                 path == "/api/checkin" && method == "POST" -> handleCheckIn(output, requestBody, clientIp)
-                path == "/api/roulette/spin" -> handleRouletteSpin(output)
+                path == "/api/roulette/spin" -> handleRouletteSpin(output, queryString)
                 path == "/api/lyrics" -> serveLyrics(output)
                 else -> serveNotFound(output)
             }
@@ -518,15 +518,38 @@ class KaraokeHttpServer(
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
-    private fun handleRouletteSpin(output: OutputStream) {
+    private fun handleRouletteSpin(output: OutputStream, queryString: String = "") {
         onControlAction("roulette_spin")
+
+        val modeParam = queryString.split("&")
+            .firstOrNull { it.startsWith("mode=") }
+            ?.substringAfter("mode=")
+            ?.lowercase(java.util.Locale.ROOT) ?: ""
 
         val status = getStatus()
         val registeredSingers = (listOfNotNull(status.currentSinger.takeIf { it.isNotBlank() }) +
                 status.queuedSongs.mapNotNull { it.singerName?.takeIf { s -> s.isNotBlank() } } +
                 checkedInSingers)
-            .distinctBy { it.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase().ifBlank { it.lowercase() } }
-        val chosenSinger = if (registeredSingers.isNotEmpty()) registeredSingers.random() else "Mystery Singer 🎤"
+            .flatMap { raw ->
+                com.example.midikaraokeplayer.model.BattleHelper.parseBattleSingers(raw)?.let { listOf(it.first, it.second) }
+                    ?: listOf(raw)
+            }
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase().ifBlank { it.lowercase() } }
+
+        val chosenSinger = if (modeParam == "battle") {
+            when {
+                registeredSingers.size >= 2 -> {
+                    val shuffled = registeredSingers.shuffled()
+                    "${shuffled[0]} vs ${shuffled[1]}"
+                }
+                registeredSingers.size == 1 -> "${registeredSingers[0]} vs Challenger 2"
+                else -> "Singer 1 vs Singer 2"
+            }
+        } else {
+            if (registeredSingers.isNotEmpty()) registeredSingers.random() else "Mystery Singer 🎤"
+        }
 
         val challenges = listOf(
             Triple("🎸", "90s Rock / Aegis", listOf("aegis", "rock", "eraserheads", "rivermaya", "queen", "parokya", "siakol", "scorpions", "journey", "bon jovi", "metallica", "guns")),
@@ -2219,22 +2242,21 @@ private const val HTML_PART1_B = """
   <!-- KEYPAD LOCK BANNER -->
   <div id="keypadLockBanner" onclick="const inp=document.getElementById('inlineSingerInput'); if(inp) inp.focus();" style="display:flex; align-items:center; justify-content:center; gap:6px; background:rgba(255, 215, 0, 0.12); border:1px dashed #FFD700; border-radius:10px; padding:7px 10px; margin-bottom:8px; cursor:pointer; font-size:0.75rem; font-weight:700; color:#FFD700;">🔒 Remote Locked — Type your name above & tap SAVE to unlock</div>
 
-  <!-- PHASE 28: ⚔️ LIVE VOCAL DUEL HYPE DECK (Shown automatically when Duet Battle is active) -->
-  <div id="battleHypeDeck" style="display:none; margin: 8px 0; background: linear-gradient(135deg, #1C0F1A, #0F1728); border: 1.5px solid #FFD700; border-radius: 14px; padding: 10px; box-shadow: 0 0 20px rgba(255, 215, 0, 0.25); text-align: center;">
-    <div style="font-size: 0.78rem; font-weight: 800; color: #FFD700; letter-spacing: 1px; display: flex; align-items: center; justify-content: center; gap: 6px;">
-      <span>⚔️</span> LIVE VOCAL BATTLE DUEL! <span>🔥</span>
-    </div>
-    <div style="font-size: 0.70rem; color: #8F9CAE; margin-bottom: 6px;">Tap to cheer & vote for your favorite singer!</div>
-    <div style="display: flex; gap: 8px;">
-      <button type="button" onclick="voteBattle(1)" style="flex: 1; padding: 8px; border-radius: 10px; background: linear-gradient(135deg, #E53935, #B71C1C); border: 1.5px solid #FF8A80; color: #FFF; font-weight: 800; font-size: 0.80rem; cursor: pointer;">
-        🔴 <span id="btnBattleSinger1">Singer 1</span><br>
-        <span id="btnBattleVotes1" style="font-size: 0.70rem; opacity: 0.9;">0 Votes</span>
+  <!-- PHASE 28: ⚔️ LIVE VOCAL DUEL HYPE DECK (Ultra-compact & collapsible so it NEVER covers Songbook) -->
+  <div id="battleHypeDeck" style="display:none; margin: 4px 0 6px 0; background: rgba(20, 24, 38, 0.95); border: 1.2px solid #FFD700; border-radius: 10px; padding: 4px 8px; box-shadow: 0 0 10px rgba(255, 215, 0, 0.20);">
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+      <button type="button" onclick="voteBattle(1)" style="flex: 1; padding: 5px 6px; border-radius: 8px; background: linear-gradient(135deg, #00B4D8, #00F5FF); border: 1px solid #80FFFF; color: #080B12; font-weight: 800; font-size: 0.74rem; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="Vote Singer 1 (Cyan)">
+        🩵 <span id="btnBattleSinger1">Singer 1</span> (<span id="btnBattleVotes1">0</span>)
       </button>
-      <button type="button" onclick="voteBattle(2)" style="flex: 1; padding: 8px; border-radius: 10px; background: linear-gradient(135deg, #0288D1, #01579B); border: 1.5px solid #80D8FF; color: #FFF; font-weight: 800; font-size: 0.80rem; cursor: pointer;">
-        🔵 <span id="btnBattleSinger2">Singer 2</span><br>
-        <span id="btnBattleVotes2" style="font-size: 0.70rem; opacity: 0.9;">0 Votes</span>
+      <span style="font-weight: 900; font-size: 0.72rem; color: #FFD700; flex-shrink: 0; letter-spacing: 0.5px;">⚡VS⚡</span>
+      <button type="button" onclick="voteBattle(2)" style="flex: 1; padding: 5px 6px; border-radius: 8px; background: linear-gradient(135deg, #FF1744, #B71C1C); border: 1px solid #FF8A80; color: #FFF; font-weight: 800; font-size: 0.74rem; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="Vote Singer 2 (Neon Red)">
+        🔴 <span id="btnBattleSinger2">Singer 2</span> (<span id="btnBattleVotes2">0</span>)
       </button>
+      <button type="button" onclick="toggleBattleDeckMinimize()" id="btnBattleMinimize" style="background: transparent; border: none; color: #8F9CAE; font-size: 0.85rem; padding: 2px 4px; cursor: pointer; flex-shrink: 0;" title="Minimize vote bar">✕</button>
     </div>
+  </div>
+  <div id="battleHypeMiniTab" onclick="toggleBattleDeckMinimize()" style="display:none; text-align: center; margin: 2px 0 4px 0;">
+    <span style="display: inline-block; background: #FFD700; color: #080B12; font-size: 0.68rem; font-weight: 800; padding: 2px 8px; border-radius: 10px; cursor: pointer;">⚔️ DUEL VOTE ACTIVE (TAP TO EXPAND)</span>
   </div>
 
   <!-- ===================================================================== -->
@@ -2310,6 +2332,99 @@ private const val HTML_PART1_B = """
         <button type="button" class="btn-sfx" onclick="triggerSoundFx('laugh', 'laugh', event)" title="laugh">
           <span class="sfx-emoji">😂</span>
           <span class="sfx-label">laugh</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PANEL 3B: 🎮 PARTY GAMES ARCADE HUB (Battle Duet & Future Party Games) -->
+  <div class="web-tab-panel" id="panel-games">
+    <div class="inline-panel-card" style="border: 1.5px solid #00E5FF; background: linear-gradient(160deg, #0D1526 0%, #090D18 100%); padding: 10px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span style="font-size: 1.15rem;">🎮</span>
+          <div>
+            <div style="font-size: 0.86rem; font-weight: 900; color: #00E5FF; letter-spacing: 0.5px;">PARTY GAMES ARCADE</div>
+            <div style="font-size: 0.66rem; color: #8F9CAE;">Interactive TV Stage Mini-Games</div>
+          </div>
+        </div>
+        <span id="partyGameActiveBadge" style="background: rgba(0, 229, 255, 0.15); border: 1px solid #00E5FF; color: #00E5FF; font-size: 0.66rem; font-weight: 800; padding: 3px 8px; border-radius: 10px;">⚔️ DUET READY</span>
+      </div>
+
+      <!-- GAME SELECTOR TABS (Only Battle Duet Unlocked; Others Locked with SOON Badge) -->
+      <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 8px; flex-shrink: 0;">
+        <button type="button" id="btnGameTabDuet" onclick="selectPartyGameHubTab('duet')" style="position: relative; background: linear-gradient(135deg, rgba(0, 229, 255, 0.25), rgba(255, 23, 68, 0.25)); border: 1.5px solid #00E5FF; color: #FFF; border-radius: 9px; padding: 6px 4px; font-size: 0.68rem !important; font-weight: 800; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; box-shadow: 0 0 10px rgba(0, 229, 255, 0.2);">
+          <span style="position: absolute; top: -5px; right: 4px; background: #00F5A0; color: #080B12; font-size: 0.50rem; font-weight: 900; padding: 1px 4px; border-radius: 5px; letter-spacing: 0.3px;">LIVE</span>
+          <span style="font-size: 1.05rem;">⚔️</span>
+          <span>Battle Duet</span>
+        </button>
+        <button type="button" id="btnGameTabTalent" onclick="selectPartyGameHubTab('talent')" style="position: relative; background: #0D121E; border: 1px dashed #283750; color: #5C6B82; border-radius: 9px; padding: 6px 4px; font-size: 0.68rem !important; font-weight: 700; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; opacity: 0.72;">
+          <span style="position: absolute; top: -5px; right: 4px; background: #263248; border: 1px solid #FFD700; color: #FFD700; font-size: 0.48rem; font-weight: 800; padding: 0px 4px; border-radius: 5px;">🔒 SOON</span>
+          <span style="font-size: 1.05rem; filter: grayscale(0.7);">🌟</span>
+          <span>Got Talent</span>
+        </button>
+        <button type="button" id="btnGameTabDare" onclick="selectPartyGameHubTab('dare')" style="position: relative; background: #0D121E; border: 1px dashed #283750; color: #5C6B82; border-radius: 9px; padding: 6px 4px; font-size: 0.68rem !important; font-weight: 700; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; opacity: 0.72;">
+          <span style="position: absolute; top: -5px; right: 4px; background: #263248; border: 1px solid #FFD700; color: #FFD700; font-size: 0.48rem; font-weight: 800; padding: 0px 4px; border-radius: 5px;">🔒 SOON</span>
+          <span style="font-size: 1.05rem; filter: grayscale(0.7);">🍺</span>
+          <span>Tagay Dare</span>
+        </button>
+        <button type="button" id="btnGameTabRoulette" onclick="selectPartyGameHubTab('roulette')" style="position: relative; background: #0D121E; border: 1px dashed #283750; color: #5C6B82; border-radius: 9px; padding: 6px 4px; font-size: 0.68rem !important; font-weight: 700; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; opacity: 0.72;">
+          <span style="position: absolute; top: -5px; right: 4px; background: #263248; border: 1px solid #FFD700; color: #FFD700; font-size: 0.48rem; font-weight: 800; padding: 0px 4px; border-radius: 5px;">🔒 SOON</span>
+          <span style="font-size: 1.05rem; filter: grayscale(0.7);">🎡</span>
+          <span>Mystery Spin</span>
+        </button>
+      </div>
+
+      <!-- SUB-VIEW 1: ⚔️ BATTLE DUET CONSOLE (ACTIVE) -->
+      <div id="gameHubDuetSection" style="display: flex; flex-direction: column; gap: 7px; flex: 1;">
+        <div style="background: rgba(16, 23, 38, 0.95); border: 1px solid #283750; border-radius: 11px; padding: 8px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <span style="font-size: 0.75rem; font-weight: 800; color: #FFD700;">⚔️ 1V1 DUET FACE-OFF SETUP</span>
+            <button type="button" onclick="randomizeDuetPair()" style="background: #1A253B; border: 1px solid #FFD700; color: #FFD700; border-radius: 6px; padding: 3px 8px; font-size: 0.68rem !important; font-weight: 800; cursor: pointer;">🎲 Random Pair</button>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr auto 1fr; gap: 6px; align-items: center;">
+            <div style="background: rgba(0, 245, 255, 0.08); border: 1.2px solid #00F5FF; border-radius: 8px; padding: 5px 7px;">
+              <div style="font-size: 0.64rem; font-weight: 800; color: #00F5FF; margin-bottom: 2px;">🩵 SINGER 1 (CYAN)</div>
+              <input type="text" id="duetInputSinger1" placeholder="Player 1" maxlength="16" style="width: 100%; background: #080B12; border: 1px solid #1E3A4C; border-radius: 5px; padding: 4px 6px; color: #FFF; font-size: 0.78rem !important; font-weight: 700; box-sizing: border-box; outline: none;">
+            </div>
+
+            <div style="font-size: 0.80rem; font-weight: 900; color: #FFD700; text-align: center;">⚡VS⚡</div>
+
+            <div style="background: rgba(255, 23, 68, 0.08); border: 1.2px solid #FF1744; border-radius: 8px; padding: 5px 7px;">
+              <div style="font-size: 0.64rem; font-weight: 800; color: #FF5252; margin-bottom: 2px;">🔴 SINGER 2 (RED)</div>
+              <input type="text" id="duetInputSinger2" placeholder="Player 2" maxlength="16" style="width: 100%; background: #080B12; border: 1px solid #4C1E26; border-radius: 5px; padding: 4px 6px; color: #FFF; font-size: 0.78rem !important; font-weight: 700; box-sizing: border-box; outline: none;">
+            </div>
+          </div>
+
+          <!-- Quick Guest Chips to Tap & Fill Singer 1 / Singer 2 -->
+          <div id="duetGuestQuickChips" style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px;"></div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+          <button type="button" onclick="activateBattleDuetNow(false)" style="background: linear-gradient(135deg, #00E5FF, #0077B6); border: 1px solid #80FFFF; color: #080B12; border-radius: 9px; padding: 9px 8px; font-size: 0.75rem !important; font-weight: 900; cursor: pointer; box-shadow: 0 3px 12px rgba(0, 229, 255, 0.3);">
+            ⚔️ START BATTLE DUET
+          </button>
+          <button type="button" onclick="activateBattleDuetNow(true)" style="background: linear-gradient(135deg, #FFD700, #FF9100); border: 1px solid #FFE57F; color: #080B12; border-radius: 9px; padding: 9px 8px; font-size: 0.75rem !important; font-weight: 900; cursor: pointer; box-shadow: 0 3px 12px rgba(255, 215, 0, 0.25);">
+            🎵 PICK DUET SONG
+          </button>
+        </div>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; background: #101626; border: 1px solid #1E2A42; border-radius: 8px; padding: 6px 9px;">
+          <span style="font-size: 0.68rem; color: #8F9CAE;">2-Color Lyrics (🩵 P1 / 🔴 P2 / 🟡 Both) + Dual Bars</span>
+          <button type="button" onclick="deactivateBattleDuetToSolo()" style="background: #231720; border: 1px solid #FF5252; color: #FF8A80; border-radius: 6px; padding: 4px 8px; font-size: 0.68rem !important; font-weight: 800; cursor: pointer; white-space: nowrap;">🎤 Back to Solo</button>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW 2: FUTURE PARTY GAMES PREVIEW SLOT -->
+      <div id="gameHubFutureSection" style="display: none; flex-direction: column; justify-content: center; align-items: center; text-align: center; background: rgba(16, 23, 38, 0.95); border: 1px dashed #FFD700; border-radius: 12px; padding: 16px 12px; flex: 1;">
+        <div id="futureGameEmoji" style="font-size: 2.0rem; margin-bottom: 4px;">🌟</div>
+        <div id="futureGameTitle" style="font-size: 0.90rem; font-weight: 900; color: #FFD700; margin-bottom: 4px;">BosSing Got Talent</div>
+        <div id="futureGameDesc" style="font-size: 0.74rem; color: #A0AEC0; line-height: 1.4; max-width: 320px; margin-bottom: 10px;">
+          Live Celebrity Judge Mode with ❌ Red Buzzer, 🌟 Golden Buzzer, and 3-Yeses Verdict on the TV screen!
+        </div>
+        <button type="button" onclick="selectPartyGameHubTab('duet')" style="background: #1A253B; border: 1px solid #00E5FF; color: #00E5FF; border-radius: 8px; padding: 6px 14px; font-size: 0.74rem !important; font-weight: 800; cursor: pointer;">
+          ⬅ Back to ⚔️ Battle Duet
         </button>
       </div>
     </div>
@@ -2638,6 +2753,10 @@ private const val HTML_PART1_B = """
         <span class="nav-ico">🎛️</span>
         <span class="nav-lbl">DJ Deck</span>
       </button>
+      <button type="button" class="nav-tab-btn" id="nav-btn-games" onclick="switchWebTab('games')">
+        <span class="nav-ico">🎮</span>
+        <span class="nav-lbl">Party Games</span>
+      </button>
       <button type="button" class="nav-tab-btn" id="nav-btn-lyrics" onclick="switchWebTab('lyrics')">
         <span class="nav-ico">🎤</span>
         <span class="nav-lbl">Lyrics</span>
@@ -2870,6 +2989,8 @@ private const val HTML_PART2_A = """
       } else if (tabId === 'lyrics') {
         startLyricsAnimationLoop();
         fetchLyrics();
+      } else if (tabId === 'games') {
+        initPartyGamesHub();
       } else if (tabId === 'admin') {
         const loginSec = document.getElementById('adminLoginSection');
         const activeSec = document.getElementById('adminActiveSection');
@@ -4526,15 +4647,19 @@ private const val HTML_PART3_A = """
 
       let result = null;
       try {
-        const res = await fetch('/api/roulette/spin?_t=' + Date.now(), { cache: 'no-store' });
+        const modeQ = encodeURIComponent(currentWebGameMode || 'all');
+        const res = await fetch('/api/roulette/spin?mode=' + modeQ + '&_t=' + Date.now(), { cache: 'no-store' });
         if (res.ok) {
           result = await res.json();
         }
       } catch(e) {}
 
       if (!result || !result.song) {
+        const fallbackSinger = (currentWebGameMode === 'battle')
+          ? ((getStoredSingerName() || 'Singer 1') + ' vs Singer 2')
+          : (getStoredSingerName() || 'Bossing 👑');
         result = {
-          singer: getStoredSingerName() || 'Bossing 👑',
+          singer: fallbackSinger,
           challenge: { emoji: '🎸', title: '90s Rock / Aegis' },
           song: { number: 1001, title: 'Mystery Videoke Hit', artist: 'Popular Artist' }
         };
@@ -4844,15 +4969,31 @@ private const val HTML_PART3_A = """
       }
     }
 
-    /* PHASE 28: VOCAL BATTLE VOTING */
+    /* PHASE 28: VOCAL BATTLE VOTING & MINIMIZE CONTROLS */
+    let isBattleDeckMinimized = false;
+    function toggleBattleDeckMinimize() {
+      isBattleDeckMinimized = !isBattleDeckMinimized;
+      const deck = document.getElementById('battleHypeDeck');
+      const mini = document.getElementById('battleHypeMiniTab');
+      if (deck && mini) {
+        if (isBattleDeckMinimized) {
+          deck.style.display = 'none';
+          mini.style.display = 'block';
+        } else {
+          deck.style.display = 'block';
+          mini.style.display = 'none';
+        }
+      }
+    }
+
     async function voteBattle(team) {
       sendAction('vote_battle:' + team);
       if (team === 1) {
-        spawnPhoneReaction('🔴', window.innerWidth * 0.3, window.innerHeight - 200);
-        showToast('Voted for ' + (document.getElementById('btnBattleSinger1')?.innerText || 'Singer 1') + '! 🔥');
+        spawnPhoneReaction('🩵', window.innerWidth * 0.3, window.innerHeight - 200);
+        showToast('Voted for ' + (document.getElementById('btnBattleSinger1')?.innerText || 'Singer 1') + '! 🩵');
       } else {
-        spawnPhoneReaction('🔵', window.innerWidth * 0.7, window.innerHeight - 200);
-        showToast('Voted for ' + (document.getElementById('btnBattleSinger2')?.innerText || 'Singer 2') + '! 🔥');
+        spawnPhoneReaction('🔴', window.innerWidth * 0.7, window.innerHeight - 200);
+        showToast('Voted for ' + (document.getElementById('btnBattleSinger2')?.innerText || 'Singer 2') + '! 🔴');
       }
     }
 
@@ -5003,6 +5144,173 @@ private const val HTML_PART3_A = """
           '</button>';
         }).join('');
       } catch (_) {}
+    }
+
+    /* 🎮 PARTY GAMES ARCADE HUB & ⚔️ BATTLE DUET CONTROLLER */
+    let nextDuetChipSlot = 1;
+
+    function initPartyGamesHub() {
+      const s1El = document.getElementById('duetInputSinger1');
+      const s2El = document.getElementById('duetInputSinger2');
+      const stored = (getStoredSingerName() || '').trim();
+      if (stored.toLowerCase().includes(' vs ')) {
+        const parts = stored.split(/\s+vs\s+/i);
+        if (s1El && !s1El.value.trim()) s1El.value = (parts[0] || 'Player 1').trim();
+        if (s2El && !s2El.value.trim()) s2El.value = (parts[1] || 'Player 2').trim();
+      } else {
+        if (s1El && !s1El.value.trim()) s1El.value = stored || 'Player 1';
+        if (s2El && !s2El.value.trim()) s2El.value = 'Player 2';
+      }
+      renderDuetGuestChips();
+    }
+
+    function renderDuetGuestChips() {
+      const box = document.getElementById('duetGuestQuickChips');
+      if (!box) return;
+      const singers = (currentServerStatus && Array.isArray(currentServerStatus.activeSingers))
+        ? currentServerStatus.activeSingers
+        : [];
+      const cleanList = [];
+      singers.forEach(raw => {
+        const cleaned = String(raw || '').replace(/^🎤\s*/, '').trim();
+        if (cleaned && !cleaned.toLowerCase().includes(' vs ') && !cleanList.includes(cleaned)) {
+          cleanList.push(cleaned);
+        }
+      });
+      if (cleanList.length === 0) {
+        box.innerHTML = '<span style="font-size:0.65rem; color:#8F9CAE;">💡 Tip: Type any 2 player names above or tap 🎲 Random Pair!</span>';
+        return;
+      }
+      box.innerHTML = '<span style="font-size:0.65rem; color:#8F9CAE; align-self:center;">Tap guest:</span>' +
+        cleanList.slice(0, 6).map(name =>
+          '<button type="button" onclick="assignGuestToDuetSlot(\'' + escapeHtml(name).replace(/'/g, "\\'") + '\')" style="background:#162035; border:1px solid #2D3F5E; color:#E2E8F0; border-radius:6px; padding:2px 7px; font-size:0.66rem !important; font-weight:700; cursor:pointer;">🎤 ' + escapeHtml(name) + '</button>'
+        ).join('');
+    }
+
+    function assignGuestToDuetSlot(name) {
+      triggerHaptic();
+      const s1El = document.getElementById('duetInputSinger1');
+      const s2El = document.getElementById('duetInputSinger2');
+      if (nextDuetChipSlot === 1 && s1El) {
+        s1El.value = name;
+        nextDuetChipSlot = 2;
+      } else if (s2El) {
+        s2El.value = name;
+        nextDuetChipSlot = 1;
+      }
+    }
+
+    function randomizeDuetPair() {
+      triggerHaptic();
+      const singers = (currentServerStatus && Array.isArray(currentServerStatus.activeSingers))
+        ? currentServerStatus.activeSingers.map(s => String(s || '').replace(/^🎤\s*/, '').trim()).filter(s => s && !s.toLowerCase().includes(' vs '))
+        : [];
+      const s1El = document.getElementById('duetInputSinger1');
+      const s2El = document.getElementById('duetInputSinger2');
+      if (singers.length >= 2) {
+        const shuffled = [...singers].sort(() => Math.random() - 0.5);
+        if (s1El) s1El.value = shuffled[0];
+        if (s2El) s2El.value = shuffled[1];
+      } else {
+        const presets = [
+          ['Team Cyan', 'Team Red'],
+          ['Idol 1', 'Idol 2'],
+          ['Bossing', 'Challenger'],
+          ['Birit King', 'Birit Queen']
+        ];
+        const pick = presets[Math.floor(Math.random() * presets.length)];
+        if (s1El) s1El.value = singers[0] || pick[0];
+        if (s2El) s2El.value = pick[1];
+      }
+      showToast('🎲 Paired: ' + (s1El ? s1El.value : 'P1') + ' vs ' + (s2El ? s2El.value : 'P2'));
+    }
+
+    async function activateBattleDuetNow(goToSongbook) {
+      triggerHaptic();
+      const s1El = document.getElementById('duetInputSinger1');
+      const s2El = document.getElementById('duetInputSinger2');
+      const p1 = (s1El && s1El.value.trim()) ? s1El.value.trim() : 'Singer 1';
+      const p2 = (s2El && s2El.value.trim()) ? s2El.value.trim() : 'Singer 2';
+      const duetTag = p1 + ' vs ' + p2;
+
+      const inlineInp = document.getElementById('inlineSingerInput');
+      if (inlineInp) inlineInp.value = duetTag;
+      setStoredSingerProfile(duetTag, '⚔️');
+      updateRemoteLockState();
+
+      const badge = document.getElementById('partyGameActiveBadge');
+      if (badge) {
+        badge.innerText = '⚔️ ' + duetTag;
+        badge.style.borderColor = '#FFD700';
+        badge.style.color = '#FFD700';
+      }
+
+      try {
+        await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'start_duet_battle:' + duetTag,
+            singerName: duetTag,
+            adminKey: adminKey
+          })
+        });
+      } catch (_) {}
+
+      showToast('⚔️ Battle Duet Active: ' + duetTag);
+      updateStatus();
+      if (goToSongbook) {
+        switchWebTab('songbook');
+      }
+    }
+
+    async function deactivateBattleDuetToSolo() {
+      triggerHaptic();
+      const s1El = document.getElementById('duetInputSinger1');
+      const soloName = (s1El && s1El.value.trim()) ? s1El.value.trim() : 'Solo Singer';
+      const inlineInp = document.getElementById('inlineSingerInput');
+      if (inlineInp) inlineInp.value = soloName;
+      setStoredSingerProfile(soloName, '🎤');
+      updateRemoteLockState();
+
+      const badge = document.getElementById('partyGameActiveBadge');
+      if (badge) {
+        badge.innerText = '🎤 SOLO MODE';
+        badge.style.borderColor = '#00E5FF';
+        badge.style.color = '#00E5FF';
+      }
+
+      try {
+        await fetch('/api/control', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'stop_duet_battle:' + soloName,
+            singerName: soloName,
+            adminKey: adminKey
+          })
+        });
+      } catch (_) {}
+
+      showToast('🎤 Switched back to Solo Mode (' + soloName + ')');
+      updateStatus();
+    }
+
+    function selectPartyGameHubTab(mode) {
+      triggerHaptic();
+      if (mode !== 'duet') {
+        const gameNames = {
+          talent: '🌟 BosSing Got Talent',
+          dare: '🍺 Tagay o Birit Dare',
+          roulette: '🎡 Mystery Spin'
+        };
+        showToast('🔒 ' + (gameNames[mode] || 'Party Game') + ' — Coming Soon in Next Release!');
+        return;
+      }
+      const duetSec = document.getElementById('gameHubDuetSection');
+      const futSec = document.getElementById('gameHubFutureSection');
+      if (duetSec) duetSec.style.display = 'flex';
+      if (futSec) futSec.style.display = 'none';
     }
 
     /* PHASE 29: LIVE TV SCREEN GREETINGS & MARQUEE DEDICATIONS */
@@ -5261,17 +5569,17 @@ private const val HTML_PART3_B = """
       for (const s of filtered) {
         const isFav = favs.has(Number(s.number));
         const heartIcon = isFav ? '❤️' : '🤍';
-        const numBadge = s.number ? '<span style="background:#0A2E24; color:#00F5A0; border:1px solid #00F5A044; border-radius:6px; padding:2px 6px; font-family:monospace; font-size:0.75rem; font-weight:800; margin-right:6px;">#' + String(s.number).padStart(6, '0') + '</span>' : '';
-        html += '<div class="song-card" style="background:#111726; border:1px solid #222F48; border-radius:12px; padding:9px 10px;">' +
+        const numBadge = s.number ? '<span style="display:inline-block; background:#0A2E24; color:#00F5A0; border:1px solid #00F5A044; border-radius:5px; padding:1px 5px; font-family:monospace; font-size:0.72rem; font-weight:800; margin-right:5px; vertical-align:middle;">#' + String(s.number).padStart(6, '0') + '</span>' : '';
+        html += '<div class="song-card" style="background:#111726; border:1px solid #222F48; border-radius:12px; padding:8px 10px; display:flex; align-items:center; gap:8px;">' +
           '<div class="song-info" style="min-width:0; flex:1;">' +
-            '<div class="song-title" style="display:flex; align-items:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + numBadge + '<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(s.title) + '</span></div>' +
-            '<div class="song-artist" style="margin-top:3px; color:#8F9CAE; font-size:0.74rem;">' + escapeHtml(s.artist || 'Unknown Artist') + '</div>' +
+            '<div class="song-title" style="font-weight:700; font-size:0.88rem; color:#E8EDF5; line-height:1.25; word-break:break-word; white-space:normal;">' + numBadge + escapeHtml(s.title) + '</div>' +
+            '<div class="song-artist" style="margin-top:2px; color:#8F9CAE; font-size:0.74rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(s.artist || 'Unknown Artist') + '</div>' +
           '</div>' +
-          '<div class="song-actions" style="display:flex; align-items:center; gap:5px; flex-shrink:0;">' +
-            '<button type="button" class="btn-fav-heart" onclick="toggleWebFav(' + s.number + ', event)" title="Favorite">' + heartIcon + '</button>' +
-            '<button class="btn-play-sm" style="background:#00BFFF; color:#080B12; border:none; border-radius:8px; padding:6px 10px; font-weight:800; font-size:0.75rem !important;" onclick="playDirectSong(' + s.number + ')">▶ Sing</button>' +
-            '<button class="btn-action-sm" style="background:#00E676; color:#080B12; border:none; border-radius:8px; padding:6px 10px; font-weight:800; font-size:0.75rem !important;" onclick="reserveSong(' + s.number + ', false)">+ RSV</button>' +
-            '<button class="btn-first-sm" style="border-radius:8px; padding:6px 7px; font-size:0.72rem !important;" onclick="reserveSong(' + s.number + ', true)" title="Priority 1st">1st</button>' +
+          '<div class="song-actions" style="display:flex; align-items:center; gap:4px; flex-shrink:0;">' +
+            '<button type="button" class="btn-fav-heart" onclick="toggleWebFav(' + s.number + ', event)" title="Favorite" style="background:none; border:none; font-size:0.92rem; padding:3px; cursor:pointer;">' + heartIcon + '</button>' +
+            '<button class="btn-play-sm" style="background:#00BFFF; color:#080B12; border:none; border-radius:7px; padding:5px 8px; font-weight:800; font-size:0.72rem !important;" onclick="playDirectSong(' + s.number + ')">▶ Sing</button>' +
+            '<button class="btn-action-sm" style="background:#00E676; color:#080B12; border:none; border-radius:7px; padding:5px 8px; font-weight:800; font-size:0.72rem !important;" onclick="reserveSong(' + s.number + ', false)">+ RSV</button>' +
+            '<button class="btn-first-sm" style="border-radius:7px; padding:5px 6px; font-size:0.70rem !important;" onclick="reserveSong(' + s.number + ', true)" title="Priority 1st">1st</button>' +
           '</div>' +
         '</div>';
       }
@@ -5504,19 +5812,27 @@ private const val HTML_PART3_C = """
         }
 
         const battleDeck = document.getElementById('battleHypeDeck');
+        const battleMini = document.getElementById('battleHypeMiniTab');
         if (battleDeck) {
           if (data.isBattle && data.isSongActive) {
-            battleDeck.style.display = 'block';
+            if (!isBattleDeckMinimized) {
+              battleDeck.style.display = 'block';
+              if (battleMini) battleMini.style.display = 'none';
+            } else {
+              battleDeck.style.display = 'none';
+              if (battleMini) battleMini.style.display = 'block';
+            }
             const s1 = document.getElementById('btnBattleSinger1');
             const s2 = document.getElementById('btnBattleSinger2');
             const v1 = document.getElementById('btnBattleVotes1');
             const v2 = document.getElementById('btnBattleVotes2');
             if (s1) s1.innerText = data.battleSinger1 || 'Singer 1';
             if (s2) s2.innerText = data.battleSinger2 || 'Singer 2';
-            if (v1) v1.innerText = (data.battleVotes1 || 0) + ' Votes';
-            if (v2) v2.innerText = (data.battleVotes2 || 0) + ' Votes';
+            if (v1) v1.innerText = (data.battleVotes1 || 0);
+            if (v2) v2.innerText = (data.battleVotes2 || 0);
           } else {
             battleDeck.style.display = 'none';
+            if (battleMini) battleMini.style.display = 'none';
           }
         }
 

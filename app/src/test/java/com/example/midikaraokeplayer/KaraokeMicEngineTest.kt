@@ -220,4 +220,90 @@ class KaraokeMicEngineTest {
             kotlin.math.abs(boostedOutput[2].toInt()) >= kotlin.math.abs(normalOutput[2].toInt())
         )
     }
+
+    @Test
+    fun testAntiAliasedDownsample44100To16000PreservesPitch440Hz() {
+        val sourceRate = 44100
+        val targetRate = 16000
+        val rawSamplesCount = 2824 // ~64ms at 44.1kHz -> 1024 samples at 16kHz
+        val raw44k = ShortArray(rawSamplesCount) { i ->
+            val angle = 2.0 * Math.PI * 440.0 * i / sourceRate
+            (Math.sin(angle) * 14000).toInt().toShort()
+        }
+        val downsampled16k = ShortArray(1024)
+        val outLen = KaraokeMicEngine.downsampleToTargetRate(
+            sourceBuffer = raw44k,
+            sourceLength = raw44k.size,
+            sourceSampleRate = sourceRate,
+            targetBuffer = downsampled16k,
+            maxTargetLength = 1024,
+            targetSampleRate = targetRate
+        )
+        assertEquals(1024, outLen)
+
+        val detector = com.example.midikaraokeplayer.player.PitchDetector(
+            sampleRate = targetRate,
+            minRmsThreshold = 0.0002f
+        )
+        val pitch = detector.detectPitch(downsampled16k)
+        org.junit.Assert.assertNotNull("44.1kHz -> 16kHz downsampled 440Hz tone should be detected", pitch)
+        pitch?.let {
+            assertEquals("A4", it.noteName)
+            assertTrue("Detected frequency should be ~440Hz, was ${it.frequencyHz}", it.frequencyHz in 434f..446f)
+            assertTrue("Clarity should remain high after anti-aliased decimation: ${it.clarity}", it.clarity > 0.8f)
+        }
+    }
+
+    @Test
+    fun testAntiAliasedDownsample48000To16000PreservesPitch261Hz() {
+        val sourceRate = 48000
+        val targetRate = 16000
+        val raw48k = ShortArray(1024 * 3) { i ->
+            val angle = 2.0 * Math.PI * 261.63 * i / sourceRate
+            (Math.sin(angle) * 9000).toInt().toShort()
+        }
+        val downsampled16k = ShortArray(1024)
+        val outLen = KaraokeMicEngine.downsampleToTargetRate(
+            sourceBuffer = raw48k,
+            sourceLength = raw48k.size,
+            sourceSampleRate = sourceRate,
+            targetBuffer = downsampled16k,
+            maxTargetLength = 1024,
+            targetSampleRate = targetRate
+        )
+        assertEquals(1024, outLen)
+
+        val detector = com.example.midikaraokeplayer.player.PitchDetector(
+            sampleRate = targetRate,
+            minRmsThreshold = 0.0002f
+        )
+        val pitch = detector.detectPitch(downsampled16k)
+        org.junit.Assert.assertNotNull("48kHz -> 16kHz downsampled C4 (261.63Hz) tone should be detected", pitch)
+        pitch?.let {
+            assertEquals("C4", it.noteName)
+            assertTrue("Detected frequency should be ~261.6Hz, was ${it.frequencyHz}", it.frequencyHz in 257f..266f)
+        }
+    }
+
+    @Test
+    fun testUnclippedMixedAmplitudeSlidingWindowDetectsPitchCleanly() {
+        // Simulates a 1024-sample window where the first 512 samples are loud singing (amplitude 18000)
+        // and the second 512 samples decay to softer singing (amplitude 250, peakLvl ~0.078).
+        // Without destructive integer pre-boost clipping, YIN detects 330Hz (E4) cleanly.
+        val window = ShortArray(1024) { i ->
+            val amp = if (i < 512) 18000 else 250
+            val angle = 2.0 * Math.PI * 329.63 * i / 16000.0
+            (Math.sin(angle) * amp).toInt().toShort()
+        }
+        val detector = com.example.midikaraokeplayer.player.PitchDetector(
+            sampleRate = 16000,
+            minRmsThreshold = 0.0002f
+        )
+        val pitch = detector.detectPitch(window)
+        org.junit.Assert.assertNotNull("Mixed-amplitude vocal window must detect E4 without clipping distortion", pitch)
+        pitch?.let {
+            assertEquals("E4", it.noteName)
+            assertTrue("Frequency should be ~329.6Hz, was ${it.frequencyHz}", it.frequencyHz in 324f..335f)
+        }
+    }
 }

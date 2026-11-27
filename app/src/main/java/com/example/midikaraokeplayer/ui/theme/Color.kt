@@ -8,6 +8,7 @@ val PureWhite = Color(0xFFFFFFFF)           // Upcoming Lyrics (#FFFFFF)
 val SoftWhite = Color(0xFFE8EDF5)           // Idle Song Prompt & Song Titles (#E8EDF5)
 val NeonGreen = Color(0xFF00F5A0)           // Song Number Display (#00F5A0)
 val NeonGold = Color(0xFFFFE600)            // Vivid Amber Gold for SELECT A SONG (High Contrast)
+val NeonRed = Color(0xFFFF1744)             // Vivid Neon Red (#FF1744) for Duet Battle Singer 2
 val VividNeonGreen = Color(0xFF00FF88)      // Ultra Vivid Neon Emerald Green for 000000
 val DeepBlack = Color(0xFF080B12)           // Main Background (#080B12)
 val CoolGray = Color(0xFFAAB4C3)            // Secondary Text (#AAB4C3)

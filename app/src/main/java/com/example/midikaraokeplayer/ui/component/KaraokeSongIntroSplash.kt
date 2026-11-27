@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -163,22 +162,6 @@ fun KaraokeSongIntroSplash(
                         maxLines = 1
                     )
                 }
-            }
-
-            // 4. Vocal Key Transpose Suggestions (Male / Female Hints)
-            val keyHint = remember(artist, title) {
-                com.example.midikaraokeplayer.util.SongKeyHintResolver.resolveKeyHint(artist, title)
-            }
-            Box(modifier = Modifier.padding(top = if (isTv) 12.dp else if (isLandscape) 8.dp else 4.dp)) {
-                IntroOutlinedText(
-                    text = "${keyHint.maleHintText}   |   ${keyHint.femaleHintText}",
-                    textColor = com.example.midikaraokeplayer.ui.theme.VividNeonGreen,
-                    outlineColor = Color.Black,
-                    strokeWidth = if (isTv) 6f else 4f,
-                    fontSize = if (isTv) 18.sp else if (isLandscape) 14.sp else 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
             }
         }
     }

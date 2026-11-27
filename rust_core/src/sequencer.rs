@@ -51,6 +51,7 @@ impl RustMidiSequencer {
                 self.is_playing = false;
                 self.channel_cc11 = [127; 16];
                 self.last_sent_melody_cc11 = 127;
+                self.melody_channel = crate::midi::detect_primary_melody_channel(data);
                 synth::reset_global_synth();
                 true
             }
@@ -190,6 +191,38 @@ impl RustMidiSequencer {
         } else {
             false
         }
+    }
+
+    pub fn set_melody_guide_mode(&mut self, channel_hint: i32, mode: i32, custom_volume: f32) -> bool {
+        if (0..16).contains(&channel_hint) {
+            self.melody_channel = Some(channel_hint as u8);
+        }
+        let clamped_custom = if custom_volume.is_finite() {
+            custom_volume.clamp(0.1, 0.7)
+        } else {
+            0.35
+        };
+        match mode {
+            0 => {
+                // OFF
+                self.mute_melody = true;
+                crate::dsp::set_guide_melody_volume(0.0);
+                let ch = self.melody_channel.unwrap_or(0);
+                self.send_all_notes_off(Some(ch));
+            }
+            2 => {
+                // FULL
+                self.mute_melody = false;
+                crate::dsp::set_guide_melody_volume(1.0);
+            }
+            _ => {
+                // SOFT (1) or AUTO (3)
+                self.mute_melody = false;
+                crate::dsp::set_guide_melody_volume(clamped_custom);
+            }
+        }
+        self.sync_melody_cc11();
+        true
     }
 
     pub fn get_position_ms(&self) -> i64 {
@@ -344,6 +377,18 @@ pub fn set_global_melody_mute(channel: i32, muted: bool) -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
             return seq.set_melody_mute(channel, muted);
+        }
+    }
+    false
+}
+
+pub fn set_global_melody_guide_mode(channel_hint: i32, mode: i32, custom_volume: f32) -> bool {
+    if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
+        if lock.is_none() {
+            *lock = Some(RustMidiSequencer::new());
+        }
+        if let Some(ref mut seq) = *lock {
+            return seq.set_melody_guide_mode(channel_hint, mode, custom_volume);
         }
     }
     false

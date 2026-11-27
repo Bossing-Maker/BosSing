@@ -87,14 +87,22 @@ class SoundFontManager(private val context: Context) {
         }.getOrNull()
     }
 
+    private var cachedDefaultFile: java.io.File? = null
+
     fun getSoundFontFile(soundFont: SoundFontInfo): java.io.File? {
         if (soundFont.id == "asset_default" || soundFont.source == SoundFontSource.BUNDLED_ASSET) {
+            val cached = cachedDefaultFile
+            if (cached != null && cached.exists() && cached.length() > 1000L) {
+                return cached
+            }
+
             // 1. Check if user placed a real Default.sf2 override in /sdcard/BosSing/SoundFonts/
             val extDefault = findExternalDefaultFile()
             val targetFile = java.io.File(context.filesDir, "Default.sf2")
             if (extDefault != null) {
                 // Purge any old cached 642 KB Default.sf2 from internal filesDir
                 runCatching { if (targetFile.exists()) targetFile.delete() }
+                cachedDefaultFile = extDefault
                 return extDefault
             }
 
@@ -115,6 +123,7 @@ class SoundFontManager(private val context: Context) {
                     }
                 }
                 if (targetFile.exists() && targetFile.length() > 0) {
+                    cachedDefaultFile = targetFile
                     return targetFile
                 }
             } else {
@@ -125,6 +134,7 @@ class SoundFontManager(private val context: Context) {
             // 3. Auto-fallback to the first available external SoundFont in BosSing/SoundFonts
             val firstExternal = scanBosSingSoundFonts().firstOrNull()?.uri?.path?.let { java.io.File(it) }
             if (firstExternal != null && firstExternal.exists()) {
+                cachedDefaultFile = firstExternal
                 return firstExternal
             }
             return null
@@ -139,6 +149,7 @@ class SoundFontManager(private val context: Context) {
     var onSoundFontChangedListener: (() -> Unit)? = null
 
     fun setActiveSoundFont(soundFont: SoundFontInfo) {
+        cachedDefaultFile = null
         activeSoundFont = soundFont
         savePersistedSoundFont(soundFont)
         onSoundFontChangedListener?.invoke()

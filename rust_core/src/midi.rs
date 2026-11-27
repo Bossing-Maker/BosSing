@@ -224,6 +224,15 @@ fn detect_melody_internal(midi_bytes: &[u8], num_tracks: usize) -> MelodyTarget 
     }
 }
 
+pub(crate) fn detect_primary_melody_channel(midi_bytes: &[u8]) -> Option<u8> {
+    if midi_bytes.len() < 14 || &midi_bytes[0..4] != b"MThd" {
+        return None;
+    }
+    let num_tracks = u16::from_be_bytes([midi_bytes[10], midi_bytes[11]]) as usize;
+    let target = detect_melody_internal(midi_bytes, num_tracks);
+    target.melody_channels.first().copied()
+}
+
 pub(crate) fn process_midi_internal(
     midi_bytes: &[u8],
     semitones: i32,

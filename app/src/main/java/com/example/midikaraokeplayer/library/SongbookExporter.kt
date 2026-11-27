@@ -933,6 +933,25 @@ object SongbookExporter {
      */
     fun generateTextSongbook(songs: List<SongItem>): String {
         val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_SONGBOOK_EXPORTER) {
+            val rustText = runCatching {
+                val numbers = IntArray(songs.size) { songs[it].songNumber ?: 0 }
+                val titles = Array(songs.size) { songs[it].title }
+                val artists = Array(songs.size) { songs[it].artist }
+                com.example.midikaraokeplayer.RustBridge.generateTextSongbook(
+                    numbers = numbers,
+                    titles = titles,
+                    artists = artists,
+                    dateStr = dateStr
+                )
+            }.getOrNull()
+
+            if (!rustText.isNullOrEmpty()) {
+                return rustText
+            }
+        }
+
         val sb = java.lang.StringBuilder()
 
         sb.append("========================================================================================\n")

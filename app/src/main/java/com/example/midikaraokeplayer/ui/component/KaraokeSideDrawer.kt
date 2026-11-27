@@ -127,8 +127,10 @@ fun KaraokeSideDrawer(
     onMidiReverbLevelChange: (Float) -> Unit = {},
     isVocalDuckingEnabled: Boolean = true,
     onToggleVocalDucking: (Boolean) -> Unit = {},
-    synthEngineType: SynthesizerEngineType = SynthesizerEngineType.SONIVOX_NATIVE,
+    synthEngineType: SynthesizerEngineType = SynthesizerEngineType.BASSMIDI_HD,
     onSynthEngineChange: (SynthesizerEngineType) -> Unit = {},
+    bassMidiGain: Float = 1.45f,
+    onBassMidiGainChange: (Float) -> Unit = {},
     is10FootStageModeEnabled: Boolean = true,
     onToggle10FootStageMode: (Boolean) -> Unit = {},
     concertFontScale: Float = 1.20f,
@@ -418,19 +420,26 @@ fun KaraokeSideDrawer(
                 1 -> {
                     // TAB 1: INSTANT SONGBOOK SEARCH (Matches SongLibraryDialog.kt Styling)
                     var searchQuery by remember { mutableStateOf("") }
-                    val filteredSongs = remember(allSongs, searchQuery, onSearchSongs) {
-                        if (onSearchSongs != null) {
-                            onSearchSongs(searchQuery)
-                        } else {
-                            if (searchQuery.isBlank()) {
-                                allSongs.take(50)
+                    val filteredSongs by androidx.compose.runtime.produceState(
+                        initialValue = emptyList<SongItem>(),
+                        allSongs,
+                        searchQuery,
+                        onSearchSongs
+                    ) {
+                        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            if (onSearchSongs != null) {
+                                onSearchSongs(searchQuery)
                             } else {
-                                val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
-                                allSongs.filter { s ->
-                                    s.title.lowercase(java.util.Locale.ROOT).contains(q) ||
-                                    s.artist.lowercase(java.util.Locale.ROOT).contains(q) ||
-                                    (s.songNumber != null && s.songNumber.toString().contains(q))
-                                }.take(50)
+                                if (searchQuery.isBlank()) {
+                                    allSongs.take(50)
+                                } else {
+                                    val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
+                                    allSongs.filter { s ->
+                                        s.title.lowercase(java.util.Locale.ROOT).contains(q) ||
+                                        s.artist.lowercase(java.util.Locale.ROOT).contains(q) ||
+                                        (s.songNumber != null && s.songNumber.toString().contains(q))
+                                    }.take(50)
+                                }
                             }
                         }
                     }
@@ -1942,20 +1951,49 @@ fun KaraokeSideDrawer(
                                                 onNext = { onToggleVocalDucking(!isVocalDuckingEnabled) }
                                             )
 
-                                            // 7. Synthesizer Engine Selector (Native vs BASSMIDI HD)
+                                            // 7. Audio Engine Selector (BASSMIDI Default vs RustySynth Beta vs Native Sonivox)
                                             CompactSettingRow(
-                                                title = "Synthesizer Engine",
-                                                valueText = if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD) "BASSMIDI HD" else "NATIVE (Sonivox)",
-                                                valueColor = if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD) NeonGold else Color(0xFF29B6F6),
+                                                title = "Audio Engine",
+                                                valueText = when (synthEngineType) {
+                                                    SynthesizerEngineType.BASSMIDI_HD -> "BASSMIDI"
+                                                    SynthesizerEngineType.RUSTYSYNTH_BETA -> "RUSTY SYNTH (BETA)"
+                                                    SynthesizerEngineType.SONIVOX_NATIVE -> "NATIVE (Sonivox)"
+                                                },
+                                                valueColor = when (synthEngineType) {
+                                                    SynthesizerEngineType.BASSMIDI_HD -> NeonGold
+                                                    SynthesizerEngineType.RUSTYSYNTH_BETA -> VividNeonGreen
+                                                    SynthesizerEngineType.SONIVOX_NATIVE -> Color(0xFF29B6F6)
+                                                },
                                                 onPrevious = {
-                                                    val next = if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD) SynthesizerEngineType.SONIVOX_NATIVE else SynthesizerEngineType.BASSMIDI_HD
+                                                    val all = SynthesizerEngineType.entries
+                                                    val idx = all.indexOf(synthEngineType).coerceAtLeast(0)
+                                                    val next = all[(idx - 1 + all.size) % all.size]
                                                     onSynthEngineChange(next)
                                                 },
                                                 onNext = {
-                                                    val next = if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD) SynthesizerEngineType.SONIVOX_NATIVE else SynthesizerEngineType.BASSMIDI_HD
+                                                    val all = SynthesizerEngineType.entries
+                                                    val idx = all.indexOf(synthEngineType).coerceAtLeast(0)
+                                                    val next = all[(idx + 1) % all.size]
                                                     onSynthEngineChange(next)
                                                 }
                                             )
+
+                                            // 8. Output Volume Booster (When BASSMIDI or RustySynth is active)
+                                            if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD || synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                                                CompactSettingRow(
+                                                    title = "BASS Output Boost",
+                                                    valueText = "${(bassMidiGain * 100).toInt()}%${if (bassMidiGain >= 2.0f) " (MAX)" else ""}",
+                                                    valueColor = if (bassMidiGain >= 2.0f) NeonCyan else NeonGold,
+                                                    onPrevious = {
+                                                        val next = (bassMidiGain - 0.15f).coerceIn(0.80f, 2.50f)
+                                                        onBassMidiGainChange(next)
+                                                    },
+                                                    onNext = {
+                                                        val next = (bassMidiGain + 0.15f).coerceIn(0.80f, 2.50f)
+                                                        onBassMidiGainChange(next)
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 }

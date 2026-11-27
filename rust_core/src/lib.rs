@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "android"))]
 pub mod audio_out;
 pub mod dsp;
 pub mod midi;
@@ -1035,7 +1036,10 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
+    #[cfg(not(target_os = "android"))]
     let ok = audio_out::start_audio_stream();
+    #[cfg(target_os = "android")]
+    let ok = false;
     if ok { 1 } else { 0 }
 }
 
@@ -1044,7 +1048,10 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
+    #[cfg(not(target_os = "android"))]
     let ok = audio_out::stop_audio_stream();
+    #[cfg(target_os = "android")]
+    let ok = false;
     if ok { 1 } else { 0 }
 }
 
@@ -1053,7 +1060,10 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
+    #[cfg(not(target_os = "android"))]
     let ok = audio_out::restart_audio_stream();
+    #[cfg(target_os = "android")]
+    let ok = false;
     if ok { 1 } else { 0 }
 }
 
@@ -1062,7 +1072,10 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
+    #[cfg(not(target_os = "android"))]
     let running = audio_out::is_audio_stream_running();
+    #[cfg(target_os = "android")]
+    let running = false;
     if running { 1 } else { 0 }
 }
 
@@ -1072,7 +1085,10 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     _class: JClass,
     volume: jfloat,
 ) -> jboolean {
+    #[cfg(not(target_os = "android"))]
     let ok = audio_out::set_master_volume(volume);
+    #[cfg(target_os = "android")]
+    let ok = dsp::set_master_music_volume(volume.clamp(0.0, 1.5));
     if ok { 1 } else { 0 }
 }
 
@@ -1380,6 +1396,206 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeReset
     class: JClass,
 ) -> jboolean {
     Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeResetRustSynth(env, class)
+}
+
+static ANDROID_F32_SCRATCH: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
+static ANDROID_I16_SCRATCH: std::sync::Mutex<Vec<i16>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn render_android_audio_frames_into_slice(out_i16: &mut [i16]) -> usize {
+    let total_frames = out_i16.len() / 2;
+    if total_frames == 0 {
+        return 0;
+    }
+    let total_samples = total_frames * 2;
+    let sample_rate = synth::get_global_sample_rate().max(22050);
+
+    let mut f32_guard = match ANDROID_F32_SCRATCH.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if f32_guard.len() < total_samples {
+        f32_guard.resize(total_samples, 0.0);
+    }
+
+    let mut rendered_frames = 0usize;
+    while rendered_frames < total_frames {
+        let chunk_frames = (total_frames - rendered_frames).min(256);
+        let start_sample = rendered_frames * 2;
+        let end_sample = start_sample + chunk_frames * 2;
+        sequencer::advance_and_dispatch_global(chunk_frames, sample_rate);
+        let actual = synth::render_global_pcm_interleaved(&mut f32_guard[start_sample..end_sample]);
+        if actual == 0 {
+            f32_guard[start_sample..end_sample].fill(0.0);
+        }
+        rendered_frames += chunk_frames;
+    }
+
+    for (dst, &src) in out_i16[..total_samples].iter_mut().zip(f32_guard[..total_samples].iter()) {
+        let clamped = if src.is_finite() { src.clamp(-1.0, 1.0) } else { 0.0 };
+        *dst = (clamped * 32767.0) as i16;
+    }
+
+    total_frames
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_initAndroidRustEngine(
+    mut env: JNIEnv,
+    _class: JClass,
+    sf_path: JString,
+    sample_rate: jint,
+) -> jboolean {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let path_str: String = if sf_path.is_null() {
+            String::new()
+        } else {
+            match env.get_string(&sf_path) {
+                Ok(s) => match s.to_str() {
+                    Ok(v) => v.to_string(),
+                    Err(_) => String::new(),
+                },
+                Err(_) => String::new(),
+            }
+        };
+        synth::init_or_update_android_synth(&path_str, sample_rate as i32)
+    }));
+    match res {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_renderAndroidAudioFrames(
+    mut env: JNIEnv,
+    _class: JClass,
+    out_buffer: jshortArray,
+) -> jint {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_buffer.is_null() {
+            return 0;
+        }
+        let array = unsafe { JShortArray::from_raw(out_buffer) };
+        let len = match env.get_array_length(&array) {
+            Ok(l) => l as usize,
+            Err(_) => return 0,
+        };
+        if len < 2 {
+            return 0;
+        }
+        let mut i16_guard = match ANDROID_I16_SCRATCH.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if i16_guard.len() < len {
+            i16_guard.resize(len, 0);
+        }
+        let frames = render_android_audio_frames_into_slice(&mut i16_guard[..len]);
+        let samples = frames * 2;
+        if samples > 0 {
+            let _ = env.set_short_array_region(&array, 0, &i16_guard[..samples]);
+        }
+        frames as jint
+    }));
+    res.unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeStopRustSequencer(
+    env: JNIEnv,
+    class: JClass,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeStopRustSequencer(env, class)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetMasterMusicVolume(
+    env: JNIEnv,
+    class: JClass,
+    gain: jfloat,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMasterMusicVolume(env, class, gain)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetRustGuideMelodyVolume(
+    env: JNIEnv,
+    class: JClass,
+    gain: jfloat,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetGuideMelodyVolume(env, class, gain)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetRustMusicReverb(
+    env: JNIEnv,
+    class: JClass,
+    amount: jfloat,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMusicReverb(env, class, amount)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetRustMelodyGuideMode(
+    _env: JNIEnv,
+    _class: JClass,
+    channel: jint,
+    mode: jint,
+    custom_volume: jfloat,
+) -> jboolean {
+    let ok = sequencer::set_global_melody_guide_mode(channel as i32, mode as i32, custom_volume as f32);
+    if ok { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetBassBoostDb(
+    env: JNIEnv,
+    class: JClass,
+    db: jfloat,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetBassBoostDb(env, class, db)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetVocalDuckingEnabled(
+    env: JNIEnv,
+    class: JClass,
+    enabled: jboolean,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetVocalDuckingEnabled(env, class, enabled)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeUpdateMicActivityLevel(
+    env: JNIEnv,
+    class: JClass,
+    rms: jfloat,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeUpdateMicActivityLevel(env, class, rms)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeTriggerAudioPanic(
+    env: JNIEnv,
+    class: JClass,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeTriggerAudioPanic(env, class)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeGetSampleRate(
+    env: JNIEnv,
+    class: JClass,
+) -> jint {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetSampleRate(env, class)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeGetActiveSoundFontPath(
+    env: JNIEnv,
+    class: JClass,
+) -> jstring {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetActiveSoundFontPath(env, class)
 }
 
 #[no_mangle]
@@ -1728,6 +1944,45 @@ mod tests {
         let pcm = vec![0i16; sample_count];
         let result = detect_pitch_internal(&pcm, sample_count, 44100, 0.15, 0.02);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_android_pcm_render_hook_and_sequencer_controls() {
+        // Minimal SMF Type 0 MIDI: 480 TPQ, 120 BPM (500ms per beat), Note On C4 at 0, Note Off C4 at 480 ticks (500ms)
+        let sample_midi: &[u8] = &[
+            0x4D, 0x54, 0x68, 0x64, // MThd
+            0x00, 0x00, 0x00, 0x06, // header length
+            0x00, 0x00, // format 0
+            0x00, 0x01, // 1 track
+            0x01, 0xE0, // 480 ticks per quarter
+            0x4D, 0x54, 0x72, 0x6B, // MTrk
+            0x00, 0x00, 0x00, 0x13, // length 19
+            0x00, 0x90, 0x3C, 0x64, // Note On ch0 C4 vel 100
+            0x83, 0x60, 0x80, 0x3C, 0x00, // Delta 480 (0x83 0x60), Note Off ch0 C4
+            0x83, 0x60, 0x90, 0x40, 0x64, // Delta 480, Note On E4
+            0x00, 0xFF, 0x2F, 0x00, // End of track
+        ];
+
+        assert!(synth::init_or_update_android_synth("", 48000));
+        assert_eq!(synth::get_global_sample_rate(), 48000);
+        assert!(sequencer::load_global_midi_bytes(sample_midi));
+        assert!(sequencer::get_global_sequencer_duration_ms() >= 900);
+        assert!(sequencer::set_global_transpose(2));
+        assert!(sequencer::set_global_tempo_scale(1.1));
+        assert!(sequencer::set_global_melody_guide_mode(-1, 1, 0.35));
+        assert!(sequencer::play_global_sequencer());
+        assert!(sequencer::is_global_sequencer_playing());
+
+        let mut i16_buf = vec![0i16; 1024 * 2];
+        let frames = render_android_audio_frames_into_slice(&mut i16_buf);
+        assert_eq!(frames, 1024);
+        assert!(sequencer::get_global_sequencer_position_ms() > 0);
+
+        assert!(sequencer::seek_global_sequencer_ms(500));
+        assert_eq!(sequencer::get_global_sequencer_position_ms(), 500);
+        assert!(synth::trigger_audio_panic_global());
+        assert!(sequencer::stop_global_sequencer());
+        assert!(!sequencer::is_global_sequencer_playing());
     }
 }
 

@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.midikaraokeplayer"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -57,10 +57,183 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += listOf("mp4", "sf2")
+    }
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
 }
+
+val buildRust = (findProperty("buildRust") ?: findProperty("autoBuildRust"))?.toString()?.toBoolean() ?: true
+val rustBuildModeOverride = findProperty("rustBuildMode")?.toString()?.trim()?.lowercase()
+val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
+    it.contains("Release", ignoreCase = true) || it.contains("bundle", ignoreCase = true)
+}
+val effectiveRustBuildMode = when {
+    rustBuildModeOverride == "release" || rustBuildModeOverride == "dev" -> rustBuildModeOverride
+    isReleaseTaskRequested -> "release"
+    else -> "dev"
+}
+val requiredRustAbis = if (effectiveRustBuildMode == "release") {
+    listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+} else {
+    listOf("arm64-v8a")
+}
+
+val buildRustCore = tasks.register<Exec>("buildRustCore") {
+    group = "rust"
+    description = "Incrementally compiles rust_core via rebuild_rust.ps1 into jniLibs when Rust inputs change"
+
+    enabled = buildRust
+
+    val root = rootProject.projectDir
+    val rustCoreDir = File(root, "rust_core")
+    val scriptFile = File(root, "rebuild_rust.ps1")
+    val cargoToml = File(rustCoreDir, "Cargo.toml")
+    val cargoLock = File(rustCoreDir, "Cargo.lock")
+
+    inputs.dir(File(rustCoreDir, "src")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(cargoToml).withPathSensitivity(PathSensitivity.RELATIVE)
+    if (cargoLock.exists()) {
+        inputs.file(cargoLock).withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+    inputs.file(scriptFile).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property("buildMode", effectiveRustBuildMode)
+    inputs.property("targetAbis", requiredRustAbis.joinToString(","))
+
+    val outputLibs = requiredRustAbis.map { abi ->
+        file("src/main/jniLibs/$abi/librust_core.so")
+    }
+    outputs.files(outputLibs)
+
+    commandLine(
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptFile.absolutePath,
+        "-BuildMode",
+        effectiveRustBuildMode
+    )
+}
+
+val verifyRustLibraries = tasks.register("verifyRustLibraries") {
+    group = "rust"
+    description = "Verifies existence, non-empty size, and freshness of required native Rust libraries before APK packaging"
+
+    dependsOn(buildRustCore)
+
+    val rustCoreDir = File(rootProject.projectDir, "rust_core")
+    val jniLibs = file("src/main/jniLibs")
+    val isReleaseVerification = effectiveRustBuildMode == "release" || isReleaseTaskRequested
+    val modeForError = effectiveRustBuildMode
+    val abisToVerify = if (isReleaseVerification) {
+        listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    } else {
+        requiredRustAbis
+    }
+
+    doLast {
+        val rustSrcDir = File(rustCoreDir, "src")
+        val cargoToml = File(rustCoreDir, "Cargo.toml")
+        val cargoLock = File(rustCoreDir, "Cargo.lock")
+
+        var latestRustSrcTime = cargoToml.lastModified()
+        if (cargoLock.exists() && cargoLock.lastModified() > latestRustSrcTime) {
+            latestRustSrcTime = cargoLock.lastModified()
+        }
+        if (rustSrcDir.exists()) {
+            rustSrcDir.walkTopDown().filter { it.isFile }.forEach {
+                if (it.lastModified() > latestRustSrcTime) {
+                    latestRustSrcTime = it.lastModified()
+                }
+            }
+        }
+
+        abisToVerify.forEach { abi ->
+            val abiLib = File(jniLibs, "$abi/librust_core.so")
+            if (!abiLib.exists() || abiLib.length() < 1000) {
+                throw GradleException(
+                    "ERROR: Required Rust native library '$abi/librust_core.so' (${abiLib.absolutePath}) is missing or invalid (mode=$modeForError).\n" +
+                    "To compile Rust native libraries, set 'buildRust=true' in gradle.properties or run './gradlew :app:buildRustCore -PrustBuildMode=$modeForError'."
+                )
+            }
+
+            if (latestRustSrcTime > abiLib.lastModified()) {
+                throw GradleException(
+                    "ERROR: Rust native library '$abi/${abiLib.name}' in app/src/main/jniLibs/$abi/ is STALE.\n" +
+                    "Rust source files in rust_core/ were modified after the native library was built.\n" +
+                    "To re-compile fresh Rust native libraries, set 'buildRust=true' in gradle.properties or run './gradlew :app:buildRustCore -PrustBuildMode=$modeForError'."
+                )
+            }
+        }
+    }
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(buildRustCore)
+    dependsOn(verifyRustLibraries)
+}
+
+val verifyHostRust = tasks.register<Exec>("verifyHostRust") {
+    group = "rust"
+    description = "Runs cargo check and cargo test for rust_core on host target"
+
+    val scriptFile = File(rootProject.projectDir, "build_android_rust.ps1")
+    commandLine(
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptFile.absolutePath,
+        "-CheckHost",
+        "-TestHost",
+        "-SkipAndroid"
+    )
+}
+
+val buildAndroidRust = tasks.register<Exec>("buildAndroidRust") {
+    group = "rust"
+    description = "Builds librust_core.so for arm64-v8a and armeabi-v7a into app/src/main/jniLibs/"
+
+    val scriptFile = File(rootProject.projectDir, "build_android_rust.ps1")
+    commandLine(
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptFile.absolutePath
+    )
+}
+
+val launchDebug = tasks.register<Exec>("launchDebug") {
+    group = "install"
+    description = "Automatically launches MainActivity on connected Android devices after installDebug"
+    isIgnoreExitValue = true
+
+    val adbFile = File("E:/Android/Sdk/platform-tools/adb.exe")
+    val adbCmd = if (adbFile.exists()) adbFile.absolutePath else "adb"
+
+    commandLine(
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "& \"$adbCmd\" devices | Select-String '\\tdevice$' | ForEach-Object { \$s = (\$_ -split '\\t')[0].Trim(); if (\$s) { & \"$adbCmd\" -s \$s shell am start -n com.example.midikaraokeplayer/.MainActivity } }"
+    )
+}
+
+tasks.matching { it.name == "installDebug" }.configureEach {
+    finalizedBy(launchDebug)
+}
+
+
+
 
 dependencies {
     implementation(platform(libs.androidx.compose.bom))

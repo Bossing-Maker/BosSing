@@ -145,4 +145,32 @@ class PitchDetectorTest {
             assertEquals("Note number should be 60", 60, it.noteNumber)
         }
     }
+
+    @Test
+    fun testDetectLowMaleA2_110Hz_16kHz_1024Buffer() {
+        val detector = PitchDetector(sampleRate = 16000)
+        val audio = generateSineWave(110f, sampleRate = 16000, length = 1024)
+
+        val result = detector.detectPitch(audio)
+        assertNotNull("Should detect low male vocal pitch (110Hz A2) at 16kHz", result)
+        result?.let {
+            assertEquals("Note name should be A2", "A2", it.noteName)
+            assertEquals("Note number should be 45", 45, it.noteNumber)
+            assertTrue("Frequency should be near 110Hz: ${it.frequencyHz}", it.frequencyHz in 108f..112f)
+        }
+    }
+
+    @Test
+    fun testDetectHighSopranoA5_880Hz_16kHz_1024Buffer() {
+        val detector = PitchDetector(sampleRate = 16000)
+        val audio = generateSineWave(880f, sampleRate = 16000, length = 1024)
+
+        val result = detector.detectPitch(audio)
+        assertNotNull("Should detect high soprano vocal pitch (880Hz A5) at 16kHz", result)
+        result?.let {
+            assertEquals("Note name should be A5", "A5", it.noteName)
+            assertEquals("Note number should be 81", 81, it.noteNumber)
+            assertTrue("Frequency should be near 880Hz: ${it.frequencyHz}", it.frequencyHz in 870f..890f)
+        }
+    }
 }

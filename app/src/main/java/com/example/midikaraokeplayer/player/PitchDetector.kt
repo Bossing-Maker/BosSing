@@ -18,19 +18,20 @@ data class PitchResult(
 )
 
 /**
- * Production-grade Pitch Detector based on the YIN / Normalized Autocorrelation algorithm.
- * Optimized for low-latency, real-time vocal pitch tracking on Android devices.
+ * Production-grade Pitch Detector based on the YIN pitch tracking algorithm (TarsosDSP standard).
+ * Optimized for low-latency, real-time vocal pitch tracking on Android phones and TVs.
  *
  * Capabilities:
- * - Fundamental frequency (F0) extraction from 65 Hz (C2) to 1200 Hz (D6).
- * - RMS energy gate to suppress background ambient noise and mic silence.
- * - Sub-sample parabolic interpolation for accurate cents calibration.
+ * - Normalized float conversion to prevent 32-bit floating-point mantissa overflow.
+ * - Fundamental frequency (F0) extraction from 50 Hz to 1200 Hz.
+ * - Cumulative mean normalized difference function (CMNDF).
+ * - Exact sub-sample parabolic interpolation for precise cent accuracy.
  * - Conversion to standard MIDI note numbers and note names.
  */
 class PitchDetector(
     val sampleRate: Int = 16000,
-    val threshold: Float = 0.20f,
-    val minRmsThreshold: Float = 6f
+    val threshold: Float = 0.25f,
+    val minRmsThreshold: Float = 0.0002f
 ) {
     companion object {
         private val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -56,15 +57,59 @@ class PitchDetector(
 
     /**
      * Analyzes a 16-bit PCM mono audio buffer and extracts the fundamental singing pitch.
-     * Returns null if unvoiced, silent, or below clarity threshold.
+     * Normalizes short samples to [-1.0f, +1.0f] float space to eliminate floating-point precision loss.
      */
-    fun detectPitch(buffer: ShortArray, length: Int = buffer.size): PitchResult? {
+    fun detectPitch(
+        buffer: ShortArray,
+        length: Int = buffer.size,
+        targetGuideFreqHz: Float = 0f
+    ): PitchResult? {
         if (length < 256) return null
 
-        // 1. RMS Energy check
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_PITCH_DETECTOR) {
+            val rustResult = runCatching {
+                com.example.midikaraokeplayer.RustBridge.detectPitch(
+                    pcm = buffer,
+                    length = length,
+                    sampleRate = sampleRate,
+                    threshold = threshold,
+                    minRmsThreshold = minRmsThreshold
+                )
+            }.getOrNull()
+
+            if (rustResult != null && rustResult.size >= 5) {
+                val freq = rustResult[0]
+                val midiFloat = rustResult[1]
+                val clarity = rustResult[2]
+                val rms = rustResult[3]
+                val cents = rustResult[4]
+
+                // Vocal VAD & Leakage Suppressor:
+                // Low-volume audio (rms < 0.0035f) during active song playback (targetGuideFreqHz > 55f)
+                // is background speaker leakage / room audio, not active human vocal input.
+                if (targetGuideFreqHz > 55f && rms < 0.0035f) {
+                    return null
+                }
+
+                val roundedMidi = midiFloat.roundToInt().coerceIn(0, 127)
+                return PitchResult(
+                    frequencyHz = freq,
+                    midiNote = midiFloat,
+                    noteNumber = roundedMidi,
+                    noteName = midiToNoteName(roundedMidi),
+                    centsOff = cents,
+                    clarity = clarity,
+                    rmsEnergy = rms
+                )
+            }
+        }
+
+        // 1. Convert to normalized float array [-1.0f, +1.0f] and compute RMS
         var sumSquare = 0.0
+        val audio = FloatArray(length)
         for (i in 0 until length) {
-            val s = buffer[i].toDouble()
+            val s = buffer[i] / 32768.0f
+            audio[i] = s
             sumSquare += s * s
         }
         val rms = sqrt(sumSquare / length).toFloat()
@@ -75,17 +120,17 @@ class PitchDetector(
         val halfLen = length / 2
         val yinBuffer = FloatArray(halfLen)
 
-        // Step 1: Squared difference function
-        for (tau in 0 until halfLen) {
+        // Step 1: Squared difference function (TarsosDSP Step 2)
+        for (tau in 1 until halfLen) {
             var diff = 0.0f
             for (i in 0 until halfLen) {
-                val delta = (buffer[i] - buffer[i + tau]).toFloat()
+                val delta = audio[i] - audio[i + tau]
                 diff += delta * delta
             }
             yinBuffer[tau] = diff
         }
 
-        // Step 2: Cumulative mean normalized difference function
+        // Step 2: Cumulative mean normalized difference function (TarsosDSP Step 3)
         yinBuffer[0] = 1.0f
         var runningSum = 0.0f
         for (tau in 1 until halfLen) {
@@ -97,12 +142,16 @@ class PitchDetector(
             }
         }
 
-        // Step 3: Absolute thresholding
+        // Step 3: Absolute thresholding constrained to human vocal range [45 Hz .. 1200 Hz] (TarsosDSP Step 4)
+        val minTau = (sampleRate / 1200).coerceAtLeast(3)
+        val maxTau = minOf(halfLen - 1, (sampleRate / 45))
+        if (minTau >= maxTau) return null
+
         var tauEstimate = -1
-        for (tau in 2 until halfLen) {
+        for (tau in minTau until maxTau) {
             if (yinBuffer[tau] < threshold) {
                 var localMin = tau
-                while (localMin + 1 < halfLen && yinBuffer[localMin + 1] < yinBuffer[localMin]) {
+                while (localMin + 1 < maxTau && yinBuffer[localMin + 1] < yinBuffer[localMin]) {
                     localMin++
                 }
                 tauEstimate = localMin
@@ -111,44 +160,40 @@ class PitchDetector(
         }
 
         if (tauEstimate == -1) {
-            // Secondary fallback search for dip
+            // Secondary fallback search for dip below 0.65f (handles noise / vocal rasp)
             var minVal = 1.0f
-            var minTau = -1
-            for (tau in 2 until halfLen) {
+            var minTauEst = -1
+            for (tau in minTau until maxTau) {
                 if (yinBuffer[tau] < minVal) {
                     minVal = yinBuffer[tau]
-                    minTau = tau
+                    minTauEst = tau
                 }
             }
-            if (minTau != -1 && minVal < 0.50f) {
-                tauEstimate = minTau
+            if (minTauEst != -1 && minVal < 0.65f) {
+                tauEstimate = minTauEst
             } else {
                 return null
             }
         }
 
-        // Step 4: Parabolic interpolation for sub-sample precision
-        val s0: Float
-        val s1 = yinBuffer[tauEstimate]
-        val s2: Float
-        if (tauEstimate > 0 && tauEstimate < halfLen - 1) {
-            s0 = yinBuffer[tauEstimate - 1]
-            s2 = yinBuffer[tauEstimate + 1]
+        // Step 4: Parabolic interpolation (TarsosDSP Step 5)
+        val betterTau: Float
+        if (tauEstimate < 1 || tauEstimate >= halfLen - 1) {
+            betterTau = tauEstimate.toFloat()
         } else {
-            s0 = s1
-            s2 = s1
+            val s0 = yinBuffer[tauEstimate - 1]
+            val s1 = yinBuffer[tauEstimate]
+            val s2 = yinBuffer[tauEstimate + 1]
+            val denom = 2.0f * (2.0f * s1 - s2 - s0)
+            betterTau = if (denom != 0.0f) {
+                tauEstimate + (s2 - s0) / denom
+            } else {
+                tauEstimate.toFloat()
+            }
         }
-
-        val denom = 2.0f * (s0 - 2.0f * s1 + s2)
-        val deltaTau = if (denom != 0.0f) {
-            (s0 - s2) / denom
-        } else {
-            0.0f
-        }
-        val betterTau = (tauEstimate + deltaTau.coerceIn(-1.0f, 1.0f)).coerceAtLeast(1.0f)
 
         val freq = sampleRate.toFloat() / betterTau
-        if (freq < 50f || freq > 1400f) return null
+        if (freq < 45f || freq > 1400f) return null
 
         val midiFloat = frequencyToMidi(freq)
         val roundedMidi = midiFloat.roundToInt().coerceIn(0, 127)

@@ -30,6 +30,10 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
         private const val TAG = "BlobSongRepository"
         private const val MAGIC_HEADER = "SHUB"
         private const val RECORD_SIZE = 116
+        const val USE_RUST_ARCHIVE_UNPACKER = com.example.midikaraokeplayer.RustBridge.USE_RUST_ARCHIVE_UNPACKER
+        const val USE_RUST_UNPACKER = USE_RUST_ARCHIVE_UNPACKER
+        const val USE_RUST_SONG_SEARCH = com.example.midikaraokeplayer.RustBridge.USE_RUST_SONG_SEARCH
+        const val USE_RUST_SEARCH = USE_RUST_SONG_SEARCH
     }
 
     data class BlobSongEntry(
@@ -55,6 +59,7 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
 
     private val songsList = mutableListOf<BlobSongEntry>()
     private val songsMap = mutableMapOf<Int, BlobSongEntry>()
+    private var cachedIndexBytes: ByteArray? = null
     private var activeIdxFile: File? = null
     private var activeBlobFile: File? = null
 
@@ -65,18 +70,35 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
         get() = songsList.isNotEmpty()
 
     /**
-     * Auto-detects songs.idx & songs.blob inside /sdcard/BosSing/ or custom root directories.
+     * Auto-detects songs.idx & songs.blob inside app-scoped directories, removable USB drives, or BosSing folders.
      */
     fun autoDetectAndLoad(): Boolean {
-        val candidateDirs = listOfNotNull(
-            File(Environment.getExternalStorageDirectory(), "BosSing"),
-            File("/sdcard/BosSing"),
-            File("/storage/emulated/0/BosSing"),
-            context?.let { File(it.getExternalFilesDir(null), "BosSing") },
-            context?.filesDir
-        )
+        val candidateDirs = ArrayList<File>(16)
+        try {
+            context?.getExternalFilesDirs(null)?.forEach { extDir ->
+                if (extDir != null) {
+                    candidateDirs.add(File(extDir, "BosSing"))
+                    candidateDirs.add(extDir)
+                }
+            }
+        } catch (_: Exception) {}
+        context?.filesDir?.let {
+            candidateDirs.add(File(it, "BosSing"))
+            candidateDirs.add(it)
+        }
+        if (context != null) {
+            for (drive in UsbStorageScanner.findRemovableUsbDrives(context)) {
+                candidateDirs.add(drive.rootDirectory)
+                candidateDirs.add(File(drive.rootDirectory, "BosSing"))
+            }
+        }
+        try {
+            candidateDirs.add(File(Environment.getExternalStorageDirectory(), "BosSing"))
+        } catch (_: Exception) {}
+        candidateDirs.add(File("/storage/emulated/0/BosSing"))
+        candidateDirs.add(File("/sdcard/BosSing"))
 
-        for (dir in candidateDirs) {
+        for (dir in candidateDirs.distinctBy { it.absolutePath }) {
             val pairs = listOf(
                 Pair(File(dir, "Data/songs.idx"), File(dir, "Data/songs.blob")),
                 Pair(File(dir, "songs.idx"), File(dir, "songs.blob")),
@@ -118,15 +140,14 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
 
             var pos = 8
             var runningBlobOffset = 0L
+            val titleBytes = ByteArray(52)
+            val artistBytes = ByteArray(52)
             for (i in 0 until songCount) {
                 if (pos + RECORD_SIZE > bytes.size) break
                 buffer.position(pos)
                 val id = buffer.int
 
-                val titleBytes = ByteArray(52)
                 buffer.get(titleBytes)
-
-                val artistBytes = ByteArray(52)
                 buffer.get(artistBytes)
 
                 val compLen = buffer.int
@@ -154,6 +175,23 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
 
             activeIdxFile = idxFile
             activeBlobFile = blobFile
+
+            var rustIndexed = false
+            if (USE_RUST_SONG_SEARCH) {
+                runCatching {
+                    val initStart = System.nanoTime()
+                    val ok = com.example.midikaraokeplayer.RustBridge.initSearchIndex(bytes)
+                    if (ok) {
+                        rustIndexed = true
+                        val initMs = (System.nanoTime() - initStart) / 1_000_000.0
+                        val memBytes = com.example.midikaraokeplayer.RustBridge.getSearchIndexMemoryBytes()
+                        Log.d("RustPerf", "Rust search index initialized in %.2f ms (footprint: %.2f MB for %d songs)"
+                            .format(initMs, memBytes / (1024.0 * 1024.0), songCount))
+                    }
+                }
+            }
+            // Free the 5.5 MB songs.idx ByteArray from the JVM heap once Rust owns the contiguous index
+            cachedIndexBytes = if (rustIndexed) null else bytes
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse songs.idx: ${e.message}", e)
@@ -180,6 +218,40 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
      */
     fun searchSongs(query: String, maxResults: Int = 100): List<SongItem> {
         if (query.isBlank()) return emptyList()
+        val cappedLimit = maxResults.coerceIn(1, 100)
+
+        if (USE_RUST_SONG_SEARCH) {
+            val startNs = System.nanoTime()
+            val matchedIds = runCatching {
+                if (com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()) {
+                    com.example.midikaraokeplayer.RustBridge.fuzzySearchInitializedCatalog(query, cappedLimit)
+                } else {
+                    val idx = cachedIndexBytes ?: activeIdxFile?.takeIf { it.exists() }?.readBytes()
+                    if (idx != null) {
+                        val res = com.example.midikaraokeplayer.RustBridge.fuzzySearchIndexBinary(idx, query, cappedLimit)
+                        if (com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()) {
+                            cachedIndexBytes = null
+                        }
+                        res
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+
+            if (matchedIds != null) {
+                val ms = (System.nanoTime() - startNs) / 1_000_000.0
+                val memMb = com.example.midikaraokeplayer.RustBridge.getSearchIndexMemoryBytes() / (1024.0 * 1024.0)
+                Log.d("RustPerf", "Rust search took %.2f ms [query='%s', len=%d, matches=%d, index=%.2f MB]"
+                    .format(ms, query, query.length, matchedIds.size, memMb))
+                val items = ArrayList<SongItem>(matchedIds.size)
+                for (id in matchedIds) {
+                    songsMap[id]?.toSongItem()?.let { items.add(it) }
+                }
+                return items
+            }
+        }
+
         val cleanQ = query.lowercase().trim()
         val isNumeric = cleanQ.all { it.isDigit() }
 
@@ -215,9 +287,27 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
         val blob = activeBlobFile ?: return null
         if (!blob.exists()) return null
 
+        val resolvedOffset = CustomBlobLibraryReader.resolveBlobOffset(blob, entry.blobOffset)
+
+        if (USE_RUST_UNPACKER) {
+            val startNs = System.nanoTime()
+            val rustBytes = runCatching {
+                com.example.midikaraokeplayer.RustBridge.extractSongFromBlobViaDirectBuffer(
+                    blob.absolutePath,
+                    resolvedOffset,
+                    entry.blobLength
+                )
+            }.getOrNull()
+            if (rustBytes != null) {
+                val ms = (System.nanoTime() - startNs) / 1_000_000.0
+                Log.d("RustPerf", "Rust extractSongFromBlobViaDirectBuffer took %.2f ms (size: %d bytes)".format(ms, rustBytes.size))
+                return rustBytes
+            }
+        }
+
         return try {
             RandomAccessFile(blob, "r").use { raf ->
-                raf.seek(entry.blobOffset)
+                raf.seek(resolvedOffset)
                 val compressed = ByteArray(entry.blobLength)
                 raf.readFully(compressed)
 
@@ -234,6 +324,14 @@ class BlobSongLibraryRepository(private val context: Context? = null) {
      */
     private fun decompressZlibPayload(compressed: ByteArray): ByteArray {
         if (compressed.size < 2) return compressed
+
+        // If payload is already raw MIDI, return immediately
+        if (compressed.size >= 4 &&
+            compressed[0] == 'M'.code.toByte() && compressed[1] == 'T'.code.toByte() &&
+            compressed[2] == 'h'.code.toByte() && compressed[3] == 'd'.code.toByte()
+        ) {
+            return compressed
+        }
 
         val hasZlibHeader = (compressed[0].toInt() and 0xFF == 0x78)
         val skipHeader = if (hasZlibHeader) 2 else 0

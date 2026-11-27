@@ -905,22 +905,23 @@ private fun SongListItem(
 
             Spacer(modifier = Modifier.width(6.dp))
 
-            // 2. SONG TITLE & ARTIST (Expanded space & crisp typography)
+            // 2. SONG TITLE & ARTIST (Expanded space & crisp typography, wraps to 2 lines for full readability)
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(end = 4.dp)
+                    .padding(end = 6.dp)
             ) {
                 Text(
                     text = song.title,
                     color = SoftWhite,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 13.5.sp,
+                    lineHeight = 17.sp,
                     fontFamily = PoppinsFontFamily,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(1.dp))
+                Spacer(modifier = Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = song.artist,

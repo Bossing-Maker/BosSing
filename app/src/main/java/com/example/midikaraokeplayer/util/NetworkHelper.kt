@@ -13,12 +13,24 @@ object NetworkHelper {
 
     private const val TAG = "NetworkHelper"
 
+    @Volatile
+    private var cachedIp: String? = null
+
+    @Volatile
+    private var lastIpCheckTimeMs: Long = 0L
+
     /**
      * Retrieves the device's local IPv4 address on the active Wi-Fi or Hotspot network.
      * Uses ConnectivityManager / WifiManager when Context is provided, and falls back to
      * robust NetworkInterface enumeration. Returns "127.0.0.1" only if completely offline.
      */
     fun getLocalIpAddress(context: Context? = null): String {
+        val now = System.currentTimeMillis()
+        val cached = cachedIp
+        if (cached != null && (now - lastIpCheckTimeMs < 4000L)) {
+            return cached
+        }
+
         // 1. Try ConnectivityManager (modern, official Android API)
         if (context != null) {
             try {
@@ -32,7 +44,11 @@ object NetworkHelper {
                             addr is Inet4Address && !addr.isLoopbackAddress && (addr.hostAddress?.startsWith("127.") == false)
                         }?.address?.hostAddress
                         if (!ipv4.isNullOrEmpty()) {
-                            Log.i(TAG, "IP resolved via ConnectivityManager: $ipv4")
+                            if (ipv4 != cachedIp) {
+                                Log.i(TAG, "IP resolved via ConnectivityManager: $ipv4")
+                            }
+                            cachedIp = ipv4
+                            lastIpCheckTimeMs = now
                             return ipv4
                         }
                     }
@@ -56,7 +72,11 @@ object NetworkHelper {
                         ipInt shr 24 and 0xff
                     )
                     if (ip != "0.0.0.0" && !ip.startsWith("127.")) {
-                        Log.i(TAG, "IP resolved via WifiManager: $ip")
+                        if (ip != cachedIp) {
+                            Log.i(TAG, "IP resolved via WifiManager: $ip")
+                        }
+                        cachedIp = ip
+                        lastIpCheckTimeMs = now
                         return ip
                     }
                 }
@@ -89,7 +109,11 @@ object NetworkHelper {
                         if (!addr.isLoopbackAddress && addr is Inet4Address) {
                             val hostAddress = addr.hostAddress ?: continue
                             if (!hostAddress.startsWith("127.") && !hostAddress.startsWith("169.254.")) {
-                                Log.i(TAG, "IP resolved via NetworkInterface (${iface.name}): $hostAddress")
+                                if (hostAddress != cachedIp) {
+                                    Log.i(TAG, "IP resolved via NetworkInterface (${iface.name}): $hostAddress")
+                                }
+                                cachedIp = hostAddress
+                                lastIpCheckTimeMs = now
                                 return hostAddress
                             }
                         }
@@ -103,6 +127,8 @@ object NetworkHelper {
             Log.e(TAG, "NetworkInterface enumeration failed: ${e.message}")
         }
 
+        cachedIp = "127.0.0.1"
+        lastIpCheckTimeMs = now
         return "127.0.0.1"
     }
 }

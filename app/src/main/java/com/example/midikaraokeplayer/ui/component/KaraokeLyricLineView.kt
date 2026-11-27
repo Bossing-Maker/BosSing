@@ -34,6 +34,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.midikaraokeplayer.lyrics.LyricSentenceCaseFormatter
 import com.example.midikaraokeplayer.model.LyricLine
 import com.example.midikaraokeplayer.player.KaraokeCountdownManager
 import com.example.midikaraokeplayer.ui.theme.LyricPureBlue
@@ -77,10 +78,31 @@ fun KaraokeLyricLineView(
     singer1Color: Color = Color(0xFF00F5FF),
     singer2Color: Color = Color(0xFFFF1744)
 ) {
-    val lineActiveColor = activeColor
-    val lineSingingColor = singingLetterColor
+    val displayLine = remember(line) {
+        LyricSentenceCaseFormatter.formatLine(line)
+    }
 
-    val text = line.text
+    val (lineActiveColor, lineSingingColor) = if (isDuetBattle) {
+        val turn = if (allLines.isNotEmpty() && duetLineIndex in allLines.indices) {
+            DuetStanzaResolver.resolveTurn(allLines, duetLineIndex)
+        } else {
+            val textLower = displayLine.text.trim().lowercase(java.util.Locale.ROOT)
+            when {
+                textLower.startsWith("both:") || textLower.startsWith("duet:") || textLower.startsWith("together:") || textLower.startsWith("all:") -> DuetSingerTurn.BOTH
+                textLower.startsWith("p2:") || textLower.startsWith("s2:") || textLower.startsWith("2:") || textLower.startsWith("female:") || textLower.startsWith("🔴") || textLower.startsWith("🟡") || textLower.startsWith("🔵") -> DuetSingerTurn.SINGER_2
+                else -> DuetSingerTurn.SINGER_1
+            }
+        }
+        when (turn) {
+            DuetSingerTurn.SINGER_1 -> Pair(singer1Color, Color(0xFF80FFFF)) // Cyan Blue + Glowing Light Cyan
+            DuetSingerTurn.SINGER_2 -> Pair(singer2Color, Color(0xFFFF8A80)) // Neon Red + Glowing Light Red
+            DuetSingerTurn.BOTH -> Pair(Color(0xFFFFD700), Color(0xFFFFF59D))     // Neon Gold + Glowing Light Gold
+        }
+    } else {
+        Pair(activeColor, singingLetterColor)
+    }
+
+    val text = displayLine.text
     if (text.isEmpty()) {
         Text(text = " ", fontSize = fontSize, fontFamily = fontFamily)
         return
@@ -200,16 +222,16 @@ fun KaraokeLyricLineView(
 
     // Active line: Calculate continuous character progress [0.0f .. charCount.toFloat()]
     val charProgress: Float = when {
-        effectivePositionMs < line.timestampMs -> 0f
-        effectivePositionMs >= line.endTimestampMs -> charCount.toFloat()
-        line.syllables.isNotEmpty() -> {
+        effectivePositionMs < displayLine.timestampMs -> 0f
+        effectivePositionMs >= displayLine.endTimestampMs -> charCount.toFloat()
+        displayLine.syllables.isNotEmpty() -> {
             var progress = 0f
             var prevEndChar = 0
-            var prevEndMs = line.timestampMs
+            var prevEndMs = displayLine.timestampMs
             var matched = false
 
-            for (i in line.syllables.indices) {
-                val syl = line.syllables[i]
+            for (i in displayLine.syllables.indices) {
+                val syl = displayLine.syllables[i]
                 val sStartChar = text.indexOf(syl.text, prevEndChar).takeIf { it >= 0 } ?: prevEndChar
                 val sEndChar = (sStartChar + syl.text.length).coerceAtMost(charCount)
 
@@ -238,14 +260,14 @@ fun KaraokeLyricLineView(
                     break
                 }
             }
-            if (!matched && effectivePositionMs >= line.timestampMs) {
+            if (!matched && effectivePositionMs >= displayLine.timestampMs) {
                 progress = charCount.toFloat()
             }
             progress.coerceIn(0f, charCount.toFloat())
         }
         else -> {
             // Line-level interpolation (e.g. from .lrc file without syllable breakdown)
-            val fraction = ((effectivePositionMs - line.timestampMs).toFloat() / line.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+            val fraction = ((effectivePositionMs - displayLine.timestampMs).toFloat() / displayLine.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
             (fraction * charCount).coerceIn(0f, charCount.toFloat())
         }
     }
@@ -271,7 +293,7 @@ fun KaraokeLyricLineView(
                         append(charStr)
                     }
                 }
-                i == highlightedCount && effectivePositionMs >= line.timestampMs && effectivePositionMs < line.endTimestampMs -> {
+                i == highlightedCount && effectivePositionMs >= displayLine.timestampMs && effectivePositionMs < displayLine.endTimestampMs -> {
                     // Current letter being sung
                     withStyle(
                         SpanStyle(

@@ -31,12 +31,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.midikaraokeplayer.ui.theme.NeonCyan
 import com.example.midikaraokeplayer.ui.theme.NeonGold
+import com.example.midikaraokeplayer.ui.theme.NeonRed
 import com.example.midikaraokeplayer.ui.theme.SoftWhite
 import com.example.midikaraokeplayer.ui.theme.VividNeonGreen
 
 /**
  * On-Stage Live Dual Health / Score Bar Overlay for Duet Vocal Battles.
- * Renders real-time score progress bars for Singer 1 (Cyan) vs Singer 2 (Gold) with central VS badge.
+ * Renders real-time score progress bars for Singer 1 (Cyan Blue) vs Singer 2 (Neon Red) with central Neon Gold VS badge.
  */
 @Composable
 fun KaraokeDuetBattleScoreBarOverlay(
@@ -107,14 +108,14 @@ fun KaraokeDuetBattleScoreBarOverlay(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (isSinger2Active) NeonGold.copy(alpha = 0.2f) else Color.Transparent)
-                        .border(if (isSinger2Active) 1.dp else 0.dp, if (isSinger2Active) NeonGold else Color.Transparent, RoundedCornerShape(6.dp))
+                        .background(if (isSinger2Active) NeonRed.copy(alpha = 0.2f) else Color.Transparent)
+                        .border(if (isSinger2Active) 1.dp else 0.dp, if (isSinger2Active) NeonRed else Color.Transparent, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     val s2ScoreLabel = if (singer2Score > 0) "$singer2Score • " else ""
                     Text(
-                        text = if (isSinger2Active) "$s2ScoreLabel$s2Clean (SINGING) 💛" else "$s2ScoreLabel$s2Clean 💛",
-                        color = if (isSinger2Active) NeonGold else SoftWhite.copy(alpha = 0.7f),
+                        text = if (isSinger2Active) "$s2ScoreLabel$s2Clean (SINGING) 🔴" else "$s2ScoreLabel$s2Clean 🔴",
+                        color = if (isSinger2Active) NeonRed else SoftWhite.copy(alpha = 0.7f),
                         fontSize = if (isLandscape) 11.sp else 9.5.sp,
                         fontWeight = if (isSinger2Active) FontWeight.ExtraBold else FontWeight.SemiBold,
                         maxLines = 1,
@@ -171,14 +172,14 @@ fun KaraokeDuetBattleScoreBarOverlay(
                     )
                 }
 
-                // Singer 2 Health Bar (Gold)
+                // Singer 2 Health Bar (Neon Red)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(10.dp)
                         .clip(RoundedCornerShape(5.dp))
                         .background(Color(0xFF161E2E))
-                        .border(if (isSinger2Active) 1.5.dp else 0.5.dp, if (isSinger2Active) NeonGold else NeonGold.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
+                        .border(if (isSinger2Active) 1.5.dp else 0.5.dp, if (isSinger2Active) NeonRed else NeonRed.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
                 ) {
                     Box(
                         modifier = Modifier
@@ -187,12 +188,92 @@ fun KaraokeDuetBattleScoreBarOverlay(
                             .clip(RoundedCornerShape(5.dp))
                             .background(
                                 Brush.horizontalGradient(
-                                    listOf(Color(0xFFFFB300), NeonGold)
+                                    listOf(Color(0xFFFF5252), NeonRed)
                                 )
                             )
                             .align(Alignment.CenterEnd)
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * On-Stage Live Solo Health / Score Bar Overlay.
+ * Renders a sleek real-time glowing score progress bar for solo singing.
+ */
+@Composable
+fun KaraokeSoloScoreBarOverlay(
+    singerName: String = "Solo Singer",
+    score: Int = 0,
+    isLandscape: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val cleanName = singerName.trim().removePrefix("🎤").trim().ifBlank { "Solo Singer" }
+    val progress = (score.coerceIn(0, 100) / 100f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress,
+        animationSpec = tween(durationMillis = 300),
+        label = "soloProgress"
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (isLandscape) 16.dp else 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xDD0D1322))
+            .border(1.dp, Color(0xFF283750), RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Header Row: Singer Name and Live Score
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "🎤 $cleanName",
+                    color = NeonCyan,
+                    fontSize = if (isLandscape) 11.sp else 9.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val scoreLabel = if (score > 0) "$score pts" else "0 pts"
+                Text(
+                    text = "LIVE SCORE: $scoreLabel",
+                    color = if (score > 0) VividNeonGreen else SoftWhite.copy(alpha = 0.7f),
+                    fontSize = if (isLandscape) 11.sp else 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Glowing Progress Bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(0xFF161E2E))
+                    .border(1.dp, NeonCyan.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(animatedProgress.coerceIn(0.02f, 1.0f))
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color(0xFF00B4D8), NeonCyan, VividNeonGreen)
+                            )
+                        )
+                )
             }
         }
     }
