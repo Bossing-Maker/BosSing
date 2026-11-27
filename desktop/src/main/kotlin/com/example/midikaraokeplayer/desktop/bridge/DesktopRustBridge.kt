@@ -30,20 +30,42 @@ object DesktopRustBridge {
             else -> "librust_core.so"
         }
 
-        val appRoot = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val workDir = File(System.getProperty("user.dir") ?: ".")
+        val appRoot = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
 
-        val pathsToTry = listOf(
-            File(workDir, "rust_core/target/release/$libName"),
-            File(workDir.parentFile ?: workDir, "rust_core/target/release/$libName"),
-            File(appRoot, "rust_core/target/release/$libName"),
-            File(appRoot, libName),
-            File(appRoot, "lib/$libName"),
-            File(workDir, libName),
-            File(workDir, "build/install/desktop/$libName")
-        ).distinctBy { candidate ->
+        val jarDir = runCatching {
+            DesktopRustBridge::class.java.protectionDomain?.codeSource?.location?.toURI()?.let { uri ->
+                File(uri).let { if (it.isFile) it.parentFile else it }
+            }
+        }.getOrNull()
+
+        val candidatePaths = mutableListOf<File>()
+
+        // 1. Application installation / executable directory & bin subdirectories
+        candidatePaths.add(File(workDir, libName))
+        candidatePaths.add(File(workDir, "bin/$libName"))
+        if (jarDir != null) {
+            candidatePaths.add(File(jarDir, libName))
+            candidatePaths.add(File(jarDir, "bin/$libName"))
+            candidatePaths.add(File(jarDir.parentFile ?: jarDir, libName))
+            candidatePaths.add(File(jarDir.parentFile ?: jarDir, "bin/$libName"))
+        }
+        candidatePaths.add(File(appRoot, libName))
+        candidatePaths.add(File(appRoot, "bin/$libName"))
+        candidatePaths.add(File(appRoot, "lib/$libName"))
+
+        // 2. Development build path
+        candidatePaths.add(File(workDir, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(workDir.parentFile ?: workDir, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(appRoot, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(workDir, "build/install/desktop/$libName"))
+        candidatePaths.add(File(workDir, "build/install/desktop/bin/$libName"))
+
+        val pathsToTry = candidatePaths.distinctBy { candidate ->
             runCatching { candidate.canonicalPath.lowercase() }.getOrElse { candidate.absolutePath.lowercase() }
         }
+
+        val diagnostics = mutableListOf<String>()
 
         for (file in pathsToTry) {
             if (file.exists() && file.isFile) {
@@ -53,18 +75,26 @@ object DesktopRustBridge {
                     println("🦀 Native $libName loaded successfully into DesktopRustBridge from: ${file.absolutePath}")
                     return true
                 } catch (e: Throwable) {
-                    println("⚠️ Could not load $libName from ${file.absolutePath}: ${e.message}")
+                    val diag = "⚠️ Could not load $libName from ${file.absolutePath}: ${e.message}"
+                    println(diag)
+                    diagnostics.add(diag)
                 }
+            } else {
+                diagnostics.add("Missing candidate: ${file.absolutePath}")
             }
         }
 
+        // 3. Fallback to System.loadLibrary("rust_core")
         return try {
             System.loadLibrary("rust_core")
             isRustLoaded = true
             println("🦀 Native rust_core loaded via System.loadLibrary")
             true
         } catch (e: Throwable) {
-            println("ℹ️ Native $libName not loaded in DesktopRustBridge.")
+            println("ℹ️ Native $libName NOT loaded in DesktopRustBridge. Diagnostic Summary:\n" +
+                    diagnostics.take(8).joinToString("\n  • ", prefix = "  • ") +
+                    "\n  • System.loadLibrary(\"rust_core\") failed: ${e.message}")
+            isRustLoaded = false
             false
         }
     }

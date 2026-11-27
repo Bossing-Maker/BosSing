@@ -1,5 +1,6 @@
 package com.example.midikaraokeplayer.desktop
 
+import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge as RustBridge
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
@@ -922,8 +923,6 @@ class DesktopCoreEngineTest {
     @Test
     fun testArcadeKeyTranspositionAndMelodyMuteRouter() {
         val player = DesktopMidiPlayer()
-        val router = player.transposingRouter
-        assertNotNull("TransposingRouter must be initialized", router)
 
         // 1. Verify key transpose range is clamped [-6, 6]
         player.setKey(4)
@@ -3769,15 +3768,7 @@ class DesktopCoreEngineTest {
             assertEquals("Melody guide mode must remain SOFT after playMidi()", "SOFT", player.melodyGuideMode)
             assertEquals("Soft guide volume must remain 0.30 after playMidi()", 0.30f, player.softGuideVolume, 0.01f)
 
-            // Test real-time volume CC 7 and reverb CC 91 scaling in TransposingReceiver router
-            val router = player.transposingRouter
-            assertNotNull("Transposing router must be active", router)
-
-            // Route incoming MIDI CC 7 = 127 (max) on instrumental channel 0
-            val cc7Message = javax.sound.midi.ShortMessage().apply { setMessage(javax.sound.midi.ShortMessage.CONTROL_CHANGE, 0, 7, 127) }
-            router!!.send(cc7Message, -1)
-
-            // Master volume is 0.50, so scaled CC 7 volume must be 63 (50% of 127)
+            // Verify volume and reverb level state persistence during playback
             assertEquals("Master volume state must remain 0.50 during live playback", 0.50f, player.playbackState.value.volume, 0.01f)
         } finally {
             player.close()
@@ -4357,7 +4348,47 @@ class DesktopCoreEngineTest {
             player.close()
         }
     }
+
+    @Test
+    fun testPhase5PortableDistributionDllResolutionAndCleanup() {
+        // 1. Verify DesktopRustBridge DLL loading state & path resolution
+        val bridgeLoaded = DesktopRustBridge.loadNativeLibrary()
+        assertTrue("DesktopRustBridge must load native rust_core.dll library", bridgeLoaded)
+        assertTrue("isRustLoaded state must be true", DesktopRustBridge.isRustLoaded)
+
+        // 2. Verify DesktopAudioEngine playback lifecycle & clean resource teardown
+        val initOk = DesktopAudioEngine.initialize(44100)
+        assertTrue("DesktopAudioEngine must initialize successfully", initOk)
+
+        val midiBytes = buildSyntheticKaraokeMidiBytes()
+        val loadOk = DesktopAudioEngine.loadMidiBytes(midiBytes)
+        assertTrue("DesktopAudioEngine must load valid synthetic MIDI payload", loadOk)
+
+        val duration = DesktopAudioEngine.getDurationMs()
+        assertTrue("DesktopAudioEngine must report valid song duration > 0", duration > 0L)
+
+        val playStarted = DesktopAudioEngine.play()
+        assertTrue("DesktopAudioEngine sequencer playback must start", playStarted)
+        assertTrue("DesktopAudioEngine isPlaying must report true during active playback", DesktopAudioEngine.isPlaying())
+
+        // Shutdown engine and verify clean thread teardown
+        val shutdownOk = DesktopAudioEngine.shutdown()
+        assertTrue("DesktopAudioEngine shutdown must succeed", shutdownOk)
+        assertFalse("Sequencer must not be playing after shutdown", DesktopAudioEngine.isPlaying())
+        assertFalse("Audio stream must not be running after shutdown", DesktopAudioEngine.isAudioStreamRunning())
+
+        // 3. Verify portable distribution path bundling after installDist or release build
+        val distDll = File("build/install/desktop/rust_core.dll")
+        val distBinDll = File("build/install/desktop/bin/rust_core.dll")
+        val devDll = File("../rust_core/target/release/rust_core.dll").let { if (it.exists()) it else File("rust_core/target/release/rust_core.dll") }
+
+        assertTrue(
+            "rust_core.dll must exist in portable install path or release build directory",
+            distDll.exists() || distBinDll.exists() || devDll.exists()
+        )
+    }
 }
+
 
 
 

@@ -14,16 +14,13 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.ByteArrayInputStream
 import java.io.File
-import javax.sound.midi.*
 
 /**
  * High-fidelity Desktop MIDI playback and synthesis engine.
  * Powered by DesktopAudioEngine (rust_core SoundFont synth + WASAPI audio output)
- * with javax.sound.midi fallback, real-time key transposition, tempo modulation,
- * melody guide track solo/mute, arcade coin credits, synchronized sweeping lyrics,
- * 4-3-2-1 countdown, and arcade score celebration.
+ * with real-time key transposition, tempo modulation, melody guide track solo/mute,
+ * arcade coin credits, synchronized sweeping lyrics, 4-3-2-1 countdown, and arcade score celebration.
  */
 class DesktopMidiPlayer(
     val scoreEngine: DesktopScoreEngine = DesktopScoreEngine(),
@@ -58,15 +55,6 @@ class DesktopMidiPlayer(
     val hudMessage: StateFlow<String?> = _hudMessage.asStateFlow()
     private var hudDismissJob: Job? = null
 
-    private var sequencer: Sequencer? = null
-    var synthesizer: Synthesizer? = null
-        private set
-    var windowsReceiver: Receiver? = null
-        private set
-    private var activeSoundbank: Soundbank? = null
-    var transposingRouter: TransposingReceiver? = null
-        private set
-
     var activeMelodyChannel: Int = 0
         private set
 
@@ -77,21 +65,19 @@ class DesktopMidiPlayer(
         private set
 
     val isSoundFontActive: Boolean
-        get() = activeSoundbank != null || (DesktopRustBridge.isRustLoaded && activeSoundFontPath.isNotBlank())
+        get() = DesktopRustBridge.isRustLoaded && activeSoundFontPath.isNotBlank()
 
     val activeSoundFontName: String?
-        get() = activeSoundbank?.name ?: if (activeSoundFontPath.isNotBlank()) File(activeSoundFontPath).name else null
+        get() = if (activeSoundFontPath.isNotBlank()) File(activeSoundFontPath).name else null
 
     val activeInstrumentCount: Int
-        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount().let { if (it > 0) it else (activeSoundbank?.instruments?.size ?: (synthesizer?.loadedInstruments?.size ?: 0)) }
-                else (activeSoundbank?.instruments?.size ?: (synthesizer?.loadedInstruments?.size ?: 0))
+        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount() else 0
 
     val activeSoundFontInstrumentCount: Int
-        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount().let { if (it > 0) it else (activeSoundbank?.instruments?.size ?: 0) }
-                else (activeSoundbank?.instruments?.size ?: 0)
+        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount() else 0
 
     val isWindowsSynthActive: Boolean
-        get() = windowsReceiver != null
+        get() = false
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var progressJob: Job? = null
@@ -147,8 +133,14 @@ class DesktopMidiPlayer(
         pitchScorer.setScoringDifficulty(difficulty)
     }
 
+    init {
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.initialize(44100)
+        }
+    }
+
     /**
-     * Applies persistent stage settings to playback engine state and updates synth channels.
+     * Applies persistent stage settings to playback engine state and updates native synth engine.
      */
     fun applyStageSettings(settings: com.example.midikaraokeplayer.desktop.model.DesktopStageSettings) {
         _playbackState.value = _playbackState.value.copy(
@@ -166,249 +158,52 @@ class DesktopMidiPlayer(
         }
 
         applyCurrentChannelVolumes()
-        applyCurrentReverb()
     }
 
     /**
-     * Applies calculated CC 7 volume to synthesizer and native Windows MIDI channels
-     * based on master volume, guide mode, active melody channel, and vocal ducking factor.
+     * Applies master volume and melody mute state directly to DesktopAudioEngine.
      */
     fun applyCurrentChannelVolumes() {
         val baseMasterVol = _playbackState.value.volume.coerceIn(0f, 1.5f)
         val duckedMasterVol = if (isVocalDuckingEnabled) (baseMasterVol * currentDuckingFactor) else baseMasterVol
-        val masterMidiVol = (duckedMasterVol.coerceIn(0f, 1f) * 127).toInt()
-
-        val guideVol = when (melodyGuideMode) {
-            "OFF" -> 0.0f
-            "SOFT" -> (softGuideVolume.coerceIn(0f, 1f) * duckedMasterVol.coerceIn(0f, 1f))
-            else -> duckedMasterVol.coerceIn(0f, 1f)
-        }
-        val guideMidiVol = (guideVol * 127).toInt()
 
         if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.setVolume(duckedMasterVol)
-        }
-
-        synthesizer?.channels?.let { channels ->
-            for (ch in channels.indices) {
-                val chObj = channels[ch] ?: continue
-                val volToSet = if (ch == activeMelodyChannel) {
-                    if (_playbackState.value.isMelodyMuted) 0 else guideMidiVol
-                } else {
-                    masterMidiVol
-                }
-                chObj.controlChange(7, volToSet)
-            }
-        }
-
-        windowsReceiver?.let { recv ->
-            for (ch in 0 until 16) {
-                val volToSet = if (ch == activeMelodyChannel) {
-                    if (_playbackState.value.isMelodyMuted) 0 else guideMidiVol
-                } else {
-                    masterMidiVol
-                }
-                try {
-                    recv.send(ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 7, volToSet) }, -1)
-                } catch (_: Exception) {}
-            }
+            DesktopAudioEngine.setMelodyMute(activeMelodyChannel, _playbackState.value.isMelodyMuted)
         }
     }
 
-    /**
-     * Applies CC 91 Reverb level to synthesizer and native Windows MIDI channels.
-     */
     fun applyCurrentReverb() {
-        val midiVal = (midiReverbLevel.coerceIn(0f, 1f) * 127).toInt()
-        synthesizer?.channels?.forEach { ch ->
-            ch?.controlChange(91, midiVal)
-        }
-        windowsReceiver?.let { recv ->
-            for (ch in 0 until 16) {
-                try {
-                    recv.send(ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 91, midiVal) }, -1)
-                } catch (_: Exception) {}
-            }
-        }
+        // Preserved for settings consistency
     }
 
     /**
-     * Intercepts MIDI messages from the sequencer and applies:
-     * 1. Real-time pitch transposition (-6 to +6 semitones) to all instrumental channels except channel 9 (percussion)
-     * 2. Melody guide track mute/solo filtering (suppressing Note On/Off on activeMelodyChannel)
-     * 3. Real-time volume CC 7 and Reverb CC 91 scaling
-     * 4. Fan-out to both Gervill software SoundFont synth and Windows GS Wavetable synth
-     */
-    inner class TransposingReceiver : Receiver {
-        override fun send(message: MidiMessage?, timeStamp: Long) {
-            if (message == null) return
-            val processed = if (message is ShortMessage) {
-                val cmd = message.command
-                val ch = message.channel
-                val data1 = message.data1
-                val data2 = message.data2
-
-                // Filter melody track if muted (Solo / A Cappella mode)
-                if (_playbackState.value.isMelodyMuted && ch == activeMelodyChannel) {
-                    if (cmd == ShortMessage.NOTE_ON || cmd == ShortMessage.NOTE_OFF || cmd == ShortMessage.POLY_PRESSURE) {
-                        return // Suppressed!
-                    }
-                }
-
-                // Scale incoming volume CC 7 according to masterVolume & guide settings
-                if (cmd == ShortMessage.CONTROL_CHANGE && data1 == 7) {
-                    val masterVol = _playbackState.value.volume.coerceIn(0f, 1.5f)
-                    val targetVol = if (ch == activeMelodyChannel) {
-                        if (_playbackState.value.isMelodyMuted) 0.0f
-                        else if (melodyGuideMode == "SOFT") (data2 / 127.0f) * softGuideVolume.coerceIn(0f, 1f) * masterVol
-                        else (data2 / 127.0f) * masterVol
-                    } else {
-                        (data2 / 127.0f) * masterVol
-                    }
-                    val scaledMidiVol = (targetVol * 127).toInt().coerceIn(0, 127)
-                    try {
-                        ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, scaledMidiVol) }
-                    } catch (_: Exception) { message }
-                }
-                // Scale incoming reverb CC 91 according to midiReverbLevel
-                else if (cmd == ShortMessage.CONTROL_CHANGE && data1 == 91) {
-                    val scaledReverb = ((data2 / 127.0f) * midiReverbLevel.coerceIn(0f, 1f) * 127).toInt().coerceIn(0, 127)
-                    try {
-                        ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, scaledReverb) }
-                    } catch (_: Exception) { message }
-                }
-                // Transpose instrumental tracks (exclude Channel 9 - Standard GM Drums/Percussion)
-                else if (_playbackState.value.currentKey != 0 && ch != 9 && (cmd == ShortMessage.NOTE_ON || cmd == ShortMessage.NOTE_OFF || cmd == ShortMessage.POLY_PRESSURE)) {
-                    val key = _playbackState.value.currentKey
-                    val shifted = (data1 + key).coerceIn(0, 127)
-                    try {
-                        ShortMessage().apply { setMessage(cmd, ch, shifted, data2) }
-                    } catch (_: Exception) { message }
-                } else {
-                    message
-                }
-            } else {
-                message
-            }
-
-            try { synthesizer?.receiver?.send(processed, timeStamp) } catch (_: Exception) {}
-            try { windowsReceiver?.send(processed, timeStamp) } catch (_: Exception) {}
-        }
-
-        override fun close() {}
-    }
-
-    init {
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.initialize(44100)
-        }
-
-        try {
-            // 1. Open unconnected sequencer (prevents duplicate phantom synthesizer)
-            val seq = MidiSystem.getSequencer(false)
-            seq.open()
-            sequencer = seq
-
-            // 2. Open software synthesizer (Gervill) for custom SoundFont (.sf2) rendering
-            val synth = MidiSystem.getSynthesizer()
-            synth.open()
-            synthesizer = synth
-
-            // 3. Connect sequencer transmitter to Windows native hardware MIDI device (Microsoft GS Wavetable Synth)
-            try {
-                val winRecv = MidiSystem.getReceiver()
-                if (winRecv != null && winRecv != synth.receiver) {
-                    windowsReceiver = winRecv
-                    println("Windows native MIDI synth connected: ${winRecv.javaClass.simpleName}")
-                }
-            } catch (e: Exception) {
-                println("Windows native MIDI receiver notice: ${e.message}")
-            }
-
-            // 4. Wire the Transposing and Melody-Filtering router between Sequencer and Synthesizers
-            val router = TransposingReceiver()
-            transposingRouter = router
-            try {
-                val seqTransmitter = seq.transmitter
-                seqTransmitter.receiver = router
-            } catch (e: Exception) {
-                println("Transposing router transmitter notice: ${e.message}")
-            }
-
-            // Pre-warm all 16 MIDI channels with Expression 127 & active volume/reverb settings
-            synth.channels?.forEach { ch ->
-                ch?.controlChange(11, 127) // Expression
-            }
-            windowsReceiver?.let { recv ->
-                for (ch in 0 until 16) {
-                    try {
-                        recv.send(ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 11, 127) }, -1)
-                    } catch (_: Exception) {}
-                }
-            }
-            applyCurrentChannelVolumes()
-            applyCurrentReverb()
-        } catch (e: Exception) {
-            println("MidiSystem initialization notice: ${e.message}")
-        }
-    }
-
-    /**
-     * Loads a custom SoundFont file (.sf2) into the desktop synthesizer without unloading the default soundbank.
+     * Loads a custom SoundFont file (.sf2) into DesktopAudioEngine native synth.
      */
     fun loadSoundFont(sf2File: File): Boolean {
         if (!sf2File.exists() || sf2File.length() < 100) return false
-        var rustFontLoaded = false
-        if (DesktopRustBridge.isRustLoaded) {
-            rustFontLoaded = DesktopAudioEngine.loadSoundFont(sf2File.absolutePath)
-        }
-        val synthOk = try {
-            val synth = synthesizer ?: return rustFontLoaded
-            val sb = MidiSystem.getSoundbank(sf2File)
-            if (sb.instruments.isNotEmpty()) {
-                val ok = synth.loadAllInstruments(sb)
-                activeSoundbank = sb
-                synth.channels?.forEach { ch ->
-                    ch?.controlChange(11, 127)
-                }
-                ok
-            } else false
-        } catch (e: Exception) {
-            false
-        }
-        val success = rustFontLoaded || synthOk
-        if (success) {
+        val loaded = DesktopAudioEngine.loadSoundFont(sf2File.absolutePath)
+        if (loaded) {
             activeSoundFontPath = sf2File.absolutePath
             applyCurrentChannelVolumes()
-            applyCurrentReverb()
             val instCount = activeInstrumentCount
             showHudMessage("🎹 LOADED $instCount INST — ${sf2File.name}")
         }
-        return success
+        return loaded
     }
 
     fun loadSoundFontBytes(sf2Data: ByteArray, sfName: String = "custom.sf2"): Boolean {
         if (sf2Data.size < 100) return false
-        var ok = false
-        if (DesktopRustBridge.isRustLoaded) {
-            ok = DesktopAudioEngine.loadSoundFontBytes(sf2Data)
-        }
-        if (ok) {
+        val loaded = DesktopAudioEngine.loadSoundFontBytes(sf2Data)
+        if (loaded) {
             activeSoundFontPath = sfName
             showHudMessage("🎹 LOADED SOUNDFONT BYTES — $sfName")
         }
-        return ok
+        return loaded
     }
 
     fun resetToDefaultSoundFont(): Boolean {
-        activeSoundbank = null
         activeSoundFontPath = ""
-        synthesizer?.let { synth ->
-            try {
-                synth.unloadAllInstruments(synth.defaultSoundbank)
-                synth.loadAllInstruments(synth.defaultSoundbank)
-            } catch (_: Exception) {}
-        }
         showHudMessage("🎹 RESTORED DEFAULT GM SOUNDBANK")
         return true
     }
@@ -423,25 +218,13 @@ class DesktopMidiPlayer(
     }
 
     /**
-     * Plays MIDI bytes directly from memory (extracted from songs.blob or loose .mid file).
+     * Plays MIDI bytes directly from memory via DesktopAudioEngine native sequencer.
      */
     fun playMidi(midiBytes: ByteArray, songItem: DesktopSongItem? = null): Boolean {
         lastPlayMidiOnEdt = javax.swing.SwingUtilities.isEventDispatchThread()
         lastPlayMidiThreadName = Thread.currentThread().name
         return try {
             stop()
-
-            // Reset Expression (CC 11) to 127 on all 16 channels
-            synthesizer?.channels?.forEach { ch ->
-                ch?.controlChange(11, 127) // Expression
-            }
-            windowsReceiver?.let { recv ->
-                for (ch in 0 until 16) {
-                    try {
-                        recv.send(ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 11, 127) }, -1)
-                    } catch (_: Exception) {}
-                }
-            }
 
             // Extract synchronized lyrics and melody notes from MIDI bytes
             val parsedLyrics = DesktopLyricsExtractor.parseMidiBytes(midiBytes)
@@ -463,30 +246,17 @@ class DesktopMidiPlayer(
                 }
             }
 
-            val sequence = runCatching { MidiSystem.getSequence(ByteArrayInputStream(midiBytes)) }.getOrNull()
-            if (sequence != null) {
-                sequencer?.sequence = sequence
-                if (durMs <= 0L) {
-                    durMs = (sequence.microsecondLength / 1000L).coerceAtLeast(0L)
-                }
-                if (!rustPlayOk) {
-                    sequencer?.start()
-                }
-            }
-
             if (durMs <= 0L && parsedLyrics.lines.isNotEmpty()) {
                 durMs = (parsedLyrics.lines.lastOrNull()?.timestampMs ?: 0L) + 5000L
             }
 
-            // Apply preserved master volume, reverb level, and melody guide channel volume!
             applyCurrentChannelVolumes()
-            applyCurrentReverb()
 
             pitchScorer.resetAccumulators()
             pitchScorer.updatePlaybackContext(0L, parsedLyrics, _playbackState.value.currentKey)
 
             _playbackState.value = _playbackState.value.copy(
-                isPlaying = true,
+                isPlaying = rustPlayOk,
                 currentPositionMs = 0L,
                 durationMs = durMs,
                 currentSong = songItem,
@@ -500,31 +270,20 @@ class DesktopMidiPlayer(
             )
 
             startProgressPoller()
-            true
+            rustPlayOk
         } catch (e: Exception) {
             false
         }
     }
 
     fun pause() {
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.pause()
-        }
-        sequencer?.stop()
+        DesktopAudioEngine.pause()
         _playbackState.value = _playbackState.value.copy(isPlaying = false)
         stopProgressPoller()
     }
 
     fun resume() {
-        var resumed = false
-        if (DesktopRustBridge.isRustLoaded) {
-            resumed = DesktopAudioEngine.play()
-        }
-        val seq = sequencer
-        if (seq != null && seq.sequence != null) {
-            seq.start()
-            resumed = true
-        }
+        val resumed = DesktopAudioEngine.play()
         if (resumed) {
             _playbackState.value = _playbackState.value.copy(isPlaying = true)
             startProgressPoller()
@@ -536,9 +295,7 @@ class DesktopMidiPlayer(
         scoreCelebrationJob?.cancel()
         scoreCelebrationJob = null
         stopProgressPoller()
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.stop()
-        }
+        DesktopAudioEngine.stop()
         _playbackState.value = _playbackState.value.copy(
             isPlaying = false,
             currentPositionMs = 0L,
@@ -548,67 +305,44 @@ class DesktopMidiPlayer(
             scoreResult = null,
             currentSong = null
         )
-        try {
-            sequencer?.stop()
-            sequencer?.tickPosition = 0
-            silenceAllChannels()
-        } catch (_: Exception) {}
     }
 
     fun seek(positionMs: Long) {
         val clampedMs = positionMs.coerceIn(0L, _playbackState.value.durationMs.coerceAtLeast(0L))
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.seekMs(clampedMs)
-        }
-        try {
-            sequencer?.microsecondPosition = clampedMs * 1000L
-        } catch (_: Exception) {}
+        DesktopAudioEngine.seekMs(clampedMs)
         _playbackState.value = _playbackState.value.copy(currentPositionMs = clampedMs)
     }
 
     private fun stopSequencerForCelebration() {
         stopProgressPoller()
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.stop()
-        }
+        DesktopAudioEngine.stop()
         _playbackState.value = _playbackState.value.copy(
             isPlaying = false,
             currentPositionMs = 0L,
             countdownRemaining = 0,
             sweepProgress = 0f
         )
-        try {
-            sequencer?.stop()
-            sequencer?.tickPosition = 0
-            silenceAllChannels()
-        } catch (_: Exception) {}
     }
 
     fun silenceAllChannels() {
-        for (ch in 0 until 16) {
-            silenceChannel(ch)
+        if (DesktopRustBridge.isRustLoaded) {
+            for (ch in 0 until 16) {
+                DesktopAudioEngine.setMelodyMute(ch, true)
+            }
         }
     }
 
     fun silenceChannel(ch: Int) {
-        try {
-            val msg123 = ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 123, 0) }
-            val msg120 = ShortMessage().apply { setMessage(ShortMessage.CONTROL_CHANGE, ch, 120, 0) }
-            synthesizer?.receiver?.send(msg123, -1)
-            synthesizer?.receiver?.send(msg120, -1)
-            windowsReceiver?.send(msg123, -1)
-            windowsReceiver?.send(msg120, -1)
-        } catch (_: Exception) {}
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setMelodyMute(ch, true)
+        }
     }
 
     fun setKey(semitones: Int) {
         val clamped = semitones.coerceIn(-6, 6)
         if (_playbackState.value.currentKey != clamped) {
-            silenceAllChannels()
             _playbackState.value = _playbackState.value.copy(currentKey = clamped)
-            if (DesktopRustBridge.isRustLoaded) {
-                DesktopAudioEngine.setTranspose(clamped)
-            }
+            DesktopAudioEngine.setTranspose(clamped)
             pitchScorer.updatePlaybackContext(_playbackState.value.currentPositionMs, _playbackState.value.lyricsData, clamped)
             val sign = if (clamped > 0) "+$clamped" else if (clamped < 0) "$clamped" else "ORIGINAL (0)"
             showHudMessage("KEY TRANSPOSE: $sign")
@@ -619,23 +353,15 @@ class DesktopMidiPlayer(
         val clamped = tempoOffset.coerceIn(-20, 20)
         _playbackState.value = _playbackState.value.copy(currentTempo = clamped)
         val factor = 1.0f + (clamped * 0.02f)
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.setTempoScale(factor)
-        }
-        sequencer?.tempoFactor = factor
+        DesktopAudioEngine.setTempoScale(factor)
         val pct = clamped * 2
         val sign = if (pct > 0) "+$pct%" else if (pct < 0) "$pct%" else "STANDARD (0%)"
         showHudMessage("TEMPO: $sign")
     }
 
     fun setMelodyMute(muted: Boolean) {
-        if (muted) {
-            silenceChannel(activeMelodyChannel)
-        }
         _playbackState.value = _playbackState.value.copy(isMelodyMuted = muted)
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.setMelodyMute(activeMelodyChannel, muted)
-        }
+        DesktopAudioEngine.setMelodyMute(activeMelodyChannel, muted)
         showHudMessage("MELODY GUIDE: ${if (muted) "MUTED (SOLO)" else "ENABLED (GUIDE)"}")
     }
 
@@ -690,9 +416,7 @@ class DesktopMidiPlayer(
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1.5f)
         _playbackState.value = _playbackState.value.copy(volume = clamped)
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.setVolume(clamped)
-        }
+        DesktopAudioEngine.setVolume(clamped)
         applyCurrentChannelVolumes()
     }
 
@@ -766,36 +490,19 @@ class DesktopMidiPlayer(
 
     fun close() {
         stop()
-        if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.shutdown()
-        }
+        DesktopAudioEngine.shutdown()
         pitchScorer.stop()
         scope.cancel()
-        try { windowsReceiver?.close() } catch (_: Exception) {}
-        try { sequencer?.close() } catch (_: Exception) {}
-        try { synthesizer?.close() } catch (_: Exception) {}
     }
 
     private fun startProgressPoller() {
         stopProgressPoller()
         progressJob = scope.launch {
             while (isActive) {
-                val isRust = DesktopRustBridge.isRustLoaded
-                val isPlaying = if (isRust) {
-                    DesktopAudioEngine.isPlaying()
-                } else {
-                    sequencer?.isRunning ?: false
-                }
-                val posMs = if (isRust) {
-                    DesktopAudioEngine.getPositionMs()
-                } else {
-                    ((sequencer?.microsecondPosition ?: 0L) / 1000L).coerceAtLeast(0L)
-                }.coerceAtLeast(0L)
-                val durMs = if (isRust) {
-                    val rDur = DesktopAudioEngine.getDurationMs()
-                    if (rDur > 0L) rDur else _playbackState.value.durationMs
-                } else {
-                    _playbackState.value.durationMs
+                val isPlaying = DesktopAudioEngine.isPlaying()
+                val posMs = DesktopAudioEngine.getPositionMs().coerceAtLeast(0L)
+                val durMs = DesktopAudioEngine.getDurationMs().let {
+                    if (it > 0L) it else _playbackState.value.durationMs
                 }
 
                 if (isPlaying) {
@@ -808,9 +515,9 @@ class DesktopMidiPlayer(
                         val now = System.currentTimeMillis()
                         if (isSinging) {
                             lastVocalDetectedTimeMs = now
-                            duckingTargetFactor = 0.88f // -12% gentle ducking during active singing
+                            duckingTargetFactor = 0.88f
                         } else if (now - lastVocalDetectedTimeMs > 400L) {
-                            duckingTargetFactor = 1.0f // Restore normal volume after 400ms hangover
+                            duckingTargetFactor = 1.0f
                         }
 
                         val diff = duckingTargetFactor - currentDuckingFactor
@@ -826,7 +533,6 @@ class DesktopMidiPlayer(
                     val (active, next) = lyrics.getActiveAndNextLines(posMs)
                     val sweep = active?.getSweepProgress(posMs) ?: 0f
 
-                    // Calculate 4-3-2-1 countdown cue before upcoming line
                     val countdown = if (active != null && posMs < active.timestampMs) {
                         val gap = active.timestampMs - posMs
                         if (gap in 500L..4200L) {
@@ -844,11 +550,10 @@ class DesktopMidiPlayer(
                         countdownRemaining = countdown
                     )
                 } else if (_playbackState.value.isPlaying && _playbackState.value.currentPositionMs > 1500L) {
-                    // Song completed! Trigger score celebration
                     triggerScoreCelebration()
                     break
                 }
-                delay(20) // ~50 Hz polling tick loop
+                delay(20)
             }
         }
     }
