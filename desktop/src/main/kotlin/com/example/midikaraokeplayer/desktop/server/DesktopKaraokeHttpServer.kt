@@ -72,15 +72,20 @@ class DesktopKaraokeHttpServer(
         if (isRunning.get()) return Result.success(serverUrl)
 
         return runCatching {
-            var currentPort = port
             var created: ServerSocket? = null
-            for (offset in 0..5) {
-                try {
-                    created = ServerSocket(currentPort, 50, InetAddress.getByName("0.0.0.0"))
-                    activePort = created.localPort
-                    break
-                } catch (_: Exception) {
-                    currentPort++
+            if (port == 0) {
+                created = ServerSocket(0, 50, InetAddress.getByName("0.0.0.0"))
+                activePort = created.localPort
+            } else {
+                var currentPort = port
+                for (offset in 0..10) {
+                    try {
+                        created = ServerSocket(currentPort, 50, InetAddress.getByName("0.0.0.0"))
+                        activePort = created.localPort
+                        break
+                    } catch (_: Exception) {
+                        currentPort++
+                    }
                 }
             }
 
@@ -797,6 +802,7 @@ class DesktopKaraokeHttpServer(
         json.put("sweepProgress", state.sweepProgress)
         json.put("countdownRemaining", state.countdownRemaining)
         json.put("isScoreVisible", state.isScoreVisible)
+        json.put("volume", state.volume)
         json.put("isMelodyMuted", state.isMelodyMuted)
         json.put("isCoinMode", state.isCoinMode)
         json.put("coinCredits", state.coinCredits)
@@ -821,10 +827,9 @@ class DesktopKaraokeHttpServer(
             json.put("scoreResult", scoreObj)
         }
 
-        json.put("queueCount", reservationQueue.size)
-
         val qArr = JSONArray()
         synchronized(reservationQueue) {
+            json.put("queueCount", reservationQueue.size)
             reservationQueue.forEach { q ->
                 val o = JSONObject()
                 o.put("index", q.index)
@@ -1006,6 +1011,33 @@ class DesktopKaraokeHttpServer(
 
         val song = repository.findSongByNumber(num)
         if (song != null) {
+            if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) {
+                val ext = File(song.filePath).extension.uppercase().ifEmpty { "UNKNOWN" }
+                midiPlayer.showHudMessage("⚠️ UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
+                writeResponse(
+                    output,
+                    "400 Bad Request",
+                    "application/json",
+                    """{"success":false,"message":"⚠️ Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
+                )
+                return
+            }
+            if (!midiPlayer.canPlayOrReserve()) {
+                midiPlayer.consumeCreditIfRequired()
+                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to reserve!"}""".toByteArray())
+                return
+            }
+            val bytes = repository.extractMidiBytes(song)
+            if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                midiPlayer.showHudMessage("⚠️ CANNOT RESERVE: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                writeResponse(
+                    output,
+                    "400 Bad Request",
+                    "application/json",
+                    """{"success":false,"message":"⚠️ Cannot reserve: Invalid or unreadable MIDI data"}""".toByteArray()
+                )
+                return
+            }
             if (!midiPlayer.consumeCreditIfRequired()) {
                 writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to reserve!"}""".toByteArray())
                 return
@@ -1032,16 +1064,35 @@ class DesktopKaraokeHttpServer(
         if (num > 0) {
             val song = repository.findSongByNumber(num)
             if (song != null) {
-                if (!midiPlayer.consumeCreditIfRequired()) {
+                if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) {
+                    val ext = File(song.filePath).extension.uppercase().ifEmpty { "UNKNOWN" }
+                    midiPlayer.showHudMessage("⚠️ UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
+                    writeResponse(
+                        output,
+                        "400 Bad Request",
+                        "application/json",
+                        """{"success":false,"message":"⚠️ Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
+                    )
+                    return
+                }
+                if (!midiPlayer.canPlayOrReserve()) {
+                    midiPlayer.consumeCreditIfRequired()
                     writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to sing!"}""".toByteArray())
                     return
                 }
                 val bytes = repository.extractMidiBytes(song)
-                if (bytes != null) {
+                if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
                     val ok = midiPlayer.playMidi(bytes, song)
-                    writeResponse(output, "200 OK", "application/json", """{"success":$ok,"title":"${song.title.replace("\"", "\\\"")}"}""".toByteArray())
-                    return
+                    if (ok) {
+                        midiPlayer.consumeCreditIfRequired()
+                        midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title}")
+                        writeResponse(output, "200 OK", "application/json", """{"success":true,"title":"${song.title.replace("\"", "\\\"")}"}""".toByteArray())
+                        return
+                    }
                 }
+                midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: #${"%06d".format(song.songNumber)} ${song.title}")
+                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Playback failed: Invalid or unreadable MIDI data"}""".toByteArray())
+                return
             }
         }
         writeResponse(output, "400 Bad Request", "application/json", """{"success":false}""".toByteArray())
@@ -1053,6 +1104,15 @@ class DesktopKaraokeHttpServer(
         writeResponse(output, "200 OK", "application/json", """{"success":$ok,"sound":"$sound"}""".toByteArray())
     }
 
+    private fun normalizeQueueIndicesLocked() {
+        for (i in reservationQueue.indices) {
+            val cur = reservationQueue[i]
+            if (cur.index != i) {
+                reservationQueue[i] = cur.copy(index = i)
+            }
+        }
+    }
+
     private fun handleQueueRemove(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
         val idx = json.optInt("index", -1)
@@ -1061,8 +1121,11 @@ class DesktopKaraokeHttpServer(
         synchronized(reservationQueue) {
             if (idx in 0 until reservationQueue.size) {
                 reservationQueue.removeAt(idx)
+                normalizeQueueIndicesLocked()
             } else if (num > 0) {
-                reservationQueue.removeIf { it.number == num }
+                if (reservationQueue.removeIf { it.number == num }) {
+                    normalizeQueueIndicesLocked()
+                }
             }
         }
         writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
@@ -1077,6 +1140,7 @@ class DesktopKaraokeHttpServer(
             if (from in 0 until reservationQueue.size && to in 0 until reservationQueue.size && from != to) {
                 val item = reservationQueue.removeAt(from)
                 reservationQueue.add(to, item)
+                normalizeQueueIndicesLocked()
             }
         }
         writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
@@ -1090,18 +1154,41 @@ class DesktopKaraokeHttpServer(
     }
 
     private fun handleControl(output: OutputStream, body: String) {
-        val action = try { JSONObject(body).optString("action", "") } catch (_: Exception) { "" }
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val action = json.optString("action", "")
         when (action) {
             "play_pause" -> {
                 val state = midiPlayer.playbackState.value
                 if (state.isPlaying) midiPlayer.pause() else midiPlayer.resume()
             }
+            "play" -> midiPlayer.resume()
+            "pause" -> midiPlayer.pause()
             "stop" -> midiPlayer.stop()
+            "seek", "seek_ms" -> {
+                val posMs = json.optLong("positionMs", json.optLong("seekMs", 0L))
+                midiPlayer.seek(posMs)
+            }
             "key_up" -> midiPlayer.setKey(midiPlayer.playbackState.value.currentKey + 1)
             "key_down" -> midiPlayer.setKey(midiPlayer.playbackState.value.currentKey - 1)
+            "transpose" -> {
+                val semitones = json.optInt("semitones", 0)
+                midiPlayer.setKey(semitones)
+            }
             "tempo_up" -> midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo + 1)
             "tempo_down" -> midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo - 1)
+            "tempo" -> {
+                val offset = json.optInt("tempoOffset", 0)
+                midiPlayer.setTempo(offset)
+            }
             "toggle_melody" -> midiPlayer.toggleMelodyMute()
+            "melody_mute" -> {
+                val muted = json.optBoolean("muted", !midiPlayer.playbackState.value.isMelodyMuted)
+                midiPlayer.setMelodyMute(muted)
+            }
+            "volume" -> {
+                val vol = json.optDouble("volume", 1.0).toFloat()
+                midiPlayer.setVolume(vol)
+            }
             "insert_coin" -> midiPlayer.insertCoin(1)
             "toggle_coin_mode" -> midiPlayer.setCoinMode(!midiPlayer.playbackState.value.isCoinMode)
         }

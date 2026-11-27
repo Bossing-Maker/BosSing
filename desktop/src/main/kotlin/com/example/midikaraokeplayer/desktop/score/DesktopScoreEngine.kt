@@ -16,9 +16,14 @@ import kotlin.random.Random
  * - DJ Soundboard drops (Airhorn, Applause, Cheer, Laugh)
  */
 class DesktopScoreEngine(
-    private val rootDir: File = if (File("E:/BosSingKaraokePC/Assets").exists()) File("E:/BosSingKaraokePC/Assets")
-        else if (File("E:/BosSingKaraokePC").exists()) File("E:/BosSingKaraokePC")
-        else File("E:/BosSing")
+    private val rootDir: File = run {
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        listOf(
+            File(appDir, "Assets"),
+            File(appDir, "Data"),
+            File("E:/BosSingKaraokePC/Assets")
+        ).firstOrNull { it.exists() } ?: File(appDir, "Assets")
+    }
 ) {
 
     private var activeAudioThread: Thread? = null
@@ -51,15 +56,13 @@ class DesktopScoreEngine(
      * Plays score fanfare audio in background thread.
      */
     fun playScoreSound(soundFileName: String) {
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val candidateDirs = listOf(
-            File("E:/BosSingKaraokePC/Assets/ScoreSound"),
-            File("E:/BosSingKaraokePC/ScoreSound"),
-            File(rootDir, "Assets/ScoreSound"),
             File(rootDir, "ScoreSound"),
-            File(rootDir, "assets/sounds"),
-            File(rootDir, "assets/Backup Assets/Score/Platinum Karaoke Score"),
-            File("C:/Program Files/SongHub/assets/sounds"),
-            File("C:/Program Files/SongHub/assets/Backup Assets/Score/Platinum Karaoke Score")
+            File(rootDir, "Assets/ScoreSound"),
+            File(appDir, "Assets/ScoreSound"),
+            File("E:/BosSingKaraokePC/Assets/ScoreSound"),
+            File("E:/BosSingKaraokePC/ScoreSound")
         )
 
         for (dir in candidateDirs) {
@@ -87,14 +90,13 @@ class DesktopScoreEngine(
         if (digit !in '0'..'9') return
 
         val fileName = "n$digit.mp3"
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val candidateDirs = listOf(
-            File("E:/BosSingKaraokePC/Assets/ButtonVoiceSound"),
-            File("E:/BosSingKaraokePC/ButtonVoiceSound"),
-            File(rootDir, "Assets/ButtonVoiceSound"),
             File(rootDir, "ButtonVoiceSound"),
-            File(rootDir, "assets/sounds"),
-            File(rootDir, "assets/Backup Assets/Voice Number/Orig"),
-            File("C:/Program Files/SongHub/assets/sounds")
+            File(rootDir, "Assets/ButtonVoiceSound"),
+            File(appDir, "Assets/ButtonVoiceSound"),
+            File("E:/BosSingKaraokePC/Assets/ButtonVoiceSound"),
+            File("E:/BosSingKaraokePC/ButtonVoiceSound")
         )
 
         for (dir in candidateDirs) {
@@ -118,11 +120,13 @@ class DesktopScoreEngine(
             return true
         }
 
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val candidateDirs = listOf(
-            File("E:/BosSingKaraokePC/Assets/SoundFX"),
-            File("E:/BosSingKaraokePC/SoundFX"),
+            File(rootDir, "SoundFX"),
             File(rootDir, "Assets/SoundFX"),
-            File(rootDir, "SoundFX")
+            File(appDir, "Assets/SoundFX"),
+            File("E:/BosSingKaraokePC/Assets/SoundFX"),
+            File("E:/BosSingKaraokePC/SoundFX")
         )
 
         for (dir in candidateDirs) {

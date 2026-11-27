@@ -296,7 +296,7 @@ abstract class BundleDesktopRuntimeTask : DefaultTask() {
         val (srcDir, label) = DesktopRuntimeResolver.resolveDesktopJavaRuntime(propPath, uHome)
         println("📦 Bundling Desktop Runtime from [$label]: ${srcDir.absolutePath}")
 
-        fs.copy {
+        fs.sync {
             from(srcDir)
             into(destDir)
         }
@@ -305,6 +305,56 @@ abstract class BundleDesktopRuntimeTask : DefaultTask() {
         val destInfo = DesktopRuntimeResolver.validateDesktopJavaRuntime(destDir, "Copied Destination Runtime")
         println("✅ Bundled Desktop Runtime Destination Verified: ${destDir.absolutePath} (Java ${destInfo.majorVersion}, ${destInfo.osName} ${destInfo.osArch})")
     }
+}
+
+tasks.named<CreateStartScripts>("startScripts") {
+    doLast {
+        val batFile = windowsScript
+        if (batFile.exists()) {
+            var content = batFile.readText(Charsets.UTF_8)
+            content = content.replace(
+                "for %%i in (\"%APP_HOME%\") do set APP_HOME=%%~fi",
+                "for %%i in (\"%APP_HOME%\") do set APP_HOME=%%~fi\r\ncd /d \"%APP_HOME%\""
+            )
+            content = content.replace(
+                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\"",
+                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\" \"-Dbossing.app.dir=%APP_HOME%\""
+            )
+            content = content.replace(
+                "@rem Find java.exe\r\nif defined JAVA_HOME goto findJavaFromJavaHome",
+                "@rem Find java.exe (prefer portable bundled runtime first)\r\n" +
+                    "if exist \"%APP_HOME%\\runtime\\bin\\java.exe\" (\r\n" +
+                    "    set \"JAVA_EXE=%APP_HOME%\\runtime\\bin\\java.exe\"\r\n" +
+                    "    goto execute\r\n" +
+                    ")\r\n" +
+                    "if defined JAVA_HOME goto findJavaFromJavaHome"
+            )
+            content = content.replace(
+                "@rem Find java.exe\nif defined JAVA_HOME goto findJavaFromJavaHome",
+                "@rem Find java.exe (prefer portable bundled runtime first)\r\n" +
+                    "if exist \"%APP_HOME%\\runtime\\bin\\java.exe\" (\r\n" +
+                    "    set \"JAVA_EXE=%APP_HOME%\\runtime\\bin\\java.exe\"\r\n" +
+                    "    goto execute\r\n" +
+                    ")\r\n" +
+                    "if defined JAVA_HOME goto findJavaFromJavaHome"
+            )
+            content = content.replace(
+                "echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH. 1>&2",
+                "echo ERROR: Bundled runtime (%APP_HOME%\\runtime\\bin\\java.exe) not found, JAVA_HOME is not set, and no 'java' command could be found in your PATH. 1>&2"
+            )
+            batFile.writeText(content, Charsets.UTF_8)
+        }
+    }
+}
+
+tasks.named<Sync>("installDist") {
+    preserve {
+        include("Assets/**")
+        include("runtime/**")
+        include("*.dll")
+        include("*.exe")
+    }
+    exclude("**/preview_unpacked/**")
 }
 
 val desktopRuntimePropPath = (findProperty("desktopRuntimePath") ?: findProperty("desktop.runtime.path"))?.toString()

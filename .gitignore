@@ -24,6 +24,21 @@ local.properties
 app/release/
 desktop/build/
 release/
+# Rust build outputs & compiled binaries
+rust_core/target/
+*.dll
+*.so
+*.dylib
+
+# Desktop release & packaging outputs
+release_packages/
+release_staging/
+release_verification/
+
+# Backup scripts & signing secrets
+*.bak
+*.jks
+keystore_base64.txt
 
 # Heavy karaoke data files (never bundle into APK / git)
 *shubidx*

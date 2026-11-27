@@ -112,11 +112,12 @@ namespace BosSingKaraokePC
                 }
 
                 string classpath = Path.Combine(libDir, "*");
+                string cleanAppDir = appDir.TrimEnd('\\', '/');
 
-                // 4. Configure ProcessStartInfo with unique launch GUID system property
+                // 4. Configure ProcessStartInfo with unique launch GUID and explicit appDir system property
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = javaExe;
-                psi.Arguments = string.Format("-Xms128m -Xmx1024m -Dbossing.launch.guid={0} -cp \"{1}\" com.example.midikaraokeplayer.desktop.MainKt", launchGuid, classpath);
+                psi.Arguments = string.Format("-Xms128m -Xmx1024m -Dbossing.app.dir=\"{0}\" -Dbossing.launch.guid={1} -cp \"{2}\" com.example.midikaraokeplayer.desktop.MainKt", cleanAppDir, launchGuid, classpath);
                 psi.WorkingDirectory = appDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;

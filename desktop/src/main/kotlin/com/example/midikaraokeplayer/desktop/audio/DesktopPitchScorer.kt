@@ -47,6 +47,22 @@ class DesktopPitchScorer(
         }
     }
 
+    var scoringDifficulty: String = "NORMAL"
+        private set
+
+    fun setScoringDifficulty(difficulty: String) {
+        val sanitized = if (difficulty in listOf("EASY", "NORMAL", "HARD")) difficulty else "NORMAL"
+        scoringDifficulty = sanitized
+    }
+
+    private data class DifficultyThresholds(
+        val perfectLimit: Float,
+        val goodLimit: Float,
+        val perfectScore: Float,
+        val goodScore: Float,
+        val missScore: Float
+    )
+
     // Scoring accumulators
     private var totalVocalFrames = 0
     private var perfectHitFrames = 0
@@ -181,22 +197,28 @@ class DesktopPitchScorer(
         val diffInOctave = (diffRaw % 12f)
         val diffSemitones = min(diffInOctave, 12f - diffInOctave)
 
+        val thresholds = when (scoringDifficulty) {
+            "EASY" -> DifficultyThresholds(1.30f, 2.50f, 100f, 88f, 68f)
+            "HARD" -> DifficultyThresholds(0.50f, 1.00f, 100f, 75f, 40f)
+            else -> DifficultyThresholds(0.85f, 1.75f, 100f, 82f, 55f)
+        }
+
         val rating = when {
-            diffSemitones < 0.85f -> {
+            diffSemitones < thresholds.perfectLimit -> {
                 perfectHitFrames++
-                accumulatedScoreSum += 100f
+                accumulatedScoreSum += thresholds.perfectScore
                 evaluatedFrameCount++
                 "PERFECT"
             }
-            diffSemitones < 1.75f -> {
+            diffSemitones < thresholds.goodLimit -> {
                 goodHitFrames++
-                accumulatedScoreSum += 82f
+                accumulatedScoreSum += thresholds.goodScore
                 evaluatedFrameCount++
                 "GOOD"
             }
             else -> {
                 missFrames++
-                accumulatedScoreSum += 55f
+                accumulatedScoreSum += thresholds.missScore
                 evaluatedFrameCount++
                 "MISS"
             }
@@ -237,8 +259,13 @@ class DesktopPitchScorer(
             return null
         }
         val rawScore = (accumulatedScoreSum / evaluatedFrameCount).toInt()
-        val accuracyBonus = if (perfectHitFrames > (evaluatedFrameCount * 0.4)) 5 else 0
-        return (rawScore + accuracyBonus).coerceIn(60, 100)
+        val (bonusRatio, minFloor) = when (scoringDifficulty) {
+            "EASY" -> 0.25 to 65
+            "HARD" -> 0.55 to 50
+            else -> 0.40 to 60
+        }
+        val accuracyBonus = if (perfectHitFrames > (evaluatedFrameCount * bonusRatio)) 5 else 0
+        return (rawScore + accuracyBonus).coerceIn(minFloor, 100)
     }
 
     val isVocalDetectedDuringSong: Boolean

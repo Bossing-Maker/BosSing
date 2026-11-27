@@ -1,14 +1,15 @@
-package com.example.midikaraokeplayer
+package com.example.midikaraokeplayer.desktop.bridge
 
 import java.io.File
 import java.nio.ByteBuffer
 
+typealias RustBridge = DesktopRustBridge
+
 /**
- * Native Rust Engine Bridge for BosSingKaraokePC & Android.
- * Dynamically loads rust_core.dll on Windows (or librust_core.so on Android/Linux)
- * and exposes ultra-fast native JNI bindings matching Java_com_example_midikaraokeplayer_RustBridge_...
+ * Native Rust Audio Engine & Synthesizer Bridge for BosSingKaraokePC (:desktop).
+ * Connects Kotlin to rust_core.dll native SoundFont 2/3 synth and PCM audio rendering routines.
  */
-object RustBridge {
+object DesktopRustBridge {
 
     @Volatile
     var isRustLoaded: Boolean = false
@@ -29,23 +30,27 @@ object RustBridge {
             else -> "librust_core.so"
         }
 
-        val baseDir = File(System.getProperty("user.dir") ?: ".")
+        val appRoot = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val workDir = File(System.getProperty("user.dir") ?: ".")
 
         val pathsToTry = listOf(
-            File(baseDir, "rust_core/target/release/$libName"),
-            File(baseDir, "rust_core/target/debug/$libName"),
-            File(baseDir, libName),
-            File(baseDir, "lib/$libName"),
-            File(baseDir, "build/install/desktop/$libName"),
-            File("E:/MidiKaraokePlayer/rust_core/target/release/$libName")
-        )
+            File(workDir, "rust_core/target/release/$libName"),
+            File(workDir.parentFile ?: workDir, "rust_core/target/release/$libName"),
+            File(appRoot, "rust_core/target/release/$libName"),
+            File(appRoot, libName),
+            File(appRoot, "lib/$libName"),
+            File(workDir, libName),
+            File(workDir, "build/install/desktop/$libName")
+        ).distinctBy { candidate ->
+            runCatching { candidate.canonicalPath.lowercase() }.getOrElse { candidate.absolutePath.lowercase() }
+        }
 
         for (file in pathsToTry) {
             if (file.exists() && file.isFile) {
                 try {
                     System.load(file.absolutePath)
                     isRustLoaded = true
-                    println("🦀 Native $libName loaded successfully from: ${file.absolutePath}")
+                    println("🦀 Native $libName loaded successfully into DesktopRustBridge from: ${file.absolutePath}")
                     return true
                 } catch (e: Throwable) {
                     println("⚠️ Could not load $libName from ${file.absolutePath}: ${e.message}")
@@ -53,14 +58,14 @@ object RustBridge {
             }
         }
 
-        try {
+        return try {
             System.loadLibrary("rust_core")
             isRustLoaded = true
             println("🦀 Native rust_core loaded via System.loadLibrary")
-            return true
+            true
         } catch (e: Throwable) {
-            println("ℹ️ Native $libName not loaded; running with pure Kotlin desktop engine.")
-            return false
+            println("ℹ️ Native $libName not loaded in DesktopRustBridge.")
+            false
         }
     }
 
@@ -75,11 +80,11 @@ object RustBridge {
     const val USE_RUST_ZIP_EXTRACTOR = true
     const val USE_RUST_SONGBOOK_EXPORTER = true
 
-    external fun ping(input: String): String
+    @JvmStatic external fun ping(input: String): String
 
-    external fun extractSongFromBlob(blobPath: String, offset: Long, compressedLength: Int): ByteArray?
+    @JvmStatic external fun extractSongFromBlob(blobPath: String, offset: Long, compressedLength: Int): ByteArray?
 
-    external fun extractSongFromBlobViaDirectBuffer(
+    @JvmStatic external fun extractSongFromBlobViaDirectBuffer(
         blobPath: String,
         offset: Long,
         compressedLength: Int,
@@ -87,19 +92,19 @@ object RustBridge {
         bufferCapacity: Int
     ): Int
 
-    external fun initSearchIndex(indexBytes: ByteArray?): Boolean
+    @JvmStatic external fun initSearchIndex(indexBytes: ByteArray?): Boolean
 
-    external fun isSearchIndexInitialized(): Boolean
+    @JvmStatic external fun isSearchIndexInitialized(): Boolean
 
-    external fun getSearchIndexMemoryBytes(): Long
+    @JvmStatic external fun getSearchIndexMemoryBytes(): Long
 
-    external fun fuzzySearchInitializedCatalog(query: String, maxResults: Int): IntArray?
+    @JvmStatic external fun fuzzySearchInitializedCatalog(query: String, maxResults: Int): IntArray?
 
-    external fun fuzzySearchIndexBinary(indexBytes: ByteArray?, query: String, maxResults: Int): IntArray?
+    @JvmStatic external fun fuzzySearchIndexBinary(indexBytes: ByteArray?, query: String, maxResults: Int): IntArray?
 
-    external fun searchIndexBinary(indexBytes: ByteArray?, query: String, maxResults: Int): IntArray?
+    @JvmStatic external fun searchIndexBinary(indexBytes: ByteArray?, query: String, maxResults: Int): IntArray?
 
-    external fun detectPitch(
+    @JvmStatic external fun detectPitch(
         pcm: ShortArray,
         length: Int,
         sampleRate: Int,
@@ -107,7 +112,7 @@ object RustBridge {
         minRmsThreshold: Float
     ): FloatArray?
 
-    external fun processMidi(
+    @JvmStatic external fun processMidi(
         midiBytes: ByteArray,
         semitones: Int,
         tempoMultiplier: Float,
@@ -115,18 +120,173 @@ object RustBridge {
         melodyVolumeMultiplier: Float
     ): ByteArray?
 
-    external fun extractMelodyNotes(midiBytes: ByteArray): LongArray?
+    @JvmStatic external fun extractMelodyNotes(midiBytes: ByteArray): LongArray?
 
-    external fun calculateMidiVolumeNormalizationGain(midiBytes: ByteArray): Float
+    @JvmStatic external fun calculateMidiVolumeNormalizationGain(midiBytes: ByteArray): Float
 
-    external fun extractLyricsRaw(midiBytes: ByteArray): String?
+    @JvmStatic external fun extractLyricsRaw(midiBytes: ByteArray): String?
 
-    external fun extractZipFile(zipPath: String, targetDir: String, progressCallback: Any? = null): Boolean
+    @JvmStatic external fun extractZipFile(zipPath: String, targetDir: String, progressCallback: Any? = null): Boolean
 
-    external fun generateTextSongbook(
+    @JvmStatic external fun generateTextSongbook(
         numbers: IntArray,
         titles: Array<String>,
         artists: Array<String>,
         dateStr: String
     ): String?
+
+    @JvmStatic external fun nativeInitRustSynth(sampleRate: Int): Boolean
+
+    @JvmStatic external fun nativeLoadRustSoundFont(sfPath: String): Boolean
+
+    @JvmStatic external fun nativeLoadRustSoundFontBytes(sf2Data: ByteArray): Boolean
+
+    @JvmStatic external fun nativeGetRustInstrumentCount(): Int
+
+    @JvmStatic external fun nativeSendRustMidiEvent(status: Int, data1: Int, data2: Int): Boolean
+
+    @JvmStatic external fun nativeRenderAudioPcm(outBuffer: FloatArray): Int
+
+    @JvmStatic external fun nativeResetRustSynth(): Boolean
+
+    @JvmStatic external fun nativeStartRustAudioStream(): Boolean
+
+    @JvmStatic external fun nativeStopRustAudioStream(): Boolean
+
+    @JvmStatic external fun nativeIsRustAudioStreamRunning(): Boolean
+
+    @JvmStatic external fun nativeSetRustAudioVolume(volume: Float): Boolean
+
+    @JvmStatic external fun nativeLoadRustMidiBytes(midiBytes: ByteArray): Boolean
+
+    @JvmStatic external fun nativePlayRustSequencer(): Boolean
+
+    @JvmStatic external fun nativePauseRustSequencer(): Boolean
+
+    @JvmStatic external fun nativeStopRustSequencer(): Boolean
+
+    @JvmStatic external fun nativeSeekRustSequencerMs(positionMs: Long): Boolean
+
+    @JvmStatic external fun nativeSetRustTranspose(semitones: Int): Boolean
+
+    @JvmStatic external fun nativeSetRustTempoScale(scale: Float): Boolean
+
+    @JvmStatic external fun nativeSetRustMelodyMute(channel: Int, muted: Boolean): Boolean
+
+    @JvmStatic external fun nativeGetRustSequencerPositionMs(): Long
+
+    @JvmStatic external fun nativeGetRustSequencerDurationMs(): Long
+
+    @JvmStatic external fun nativeIsRustSequencerPlaying(): Boolean
+
+    fun initRustSynth(sampleRate: Int): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeInitRustSynth(sampleRate) }.getOrDefault(false)
+    }
+
+    fun loadRustSoundFont(sfPath: String): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeLoadRustSoundFont(sfPath) }.getOrDefault(false)
+    }
+
+    fun loadRustSoundFont(sf2Data: ByteArray): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeLoadRustSoundFontBytes(sf2Data) }.getOrDefault(false)
+    }
+
+    fun getRustInstrumentCount(): Int {
+        if (!isRustLoaded) return 0
+        return runCatching { nativeGetRustInstrumentCount() }.getOrDefault(0)
+    }
+
+    fun sendRustMidiEvent(status: Int, data1: Int, data2: Int): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSendRustMidiEvent(status, data1, data2) }.getOrDefault(false)
+    }
+
+    fun renderAudioPcm(outBuffer: FloatArray): Int {
+        if (!isRustLoaded) return 0
+        return runCatching { nativeRenderAudioPcm(outBuffer) }.getOrDefault(0)
+    }
+
+    fun resetRustSynth(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeResetRustSynth() }.getOrDefault(false)
+    }
+
+    fun startRustAudioStream(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeStartRustAudioStream() }.getOrDefault(false)
+    }
+
+    fun stopRustAudioStream(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeStopRustAudioStream() }.getOrDefault(false)
+    }
+
+    fun isRustAudioStreamRunning(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeIsRustAudioStreamRunning() }.getOrDefault(false)
+    }
+
+    fun setRustAudioVolume(volume: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetRustAudioVolume(volume) }.getOrDefault(false)
+    }
+
+    fun loadRustMidiBytes(midiBytes: ByteArray): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeLoadRustMidiBytes(midiBytes) }.getOrDefault(false)
+    }
+
+    fun playRustSequencer(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativePlayRustSequencer() }.getOrDefault(false)
+    }
+
+    fun pauseRustSequencer(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativePauseRustSequencer() }.getOrDefault(false)
+    }
+
+    fun stopRustSequencer(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeStopRustSequencer() }.getOrDefault(false)
+    }
+
+    fun seekRustSequencerMs(positionMs: Long): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSeekRustSequencerMs(positionMs) }.getOrDefault(false)
+    }
+
+    fun setRustTranspose(semitones: Int): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetRustTranspose(semitones) }.getOrDefault(false)
+    }
+
+    fun setRustTempoScale(scale: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetRustTempoScale(scale) }.getOrDefault(false)
+    }
+
+    fun setRustMelodyMute(channel: Int, muted: Boolean): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetRustMelodyMute(channel, muted) }.getOrDefault(false)
+    }
+
+    fun getRustSequencerPositionMs(): Long {
+        if (!isRustLoaded) return 0L
+        return runCatching { nativeGetRustSequencerPositionMs() }.getOrDefault(0L)
+    }
+
+    fun getRustSequencerDurationMs(): Long {
+        if (!isRustLoaded) return 0L
+        return runCatching { nativeGetRustSequencerDurationMs() }.getOrDefault(0L)
+    }
+
+    fun isRustSequencerPlaying(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeIsRustSequencerPlaying() }.getOrDefault(false)
+    }
 }
+

@@ -53,6 +53,9 @@ class DesktopKaraokeWindow(
 
     private val searchResults = mutableListOf<DesktopSongItem>()
     private var dialBuffer = ""
+    private val playbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BosSing-HostPlayback").apply { isDaemon = true }
+    }
 
     val stageWindow = DesktopStageWindow(repository, midiPlayer, server)
 
@@ -78,15 +81,13 @@ class DesktopKaraokeWindow(
         } catch (_: Exception) {}
 
         // Set application icon from BosSing.Icon.png or kara.ico if present
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val iconCandidates = listOf(
+            File(appDir, "Assets/Icon/BosSing.Icon.png"),
+            File(appDir, "Assets/Icon/kara.ico"),
+            File(appDir, "kara.ico"),
             File("kara.ico"),
-            File("E:/BosSingKaraokePC/Assets/Icon/BosSing.Icon.png"),
-            File("E:/BosSingKaraokePC/Assets/Icon/kara.ico"),
-            File("E:/BosSingKaraokePC/Icon/kara.ico"),
-            File("E:/BosSingKaraokePC/assets/icons/kara.ico"),
-            File("E:/BosSing/Icon/kara.ico"),
-            File("E:/BosSing/assets/icons/kara.ico"),
-            File("C:/Program Files/SongHub/kara.ico")
+            File("E:/BosSingKaraokePC/Assets/Icon/BosSing.Icon.png")
         )
         for (ico in iconCandidates) {
             if (ico.exists()) {
@@ -111,15 +112,24 @@ class DesktopKaraokeWindow(
 
     private fun initQueueAutoAdvance() {
         midiPlayer.onSongFinished = {
-            SwingUtilities.invokeLater {
-                if (server.reservationQueue.isNotEmpty()) {
-                    val next = server.reservationQueue.removeAt(0)
-                    val song = repository.findSongByNumber(next.number)
-                    if (song != null) {
-                        val bytes = repository.extractMidiBytes(song)
-                        if (bytes != null) {
-                            midiPlayer.playMidi(bytes, song)
-                            showStageWindow()
+            if (!playbackExecutor.isShutdown) {
+                playbackExecutor.execute {
+                    val next = synchronized(server.reservationQueue) {
+                        if (server.reservationQueue.isNotEmpty()) {
+                            server.reservationQueue.removeAt(0)
+                        } else {
+                            null
+                        }
+                    }
+                    if (next != null) {
+                        val song = repository.findSongByNumber(next.number)
+                        if (song != null) {
+                            val bytes = repository.extractMidiBytes(song)
+                            if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                                if (midiPlayer.playMidi(bytes, song)) {
+                                    showStageWindow()
+                                }
+                            }
                         }
                     }
                 }
@@ -298,17 +308,16 @@ class DesktopKaraokeWindow(
             stageWindow.requestFocus()
         }
 
-        val btnOpenBosSing = JButton("📂 E:\\BosSingKaraokePC\\Assets")
+        val activeDir = repository.activeBosSingDirectory ?: repository.resolveBosSingDirectory()
+        val btnOpenBosSing = JButton("📂 Master Assets Folder")
         btnOpenBosSing.background = Color(0x16, 0x1D, 0x2E)
         btnOpenBosSing.foreground = Color(0xFF, 0xD7, 0x00)
         btnOpenBosSing.isFocusable = false
         btnOpenBosSing.isFocusPainted = false
         btnOpenBosSing.font = Font("Segoe UI", Font.BOLD, 12)
-        btnOpenBosSing.toolTipText = "Open E:\\BosSingKaraokePC\\Assets master folder in Windows Explorer"
+        btnOpenBosSing.toolTipText = "Open BosSing Assets master folder in Windows Explorer"
         btnOpenBosSing.addActionListener {
-            val dir = if (File("E:/BosSingKaraokePC/Assets").exists()) File("E:/BosSingKaraokePC/Assets")
-                else repository.activeBosSingDirectory ?: repository.resolveBosSingDirectory()
-            try { Desktop.getDesktop().open(dir) } catch (_: Exception) {}
+            try { Desktop.getDesktop().open(activeDir) } catch (_: Exception) {}
         }
 
         val btnOpenFolder = JButton("📁 Songs Folder")
@@ -329,13 +338,18 @@ class DesktopKaraokeWindow(
             }
         }
 
+        val activeAssetsDir = repository.activeBosSingDirectory
+            ?: File(com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir(), "Assets")
+        val activeSfDir = if (File(activeAssetsDir, "SoundFonts").exists()) File(activeAssetsDir, "SoundFonts")
+            else File(activeAssetsDir, "Assets/SoundFonts")
+
         val btnRefresh = JButton("🔄 Refresh")
         btnRefresh.background = Color(0x16, 0x1D, 0x2E)
         btnRefresh.foreground = Color(0x00, 0xBF, 0xFF)
         btnRefresh.isFocusable = false
         btnRefresh.isFocusPainted = false
         btnRefresh.font = Font("Segoe UI", Font.BOLD, 12)
-        btnRefresh.toolTipText = "Rescan E:\\BosSingKaraokePC\\Assets for songs and SoundFonts"
+        btnRefresh.toolTipText = "Rescan ${activeAssetsDir.absolutePath} for songs and SoundFonts"
         btnRefresh.addActionListener {
             repository.initialize()
             if (!midiPlayer.isSoundFontActive) {
@@ -350,7 +364,7 @@ class DesktopKaraokeWindow(
         btnSoundFont.isFocusable = false
         btnSoundFont.isFocusPainted = false
         btnSoundFont.font = Font("Segoe UI", Font.BOLD, 12)
-        btnSoundFont.toolTipText = "Configure SoundFont (.sf2) bank or reload E:\\BosSingKaraokePC\\Assets\\SoundFonts"
+        btnSoundFont.toolTipText = "Configure SoundFont (.sf2) bank or reload ${activeSfDir.absolutePath}"
         btnSoundFont.addActionListener {
             showSoundFontDialog()
         }
@@ -557,18 +571,26 @@ class DesktopKaraokeWindow(
         val sfName = midiPlayer.activeSoundFontName ?: "None (Using Default GM Synth)"
         val count = midiPlayer.activeInstrumentCount
         val sfFile = repository.findSoundFontFile()
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val activeBase = repository.activeBosSingDirectory ?: File(appDir, "Assets")
+        val resolvedSfDir = when {
+            File(activeBase, "SoundFonts").exists() -> File(activeBase, "SoundFonts")
+            File(activeBase, "Assets/SoundFonts").exists() -> File(activeBase, "Assets/SoundFonts")
+            File(appDir, "Assets/SoundFonts").exists() -> File(appDir, "Assets/SoundFonts")
+            else -> File(activeBase, "SoundFonts")
+        }
 
         val msg = """
             🎹 BosSingKaraokePC Dual Audio & SoundFont Status:
             • SoundFont Engine: ${if (isActive) "ACTIVE ($sfName - $count instruments) ✅" else "INACTIVE ⚠️"}
             • Windows Native MIDI Synth: ${if (midiPlayer.isWindowsSynthActive) "CONNECTED (Microsoft GS Wavetable) ✅" else "STANDBY"}
-            • Discovered SoundFont: ${sfFile?.absolutePath ?: "None found in E:\\BosSingKaraokePC\\Assets\\SoundFonts"}
+            • Discovered SoundFont: ${sfFile?.absolutePath ?: "None found in ${resolvedSfDir.absolutePath}"}
             • Audio Output: Dual-piped to Windows Speakers, HDMI TV & Bluetooth Headphones
 
             Select an action:
         """.trimIndent()
 
-        val options = arrayOf("Reload E:\\BosSingKaraokePC\\Assets\\SoundFonts", "Browse Custom .sf2...", "Close")
+        val options = arrayOf("Reload SoundFonts (${resolvedSfDir.name})", "Browse Custom .sf2...", "Close")
         val choice = JOptionPane.showOptionDialog(
             this,
             msg,
@@ -604,14 +626,14 @@ class DesktopKaraokeWindow(
                 } else {
                     JOptionPane.showMessageDialog(
                         this,
-                        "No .sf2 SoundFont files found in E:\\BosSingKaraokePC\\Assets\\SoundFonts.",
+                        "No .sf2 SoundFont files found in ${resolvedSfDir.absolutePath}.",
                         "Notice",
                         JOptionPane.WARNING_MESSAGE
                     )
                 }
             }
             1 -> {
-                val chooser = JFileChooser(sfFile?.parentFile ?: File("E:/BosSingKaraokePC/Assets/SoundFonts"))
+                val chooser = JFileChooser(sfFile?.parentFile ?: resolvedSfDir)
                 chooser.dialogTitle = "Select .sf2 SoundFont File"
                 chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("SoundFont Files (*.sf2)", "sf2", "SF2")
                 val res = chooser.showOpenDialog(this)
@@ -732,21 +754,27 @@ class DesktopKaraokeWindow(
     private fun handlePlayPause() {
         val num = dialBuffer.toIntOrNull()
         if (num != null && num > 0) {
-            val song = repository.findSongByNumber(num)
-            if (song != null) {
-                if (midiPlayer.consumeCreditIfRequired()) {
-                    val bytes = repository.extractMidiBytes(song)
-                    if (bytes != null) {
-                        midiPlayer.playMidi(bytes, song)
-                        dialBuffer = ""
-                        updateDialDisplay()
-                        showStageWindow()
-                        return
+            dialBuffer = ""
+            updateDialDisplay()
+            if (!playbackExecutor.isShutdown) {
+                playbackExecutor.execute {
+                    val song = repository.findSongByNumber(num)
+                    if (song != null && DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) {
+                        if (!midiPlayer.canPlayOrReserve()) {
+                            midiPlayer.consumeCreditIfRequired()
+                            return@execute
+                        }
+                        val bytes = repository.extractMidiBytes(song)
+                        if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                            if (midiPlayer.playMidi(bytes, song)) {
+                                midiPlayer.consumeCreditIfRequired()
+                                showStageWindow()
+                            }
+                        }
                     }
-                } else {
-                    return
                 }
             }
+            return
         }
 
         val state = midiPlayer.playbackState.value
@@ -759,13 +787,22 @@ class DesktopKaraokeWindow(
     }
 
     fun playSong(song: DesktopSongItem) {
-        if (!midiPlayer.consumeCreditIfRequired()) return
-        val bytes = repository.extractMidiBytes(song)
-        if (bytes != null) {
-            midiPlayer.playMidi(bytes, song)
-            dialBuffer = ""
-            updateDialDisplay()
-            showStageWindow()
+        dialBuffer = ""
+        updateDialDisplay()
+        if (playbackExecutor.isShutdown) return
+        playbackExecutor.execute {
+            if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) return@execute
+            if (!midiPlayer.canPlayOrReserve()) {
+                midiPlayer.consumeCreditIfRequired()
+                return@execute
+            }
+            val bytes = repository.extractMidiBytes(song)
+            if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                if (midiPlayer.playMidi(bytes, song)) {
+                    midiPlayer.consumeCreditIfRequired()
+                    showStageWindow()
+                }
+            }
         }
     }
 
@@ -779,19 +816,31 @@ class DesktopKaraokeWindow(
 
     private fun commitReserve() {
         val num = dialBuffer.toIntOrNull() ?: return
-        val song = repository.findSongByNumber(num) ?: return
-        if (!midiPlayer.consumeCreditIfRequired()) return
-        server.reservationQueue.add(
-            com.example.midikaraokeplayer.desktop.model.QueuedSong(
-                index = server.reservationQueue.size,
-                number = song.songNumber,
-                title = song.title,
-                artist = song.artist,
-                singerName = "PC Host 💻"
-            )
-        )
         dialBuffer = ""
         updateDialDisplay()
+        if (playbackExecutor.isShutdown) return
+        playbackExecutor.execute {
+            val song = repository.findSongByNumber(num) ?: return@execute
+            if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) return@execute
+            if (!midiPlayer.canPlayOrReserve()) {
+                midiPlayer.consumeCreditIfRequired()
+                return@execute
+            }
+            val bytes = repository.extractMidiBytes(song)
+            if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) return@execute
+            if (!midiPlayer.consumeCreditIfRequired()) return@execute
+            synchronized(server.reservationQueue) {
+                server.reservationQueue.add(
+                    com.example.midikaraokeplayer.desktop.model.QueuedSong(
+                        index = server.reservationQueue.size,
+                        number = song.songNumber,
+                        title = song.title,
+                        artist = song.artist,
+                        singerName = "PC Host 💻"
+                    )
+                )
+            }
+        }
     }
 
     private fun performSearch(query: String) {
@@ -843,5 +892,11 @@ class DesktopKaraokeWindow(
                 btnCoinMode.foreground = Color(0x00, 0xBF, 0xFF)
             }
         }.start()
+    }
+
+    override fun dispose() {
+        playbackExecutor.shutdownNow()
+        stageWindow.dispose()
+        super.dispose()
     }
 }

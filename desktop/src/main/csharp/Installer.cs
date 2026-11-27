@@ -207,6 +207,9 @@ namespace BosSingKaraokeInstaller
             foreach (string dir in Directory.GetDirectories(source))
             {
                 string dirName = Path.GetFileName(dir);
+                if (string.Equals(dirName, "preview_unpacked", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 string targetSubDir = Path.Combine(dest, dirName);
                 if (!Directory.Exists(targetSubDir)) Directory.CreateDirectory(targetSubDir);
                 CopyDirectory(dir, targetSubDir);
