@@ -1,11 +1,16 @@
 package com.example.midikaraokeplayer.desktop.server
 
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
+import com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopHallOfFameManager
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreeting
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreetingType
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveReaction
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveReactionType
+import com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteDare
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteSpinResult
 import com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
@@ -57,6 +62,13 @@ class DesktopKaraokeHttpServer(
         @Volatile var avatar: String = "🎤",
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
         val clientIp: String = ""
+    )
+
+    data class DesktopRouletteSnapshot(
+        val isOpen: Boolean = false,
+        val mode: DesktopPartyGameMode = DesktopPartyGameMode.ALL,
+        val isSpinning: Boolean = false,
+        val lastResult: DesktopRouletteSpinResult? = null
     )
 
     companion object {
@@ -168,10 +180,22 @@ class DesktopKaraokeHttpServer(
     var onGetCurrentBgvName: (() -> String)? = null
     var onPlaySongDirect: ((DesktopSongItem) -> Boolean)? = null
     var onPlaySongWithSinger: ((DesktopSongItem, String?) -> Boolean)? = null
+    var onPlayTrackWithDetails: ((DesktopSongItem, String?, String?, String?, DesktopRouletteDare?) -> Boolean)? = null
     var onGetStageSettings: (() -> DesktopStageSettings)? = null
     var onUpdateStageSettings: (((DesktopStageSettings) -> DesktopStageSettings) -> Unit)? = null
     var onReactionReceived: ((DesktopLiveReaction, Int) -> Unit)? = null
     var onGreetingReceived: ((DesktopLiveGreeting) -> Unit)? = null
+
+    @Volatile
+    var fallbackRouletteOpen: Boolean = false
+    @Volatile
+    var fallbackRouletteMode: DesktopPartyGameMode = DesktopPartyGameMode.ALL
+    @Volatile
+    var fallbackLastRouletteResult: DesktopRouletteSpinResult? = null
+
+    var onGetRouletteSnapshot: (() -> DesktopRouletteSnapshot)? = null
+    var onRouletteAction: ((action: String, mode: DesktopPartyGameMode?) -> DesktopRouletteSnapshot)? = null
+    var onRouletteSpin: ((mode: DesktopPartyGameMode?, dareTitle: String?, darePenalty: String?, targetScore: Int?) -> DesktopRouletteSpinResult?)? = null
 
     val localIpAddress: String
         get() = cachedLocalIp ?: refreshNetworkIp()
@@ -356,6 +380,8 @@ class DesktopKaraokeHttpServer(
                 path == "/api/reaction" && method == "POST" -> handleReaction(output, body, resolvedClientId)
                 path == "/api/greeting" && method == "POST" -> handleGreeting(output, body)
                 path == "/api/rate" && method == "POST" -> handleRateSong(output, body, resolvedClientId)
+                path == "/api/battle/vote" && method == "POST" -> handleBattleVote(output, body, resolvedClientId)
+                path == "/api/roulette/spin" && (method == "GET" || method == "POST") -> handleRouletteSpin(output, query, body)
                 path == "/api/reserve" && method == "POST" -> handleReserve(output, body)
                 path == "/api/play_now" && method == "POST" -> handlePlayNow(output, body)
                 path == "/api/control" && method == "POST" -> handleControl(output, body, resolvedClientId)
@@ -498,9 +524,25 @@ class DesktopKaraokeHttpServer(
     /* Party Tab, Check-In Bar & Modals */
     .checkin-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; background: linear-gradient(135deg, rgba(0,191,255,0.08), rgba(0,245,160,0.08)); border: 1.2px solid #2A3F66; border-radius: 10px; padding: 7px 10px; }
     .checkin-pill { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 800; color: var(--accent-gold); cursor: pointer; }
-    .checkin-actions { display: flex; align-items: center; gap: 6px; }
+    .checkin-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
     .btn-mini-pill { background: #162035; border: 1px solid var(--accent-blue); color: var(--accent-blue); border-radius: 8px; padding: 4px 8px; font-size: 0.72rem; font-weight: 800; cursor: pointer; }
     .btn-mini-pill.gold { border-color: var(--accent-gold); color: var(--accent-gold); }
+    .btn-mini-pill.wheel { border-color: #E040FB; color: #F3B3FF; background: rgba(224,64,251,0.12); }
+    .dare-banner { display:none; margin: 6px auto 0 auto; max-width: 580px; background: linear-gradient(90deg, rgba(255,82,82,0.18), rgba(255,145,0,0.14)); border: 1.5px solid #FF5252; border-radius: 10px; padding: 7px 10px; font-size: 0.76rem; color: #FFE5E5; }
+    .battle-hype-deck { display:none; margin: 8px auto 0 auto; max-width: 580px; background: linear-gradient(135deg, rgba(0,245,255,0.10), rgba(255,23,68,0.10)); border: 1.5px solid #FF9100; border-radius: 12px; padding: 9px 10px; }
+    .battle-score-row { display: flex; justify-content: space-between; align-items: center; font-size: 0.78rem; font-weight: 800; margin-bottom: 6px; }
+    .battle-vote-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .btn-vote-p1 { background: rgba(0,245,255,0.16); border: 1.5px solid #00F5FF; color: #E0FCFF; border-radius: 8px; padding: 8px 6px; font-weight: 900; font-size: 0.78rem; cursor: pointer; }
+    .btn-vote-p2 { background: rgba(255,23,68,0.16); border: 1.5px solid #FF5252; color: #FFE5EA; border-radius: 8px; padding: 8px 6px; font-weight: 900; font-size: 0.78rem; cursor: pointer; }
+    .btn-vote-p1.voted { background: #00F5FF; color: #080B12; }
+    .btn-vote-p2.voted { background: #FF5252; color: #FFF; }
+    .battle-assign-bar { background: var(--card-bg); border: 1.2px solid #2A3B5E; border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+    .battle-assign-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+    .battle-input { background: #090D18; border: 1px solid #35496E; border-radius: 7px; padding: 6px 9px; color: #FFF; font-size: 0.78rem; outline: none; width: 100%; }
+    .roulette-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 8px; }
+    .btn-rmode { background: #141B2D; border: 1.2px solid #2B3B5E; color: #CBD5E1; border-radius: 8px; padding: 6px 4px; font-size: 0.72rem; font-weight: 800; cursor: pointer; }
+    .btn-rmode.active { border-color: #E040FB; color: #FFF; background: rgba(224,64,251,0.22); }
+    .roulette-result-box { display:none; margin-top: 8px; background: #090E1C; border: 1.5px solid #00E5FF; border-radius: 10px; padding: 10px; text-align: left; }
     .party-card { background: var(--card-bg); border: 1.5px solid var(--card-border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
     .party-title { font-size: 0.84rem; font-weight: 900; color: var(--accent-blue); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
     .react-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
@@ -559,7 +601,20 @@ class DesktopKaraokeHttpServer(
       <div class="deck-controls" style="margin-top:6px;">
         <button class="btn-deck" onclick="sendCtrl('cycle_bgv')">🎬 BGV</button>
         <button class="btn-deck" onclick="triggerFx('cheer')">🏆 CHEER</button>
-        <button class="btn-deck" id="btnCoinRemote" onclick="sendCtrl('insert_coin')" style="grid-column: span 2; border-color:var(--accent-gold); color:var(--accent-gold);">🪙 +Coin</button>
+        <button class="btn-deck" onclick="openRouletteModal()" style="border-color:#E040FB; color:#F3B3FF;">🎡 WHEEL</button>
+        <button class="btn-deck" id="btnCoinRemote" onclick="sendCtrl('insert_coin')" style="border-color:var(--accent-gold); color:var(--accent-gold);">🪙 +Coin</button>
+      </div>
+    </div>
+    <div class="dare-banner" id="activeDareBanner"></div>
+    <div class="battle-hype-deck" id="battleHypeDeck">
+      <div class="battle-score-row">
+        <span style="color:#00F5FF;" id="battleP1Status">P1: 0 pts</span>
+        <span style="color:#FFD700; font-size:0.72rem;">DUET BATTLE LIVE VOTES</span>
+        <span style="color:#FF5252;" id="battleP2Status">P2: 0 pts</span>
+      </div>
+      <div class="battle-vote-btns">
+        <button class="btn-vote-p1" id="btnVoteP1" onclick="voteBattle(1)">VOTE P1 (0)</button>
+        <button class="btn-vote-p2" id="btnVoteP2" onclick="voteBattle(2)">VOTE P2 (0)</button>
       </div>
     </div>
   </header>
@@ -573,6 +628,7 @@ class DesktopKaraokeHttpServer(
         <span style="font-size:0.7rem; color:var(--text-dim); font-weight:600;">(Tap to Check In)</span>
       </div>
       <div class="checkin-actions">
+        <button class="btn-mini-pill wheel" onclick="openRouletteModal()">🎡 Roulette</button>
         <button class="btn-mini-pill gold" onclick="openCheckInModal()">Check In</button>
         <button class="btn-mini-pill" onclick="openRosterModal()">Roster (<span id="rosterCountLabel">0</span>)</button>
       </div>
@@ -580,6 +636,18 @@ class DesktopKaraokeHttpServer(
 
     <!-- TAB 1: SONGBOOK -->
     <div class="tab-content active" id="tab-songs">
+      <div class="battle-assign-bar">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <span style="font-size:0.76rem; font-weight:800; color:#FF9100;">⚔️ Duet Battle Assignment (P1 vs P2)</span>
+          <label style="font-size:0.74rem; font-weight:800; color:#00F5A0; display:flex; align-items:center; gap:5px; cursor:pointer;">
+            <input type="checkbox" id="battleReserveToggle" onchange="onBattleToggleChanged()"> Enable P1 vs P2
+          </label>
+        </div>
+        <div class="battle-assign-grid" id="battleAssignInputs" style="display:none;">
+          <input type="text" class="battle-input" id="battleP1Input" placeholder="Player 1 (Cyan)" value="Player 1">
+          <input type="text" class="battle-input" id="battleP2Input" placeholder="Player 2 (Red)" value="Player 2">
+        </div>
+      </div>
       <input type="text" class="search-box" id="searchBox" placeholder="Search 47,000+ songs, artists, or #..." oninput="onSearch()">
       <div id="songsList"></div>
     </div>
@@ -595,8 +663,20 @@ class DesktopKaraokeHttpServer(
       <div id="queueList"></div>
     </div>
 
-    <!-- TAB 3: PARTY CROWD (Reactions + Rating + TV Greeting + DJ Drops) -->
+    <!-- TAB 3: PARTY CROWD (Roulette + Reactions + Rating + TV Greeting + DJ Drops) -->
     <div class="tab-content" id="tab-party">
+      <div class="party-card" style="border-color:#E040FB;">
+        <div class="party-title" style="color:#F3B3FF;">
+          <span>🎡 SONG ROULETTE / MYSTERY WHEEL</span>
+          <span id="partyRouletteBadge" style="color:var(--accent-gold); font-size:0.74rem;">ALL-IN</span>
+        </div>
+        <div style="font-size:0.76rem; color:var(--text-dim); margin-bottom:8px;">Spin the Neon Wheel on TV Stage for a Mystery Song, Singer, 1v1 Dare, or Duet Battle!</div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+          <button class="btn-act" style="background:linear-gradient(135deg,#E040FB,#00BFFF); color:#080B12; padding:9px;" onclick="openRouletteModal()">🎡 OPEN WHEEL</button>
+          <button class="btn-act" style="background:#162035; border:1px solid #E040FB; color:#F3B3FF; padding:9px;" onclick="quickStageRouletteAction('roulette_spin')">⚡ QUICK SPIN ON TV</button>
+        </div>
+      </div>
+
       <div class="party-card">
         <div class="party-title">
           <span>🔥 LIVE STAGE REACTIONS</span>
@@ -750,6 +830,45 @@ class DesktopKaraokeHttpServer(
     </div>
   </div>
 
+  <div class="modal-overlay" id="rouletteModal" onclick="if(event.target===this) closeRouletteModal()">
+    <div class="modal-card" style="border-color:#E040FB; max-width:390px;">
+      <div class="modal-header" style="border-bottom-color:#E040FB; background:linear-gradient(90deg, #250A2E, #131A2C);">
+        <h2 style="color:#F3B3FF;">🎡 Song Roulette &amp; Dare Wheel</h2>
+        <button class="btn-close" onclick="closeRouletteModal()">✕</button>
+      </div>
+      <div class="modal-body" style="max-height:78vh; overflow-y:auto;">
+        <div class="roulette-modes">
+          <button class="btn-rmode" data-rmode="song" onclick="selectRouletteMode('song')">🎵 Song</button>
+          <button class="btn-rmode" data-rmode="singer" onclick="selectRouletteMode('singer')">🎤 Singer</button>
+          <button class="btn-rmode" data-rmode="dare" onclick="selectRouletteMode('dare')">🎯 1v1 Dare</button>
+          <button class="btn-rmode" data-rmode="battle" onclick="selectRouletteMode('battle')">⚔️ Battle</button>
+          <button class="btn-rmode active" data-rmode="all" onclick="selectRouletteMode('all')" style="grid-column: span 2;">✨ All-In Chaos</button>
+        </div>
+        <div id="rouletteDareConfig" style="margin-bottom:8px;">
+          <input type="text" class="battle-input" id="rouletteDareTitle" placeholder="Custom dare title (optional)..." style="margin-bottom:5px;">
+          <div style="display:grid; grid-template-columns:2fr 1fr; gap:5px;">
+            <input type="text" class="battle-input" id="rouletteDarePenalty" placeholder="Penalty (e.g. 1 Shot)">
+            <input type="number" class="battle-input" id="rouletteTargetScore" value="80" min="50" max="100" placeholder="Target">
+          </div>
+        </div>
+        <div style="text-align:center; margin:4px 0 8px 0;">
+          <canvas id="rouletteWheelCanvas" width="220" height="220" style="max-width:220px;"></canvas>
+        </div>
+        <button type="button" class="btn-admin-unlock" id="btnSpinRoulette" style="background:linear-gradient(135deg,#E040FB,#00E5FF);" onclick="spinRoulette()">🎡 SPIN THE WHEEL!</button>
+        <div class="roulette-result-box" id="rouletteResultBox">
+          <div id="rouletteResCategory" style="font-size:0.74rem; font-weight:900; color:#00E5FF;"></div>
+          <div id="rouletteResSinger" style="font-size:0.92rem; font-weight:900; color:#FFD700; margin-top:3px;"></div>
+          <div id="rouletteResSong" style="font-size:0.86rem; font-weight:800; color:#FFF; margin-top:3px;"></div>
+          <div id="rouletteResDare" style="font-size:0.76rem; color:#FF9E9E; margin-top:4px;"></div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:8px;">
+            <button type="button" class="btn-act btn-act-rsv" style="padding:8px;" onclick="commitRouletteResult(false)">＋ QUEUE SONG</button>
+            <button type="button" class="btn-act btn-act-play" style="padding:8px;" onclick="commitRouletteResult(true)">▶ PLAY NOW</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-overlay" id="adminModal" onclick="if(event.target===this) closeAdminModal()">
     <div class="modal-card">
       <div class="modal-header">
@@ -793,9 +912,237 @@ class DesktopKaraokeHttpServer(
     let checkedInAvatar = localStorage.getItem('bossing_avatar') || '🎤';
     let lastRatedSongKey = '';
     let hasRatedCurrentSong = false;
+    let lastBattleSongKey = '';
+    let myBattleVote = 0;
+    let currentRouletteMode = 'all';
+    let lastRouletteSpinData = null;
+    let rouletteWheelAngle = 0;
+    let rouletteSpinAnim = null;
 
     function getCurrentSingerName() {
       return (checkedInName && checkedInName.trim()) ? checkedInName.trim() : 'Guest';
+    }
+
+    function onBattleToggleChanged() {
+      const enabled = !!document.getElementById('battleReserveToggle')?.checked;
+      const box = document.getElementById('battleAssignInputs');
+      if (box) box.style.display = enabled ? 'grid' : 'none';
+    }
+
+    function getBattlePayloadParams() {
+      const enabled = !!document.getElementById('battleReserveToggle')?.checked;
+      if (!enabled) return {};
+      const p1 = (document.getElementById('battleP1Input')?.value || '').trim() || 'Player 1';
+      const p2 = (document.getElementById('battleP2Input')?.value || '').trim() || 'Player 2';
+      return { battleP1: p1, battleP2: p2, singerName: p1 + ' vs ' + p2 };
+    }
+
+    async function voteBattle(player) {
+      vibrate([30]);
+      const res = await fetch('/api/battle/vote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ player: player, clientId: clientId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        myBattleVote = player;
+        showToast('Voted for Player ' + player + '!');
+        updateStatus();
+      } else {
+        showToast(data.error || 'Could not submit battle vote');
+      }
+    }
+
+    const WHEEL_SEGMENTS = [
+      { label: '90s Rock', color: '#FF4081' },
+      { label: 'OPM Love', color: '#E91E63' },
+      { label: 'Party Dance', color: '#00E676' },
+      { label: 'Anthems', color: '#FFD700' },
+      { label: 'Bossing VIP', color: '#00E5FF' },
+      { label: 'Wildcard', color: '#448AFF' }
+    ];
+
+    function drawRouletteCanvas(angleDeg) {
+      const canvas = document.getElementById('rouletteWheelCanvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      const w = canvas.width, h = canvas.height;
+      const cx = w / 2, cy = h / 2, r = (w / 2) - 14;
+      ctx.clearRect(0, 0, w, h);
+      const segRad = (Math.PI * 2) / WHEEL_SEGMENTS.length;
+      const rot = (angleDeg * Math.PI) / 180;
+      WHEEL_SEGMENTS.forEach((seg, i) => {
+        const a0 = rot + i * segRad;
+        const a1 = a0 + segRad;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, a0, a1);
+        ctx.closePath();
+        ctx.fillStyle = seg.color;
+        ctx.fill();
+        ctx.strokeStyle = '#0B1020';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(a0 + segRad / 2);
+        ctx.fillStyle = '#080B12';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(seg.label, r - 10, 4);
+        ctx.restore();
+      });
+      ctx.beginPath();
+      ctx.arc(cx, cy, 22, 0, Math.PI * 2);
+      ctx.fillStyle = '#0E1320';
+      ctx.fill();
+      ctx.strokeStyle = '#E040FB';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#FFF';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('SPIN', cx, cy + 4);
+
+      ctx.beginPath();
+      ctx.moveTo(cx - 10, 4);
+      ctx.lineTo(cx + 10, 4);
+      ctx.lineTo(cx, 20);
+      ctx.closePath();
+      ctx.fillStyle = '#FFD700';
+      ctx.fill();
+    }
+
+    function openRouletteModal() {
+      const mod = document.getElementById('rouletteModal');
+      if (mod) mod.classList.add('open');
+      selectRouletteMode(currentRouletteMode);
+      drawRouletteCanvas(rouletteWheelAngle);
+      fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'open_roulette:' + currentRouletteMode, clientId: clientId })
+      }).catch(() => {});
+    }
+
+    function closeRouletteModal() {
+      const mod = document.getElementById('rouletteModal');
+      if (mod) mod.classList.remove('open');
+      fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'close_roulette', clientId: clientId })
+      }).catch(() => {});
+    }
+
+    function selectRouletteMode(mode) {
+      currentRouletteMode = mode || 'all';
+      document.querySelectorAll('.btn-rmode').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-rmode') === currentRouletteMode);
+      });
+      const dareBox = document.getElementById('rouletteDareConfig');
+      if (dareBox) {
+        dareBox.style.display = (currentRouletteMode === 'dare' || currentRouletteMode === 'all') ? 'block' : 'none';
+      }
+    }
+
+    async function quickStageRouletteAction(act) {
+      await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: act, mode: currentRouletteMode, clientId: clientId })
+      });
+      showToast('Stage Wheel triggered!');
+      updateStatus();
+    }
+
+    async function spinRoulette() {
+      const title = (document.getElementById('rouletteDareTitle')?.value || '').trim();
+      const penalty = (document.getElementById('rouletteDarePenalty')?.value || '').trim();
+      const target = parseInt(document.getElementById('rouletteTargetScore')?.value || '80', 10) || 80;
+      const res = await fetch('/api/roulette/spin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: currentRouletteMode,
+          dareTitle: title,
+          penalty: penalty,
+          targetScore: target,
+          clientId: clientId
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        showToast(data.error || 'Roulette spin failed');
+        return;
+      }
+      lastRouletteSpinData = data;
+      const segIdx = data.segmentIndex || 0;
+      const startAngle = rouletteWheelAngle;
+      const targetAngle = startAngle + 1440 + (270 - (segIdx * 60 + 30) - (startAngle % 360) + 360) % 360;
+      const t0 = performance.now();
+      if (rouletteSpinAnim) cancelAnimationFrame(rouletteSpinAnim);
+      function anim(now) {
+        const p = Math.min(1, (now - t0) / 1400);
+        const eased = 1 - Math.pow(1 - p, 3);
+        rouletteWheelAngle = startAngle + (targetAngle - startAngle) * eased;
+        drawRouletteCanvas(rouletteWheelAngle);
+        if (p < 1) {
+          rouletteSpinAnim = requestAnimationFrame(anim);
+        } else {
+          renderRouletteResult(data);
+        }
+      }
+      rouletteSpinAnim = requestAnimationFrame(anim);
+    }
+
+    function renderRouletteResult(data) {
+      const box = document.getElementById('rouletteResultBox');
+      if (!box || !data || !data.song) return;
+      box.style.display = 'block';
+      document.getElementById('rouletteResCategory').innerText = (data.modeBadge || data.mode || '').toUpperCase() + ' • ' + (data.challenge?.title || '');
+      const singerTxt = (data.battleP1 && data.battleP2)
+        ? ('⚔️ DUEL: ' + data.battleP1 + ' VS ' + data.battleP2)
+        : (data.mode === 'song' ? '🎤 ANY SINGER' : ('🎤 SINGER: ' + (data.singer || 'Guest')));
+      document.getElementById('rouletteResSinger').innerText = singerTxt;
+      document.getElementById('rouletteResSong').innerText = '#' + String(data.song.number).padStart(6, '0') + ' ' + data.song.title + ' — ' + data.song.artist;
+      const dEl = document.getElementById('rouletteResDare');
+      if (data.dare) {
+        dEl.style.display = 'block';
+        dEl.innerText = '🎯 DARE (' + data.dare.targetScore + '+ pts): ' + data.dare.title + ' | Penalty: ' + (data.dare.penalty || data.dare.penaltyDesc || '');
+      } else {
+        dEl.style.display = 'none';
+      }
+    }
+
+    async function commitRouletteResult(playImmediately) {
+      const d = lastRouletteSpinData;
+      if (!d || !d.song) return;
+      const payload = {
+        songNumber: d.song.number,
+        singerName: d.singer || getCurrentSingerName(),
+        battleP1: d.battleP1 || null,
+        battleP2: d.battleP2 || null,
+        dare: d.dare || null,
+        clientId: clientId,
+        adminKey: adminKey
+      };
+      const endpoint = playImmediately ? '/api/play_now' : '/api/reserve';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.success !== false) {
+        showToast(playImmediately ? ('Playing Roulette Pick #' + d.song.number) : ('Queued Roulette Pick #' + d.song.number));
+        closeRouletteModal();
+        updateStatus();
+      } else {
+        showToast(out.message || out.error || 'Could not apply roulette pick');
+      }
     }
 
     function refreshCheckInBar() {
@@ -1111,11 +1458,19 @@ class DesktopKaraokeHttpServer(
         openAdminModal();
         return;
       }
-      const singer = getCurrentSingerName();
+      const battleParams = getBattlePayloadParams();
+      const singer = battleParams.singerName || getCurrentSingerName();
       const res = await fetch('/api/reserve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ songNumber: num, singerName: singer, isFirst: !!isFirst, adminKey: adminKey })
+        body: JSON.stringify({
+          songNumber: num,
+          singerName: singer,
+          battleP1: battleParams.battleP1 || null,
+          battleP2: battleParams.battleP2 || null,
+          isFirst: !!isFirst,
+          adminKey: adminKey
+        })
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success !== false) {
@@ -1131,10 +1486,19 @@ class DesktopKaraokeHttpServer(
     }
 
     async function playNow(num, title) {
+      const battleParams = getBattlePayloadParams();
+      const singer = battleParams.singerName || getCurrentSingerName();
       const res = await fetch('/api/play_now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ songNumber: num, singerName: getCurrentSingerName(), clientId: clientId, adminKey: adminKey })
+        body: JSON.stringify({
+          songNumber: num,
+          singerName: singer,
+          battleP1: battleParams.battleP1 || null,
+          battleP2: battleParams.battleP2 || null,
+          clientId: clientId,
+          adminKey: adminKey
+        })
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success !== false) {
@@ -1265,10 +1629,12 @@ class DesktopKaraokeHttpServer(
       }
       container.innerHTML = currentQueue.map((q, idx) => {
         const canRemove = isAdmin || isQueueOwner(q.singerName);
+        const battleTag = q.isBattle ? ' <span style="color:#FF9100; font-weight:900;">[BATTLE]</span>' : '';
+        const dareTag = q.dare ? ' <span style="color:#FF5252; font-weight:900;">[DARE ' + q.dare.targetScore + '+]</span>' : '';
         return '<div class="queue-item">' +
           '<div class="queue-rank">#' + (idx + 1) + '</div>' +
           '<div class="queue-meta">' +
-            '<div class="song-name">#' + String(q.number).padStart(6, '0') + ' ' + escapeHtml(q.title) + '</div>' +
+            '<div class="song-name">#' + String(q.number).padStart(6, '0') + ' ' + escapeHtml(q.title) + battleTag + dareTag + '</div>' +
             '<div class="song-artist">' + escapeHtml(q.artist) + '</div>' +
             '<div class="queue-singer">👤 ' + escapeHtml(q.singerName || 'Guest') + '</div>' +
           '</div>' +
@@ -1451,9 +1817,48 @@ class DesktopKaraokeHttpServer(
         if (songKey !== lastRatedSongKey) {
           lastRatedSongKey = songKey;
           hasRatedCurrentSong = false;
+          myBattleVote = 0;
           document.querySelectorAll('.btn-star').forEach(btn => btn.classList.remove('active-star'));
           const fb = document.getElementById('judgeFeedback');
           if (fb) fb.innerText = 'Tap 1-5 stars to rate the current singer!';
+        }
+
+        // Active Party Dare Banner
+        const dareEl = document.getElementById('activeDareBanner');
+        if (dareEl) {
+          if (d.activeDare) {
+            dareEl.style.display = 'block';
+            dareEl.innerText = '🎯 DARE TARGET ' + d.activeDare.targetScore + '+ PTS • ' + d.activeDare.title + ' — Penalty: ' + (d.activeDare.penalty || d.activeDare.penaltyDesc || '');
+          } else {
+            dareEl.style.display = 'none';
+          }
+        }
+
+        // Live Crowd Duet Battle Hype Deck
+        const battleDeck = document.getElementById('battleHypeDeck');
+        if (battleDeck) {
+          if (d.isBattle) {
+            battleDeck.style.display = 'block';
+            const p1 = d.battleP1 || 'Player 1';
+            const p2 = d.battleP2 || 'Player 2';
+            const v1 = d.battleVotes1 || 0;
+            const v2 = d.battleVotes2 || 0;
+            document.getElementById('battleP1Status').innerText = p1 + ': ' + (d.duetPlayer1Score || 0) + ' pts';
+            document.getElementById('battleP2Status').innerText = p2 + ': ' + (d.duetPlayer2Score || 0) + ' pts';
+            const b1 = document.getElementById('btnVoteP1');
+            const b2 = document.getElementById('btnVoteP2');
+            b1.innerText = 'VOTE ' + p1 + ' (' + v1 + ')';
+            b2.innerText = 'VOTE ' + p2 + ' (' + v2 + ')';
+            b1.classList.toggle('voted', myBattleVote === 1);
+            b2.classList.toggle('voted', myBattleVote === 2);
+          } else {
+            battleDeck.style.display = 'none';
+          }
+        }
+
+        const prBadge = document.getElementById('partyRouletteBadge');
+        if (prBadge && d.rouletteMode) {
+          prBadge.innerText = String(d.rouletteMode).toUpperCase();
         }
 
         // Header Deck
@@ -1612,6 +2017,38 @@ class DesktopKaraokeHttpServer(
         json.put("rating", scoreState.rating ?: "")
         json.put("runningScore", scoreState.runningScore)
 
+        // Duet Battle & Live Crowd Voting State
+        val duet = midiPlayer.scoreEngine.duetBattleState.value
+        val battleVotes1 = midiPlayer.battleVoteManager.votes1
+        val battleVotes2 = midiPlayer.battleVoteManager.votes2
+        json.put("isBattle", duet.isEnabled)
+        json.put("battleP1", duet.player1Name)
+        json.put("battleP2", duet.player2Name)
+        json.put("battleSinger1", duet.player1Name)
+        json.put("battleSinger2", duet.player2Name)
+        json.put("battleVotes1", battleVotes1)
+        json.put("battleVotes2", battleVotes2)
+        json.put("duetPlayer1Score", duet.player1Score)
+        json.put("duetPlayer2Score", duet.player2Score)
+        json.put("activeBattleTurn", duet.activeTurn.name)
+
+        // Active 1v1 Dare & Song Roulette State
+        state.activePartyDare?.let { dare ->
+            json.put("activeDare", dareToJson(dare))
+        }
+        val rouletteSnap = onGetRouletteSnapshot?.invoke() ?: DesktopRouletteSnapshot(
+            isOpen = fallbackRouletteOpen,
+            mode = fallbackRouletteMode,
+            isSpinning = false,
+            lastResult = fallbackLastRouletteResult
+        )
+        json.put("isRouletteOpen", rouletteSnap.isOpen)
+        json.put("rouletteMode", rouletteSnap.mode.apiKey)
+        json.put("isRouletteSpinning", rouletteSnap.isSpinning)
+        rouletteSnap.lastResult?.let { lastRes ->
+            json.put("lastRouletteResult", rouletteResultToJson(lastRes))
+        }
+
         val score = state.scoreResult
         if (score != null) {
             val scoreObj = JSONObject()
@@ -1619,6 +2056,38 @@ class DesktopKaraokeHttpServer(
             scoreObj.put("title", score.title)
             scoreObj.put("greeting", score.greeting)
             scoreObj.put("trophyCount", score.trophyCount)
+            score.battleMatch?.let { bm ->
+                scoreObj.put(
+                    "battleMatch",
+                    JSONObject()
+                        .put("singer1", bm.singer1)
+                        .put("singer2", bm.singer2)
+                        .put("score1", bm.score1)
+                        .put("score2", bm.score2)
+                        .put("baseScore1", bm.baseScore1)
+                        .put("baseScore2", bm.baseScore2)
+                        .put("votes1", bm.votes1)
+                        .put("votes2", bm.votes2)
+                        .put("bonus1", bm.bonus1)
+                        .put("bonus2", bm.bonus2)
+                        .put("winnerIndex", bm.winnerIndex)
+                        .put("winnerName", bm.winnerName)
+                )
+            }
+            score.dareEvaluation?.let { de ->
+                scoreObj.put(
+                    "dareEvaluation",
+                    JSONObject()
+                        .put("score", de.score)
+                        .put("targetScore", de.targetScore)
+                        .put("dareTitle", de.dareTitle)
+                        .put("penaltyDesc", de.penaltyDesc)
+                        .put("passed", de.passed)
+                        .put("immunity", de.immunity)
+                        .put("verdictTitle", de.verdictTitle)
+                        .put("verdictDetail", de.verdictDetail)
+                )
+            }
             json.put("scoreResult", scoreObj)
         }
 
@@ -1634,19 +2103,29 @@ class DesktopKaraokeHttpServer(
                 o.put("title", q.title)
                 o.put("artist", q.artist)
                 o.put("singerName", q.singerName)
+                o.put("isBattle", q.isBattleTrack)
+                q.resolvedBattlePair()?.let { (p1, p2) ->
+                    o.put("battleP1", p1)
+                    o.put("battleP2", p2)
+                }
+                q.dare?.let { d -> o.put("dare", dareToJson(d)) }
                 qArr.put(o)
                 if (q.singerName.isNotBlank()) queueSingers.add(q.singerName)
             }
             val nextSong = reservationQueue.firstOrNull()
             if (nextSong != null) {
-                json.put(
-                    "upNext",
-                    JSONObject()
-                        .put("number", nextSong.number)
-                        .put("title", nextSong.title)
-                        .put("artist", nextSong.artist)
-                        .put("singerName", nextSong.singerName)
-                )
+                val upObj = JSONObject()
+                    .put("number", nextSong.number)
+                    .put("title", nextSong.title)
+                    .put("artist", nextSong.artist)
+                    .put("singerName", nextSong.singerName)
+                    .put("isBattle", nextSong.isBattleTrack)
+                nextSong.resolvedBattlePair()?.let { (p1, p2) ->
+                    upObj.put("battleP1", p1)
+                    upObj.put("battleP2", p2)
+                }
+                nextSong.dare?.let { d -> upObj.put("dare", dareToJson(d)) }
+                json.put("upNext", upObj)
             }
         }
         json.put("queuedSongs", qArr)
@@ -1829,6 +2308,15 @@ class DesktopKaraokeHttpServer(
       100% { transform: translateY(-480px) scale(1.15); opacity: 0; }
     }
     .combo-badge { position: absolute; right: 28px; bottom: 72px; z-index: 20; display: none; align-items: center; gap: 6px; padding: 8px 16px; border-radius: 16px; border: 1.5px solid #FFF; background: linear-gradient(90deg, #D50000, #FF6D00, #FFD600); color: #FFF; font-size: 1rem; font-weight: 900; box-shadow: 0 0 18px rgba(255,145,0,0.7); }
+    .stage-dare-badge { position: absolute; top: 82px; left: 50%; transform: translateX(-50%); z-index: 16; display: none; align-items: center; gap: 10px; background: rgba(34,10,16,0.92); border: 2px solid #FF5252; border-radius: 999px; padding: 6px 18px; color: #FFE5E5; font-size: 0.9rem; font-weight: 800; box-shadow: 0 0 16px rgba(255,82,82,0.45); max-width: 82vw; }
+    .stage-battle-bar { position: absolute; top: 128px; left: 50%; transform: translateX(-50%); z-index: 15; display: none; flex-direction: column; gap: 5px; width: min(640px, 86vw); background: rgba(13,19,34,0.90); border: 1.5px solid #283750; border-radius: 12px; padding: 8px 14px; }
+    .stage-battle-row { display: flex; justify-content: space-between; align-items: center; font-size: 0.88rem; font-weight: 800; }
+    .stage-battle-tracks { display: flex; align-items: center; gap: 8px; }
+    .stage-battle-track { flex: 1; height: 10px; background: #161E2E; border-radius: 6px; overflow: hidden; }
+    .stage-battle-fill-p1 { height: 100%; background: linear-gradient(90deg, #00B4D8, #00F5FF); width: 2%; }
+    .stage-battle-fill-p2 { height: 100%; background: linear-gradient(90deg, #FF5252, #FF1744); width: 2%; margin-left: auto; }
+    .score-battle-match { margin-top: 12px; display: none; background: rgba(16,24,42,0.92); border: 1.5px solid #FF9100; border-radius: 14px; padding: 10px 16px; font-size: 0.96rem; }
+    .score-dare-verdict { margin-top: 10px; display: none; border-radius: 12px; padding: 8px 14px; font-size: 0.92rem; font-weight: 800; }
     .greeting-bar { position: absolute; left: 32px; right: 32px; bottom: 14px; z-index: 22; height: 44px; display: none; align-items: center; gap: 12px; padding: 0 14px; border-radius: 22px; background: rgba(15,23,42,0.94); border: 2px solid #FFD700; box-shadow: 0 0 18px rgba(255,215,0,0.4); overflow: hidden; }
     .greeting-badge { flex-shrink: 0; background: linear-gradient(90deg, #FFB300, #FF6D00); color: #080B12; font-size: 0.78rem; font-weight: 900; padding: 4px 10px; border-radius: 10px; letter-spacing: 0.8px; }
     .greeting-track { flex: 1; overflow: hidden; white-space: nowrap; }
@@ -1875,6 +2363,20 @@ class DesktopKaraokeHttpServer(
     <span class="upnext-cta">Grab the mic!</span>
   </div>
 
+  <div class="stage-dare-badge" id="stageDareBadge"></div>
+  <div class="stage-battle-bar" id="stageBattleBar">
+    <div class="stage-battle-row">
+      <span style="color:#00F5FF;" id="stageBattleP1Label">Player 1</span>
+      <span style="color:#FFD700; font-size:0.78rem;" id="stageBattleVotesLabel">VOTES: 0 vs 0</span>
+      <span style="color:#FF5252;" id="stageBattleP2Label">Player 2</span>
+    </div>
+    <div class="stage-battle-tracks">
+      <div class="stage-battle-track"><div class="stage-battle-fill-p1" id="stageBattleP1Fill"></div></div>
+      <span style="color:#FFD700; font-weight:900; font-size:0.78rem;">VS</span>
+      <div class="stage-battle-track"><div class="stage-battle-fill-p2" id="stageBattleP2Fill"></div></div>
+    </div>
+  </div>
+
   <div class="reaction-layer" id="reactionLayer"></div>
   <div class="combo-badge" id="comboBadge">0x HYPE!</div>
 
@@ -1888,6 +2390,8 @@ class DesktopKaraokeHttpServer(
     <div class="score-digits" id="scoreVal">98</div>
     <div class="score-stars" id="scoreStars">★★★★★</div>
     <div class="score-greet" id="scoreGreet">WHAT A NICE VOICE!</div>
+    <div class="score-battle-match" id="scoreBattleMatch"></div>
+    <div class="score-dare-verdict" id="scoreDareVerdict"></div>
     <div class="score-crowd-pill" id="scoreCrowdRating"></div>
   </div>
 
@@ -2006,13 +2510,63 @@ class DesktopKaraokeHttpServer(
           document.getElementById('line1Swept').style.width = sweepPct + '%';
         }
 
-        // Score Card + Crowd Rating
+        // Active Party Dare Badge & Live Duet Battle Bar
+        const sdBadge = document.getElementById('stageDareBadge');
+        if (d.activeDare && !d.isScoreVisible) {
+          sdBadge.style.display = 'flex';
+          sdBadge.innerText = '[TARGET ' + d.activeDare.targetScore + '+ PTS] ' + d.activeDare.title + ' - Penalty: ' + (d.activeDare.penalty || d.activeDare.penaltyDesc || '');
+        } else {
+          sdBadge.style.display = 'none';
+        }
+
+        const sbBar = document.getElementById('stageBattleBar');
+        if (d.isBattle && !d.isScoreVisible) {
+          sbBar.style.display = 'flex';
+          const p1 = d.battleP1 || 'Player 1';
+          const p2 = d.battleP2 || 'Player 2';
+          const s1 = d.duetPlayer1Score || 0;
+          const s2 = d.duetPlayer2Score || 0;
+          document.getElementById('stageBattleP1Label').innerText = p1 + ' | ' + s1;
+          document.getElementById('stageBattleP2Label').innerText = s2 + ' | ' + p2;
+          document.getElementById('stageBattleVotesLabel').innerText = 'CROWD VOTES: ' + (d.battleVotes1 || 0) + ' vs ' + (d.battleVotes2 || 0);
+          document.getElementById('stageBattleP1Fill').style.width = Math.max(2, Math.min(100, s1)) + '%';
+          document.getElementById('stageBattleP2Fill').style.width = Math.max(2, Math.min(100, s2)) + '%';
+        } else {
+          sbBar.style.display = 'none';
+        }
+
+        // Score Card + Battle Match Breakdown + Dare Verdict + Crowd Rating
         const sc = document.getElementById('scoreCard');
         if (d.isScoreVisible && d.scoreResult) {
           sc.style.display = 'block';
           document.getElementById('scoreVal').innerText = d.scoreResult.score;
           document.getElementById('scoreStars').innerText = '★'.repeat(d.scoreResult.trophyCount || 5);
           document.getElementById('scoreGreet').innerText = d.scoreResult.greeting;
+
+          const bmEl = document.getElementById('scoreBattleMatch');
+          const bm = d.scoreResult.battleMatch;
+          if (bm) {
+            bmEl.style.display = 'block';
+            const winBanner = bm.winnerIndex === 0 ? 'DRAW MATCH!' : ('WINNER: ' + bm.winnerName);
+            bmEl.innerHTML = '<div style="color:#FFD700;font-weight:900;margin-bottom:4px;">' + winBanner + '</div>' +
+              '<div><span style="color:#00F5FF;font-weight:800;">' + bm.singer1 + ': ' + bm.score1 + ' pts</span> (base ' + bm.baseScore1 + ' +' + bm.bonus1 + ', ' + bm.votes1 + ' votes) &nbsp;VS&nbsp; ' +
+              '<span style="color:#FF5252;font-weight:800;">' + bm.singer2 + ': ' + bm.score2 + ' pts</span> (base ' + bm.baseScore2 + ' +' + bm.bonus2 + ', ' + bm.votes2 + ' votes)</div>';
+          } else {
+            bmEl.style.display = 'none';
+          }
+
+          const dvEl = document.getElementById('scoreDareVerdict');
+          const dv = d.scoreResult.dareEvaluation;
+          if (dv) {
+            dvEl.style.display = 'block';
+            dvEl.style.background = dv.passed ? 'rgba(0,230,118,0.16)' : 'rgba(255,82,82,0.18)';
+            dvEl.style.border = dv.passed ? '1.5px solid #00E676' : '1.5px solid #FF5252';
+            dvEl.style.color = dv.passed ? '#A7F3D0' : '#FFB4B4';
+            dvEl.innerText = dv.verdictTitle + ' — ' + dv.verdictDetail;
+          } else {
+            dvEl.style.display = 'none';
+          }
+
           const crowdEl = document.getElementById('scoreCrowdRating');
           if (d.crowdRating && d.crowdRating.count > 0) {
             crowdEl.style.display = 'inline-block';
@@ -2169,10 +2723,177 @@ class DesktopKaraokeHttpServer(
         )
     }
 
+    private fun dareToJson(d: DesktopRouletteDare): JSONObject {
+        return JSONObject()
+            .put("title", d.title)
+            .put("description", d.description)
+            .put("penalty", d.penaltyDesc)
+            .put("penaltyDesc", d.penaltyDesc)
+            .put("targetScore", d.targetScore)
+    }
+
+    private fun rouletteResultToJson(res: DesktopRouletteSpinResult): JSONObject {
+        val obj = JSONObject()
+            .put("mode", res.mode.apiKey)
+            .put("modeTitle", res.mode.title)
+            .put("modeBadge", res.mode.badge)
+            .put("singer", res.singer)
+            .put("segmentIndex", res.segmentIndex)
+            .put("timestampMs", res.timestampMs)
+            .put(
+                "challenge",
+                JSONObject()
+                    .put("id", res.challenge.id)
+                    .put("title", res.challenge.title)
+                    .put("subtitle", res.challenge.subtitle)
+                    .put("accentHex", res.challenge.accentHex)
+            )
+            .put(
+                "song",
+                JSONObject()
+                    .put("number", res.song.songNumber)
+                    .put("title", res.song.title)
+                    .put("artist", res.song.artist)
+            )
+        if (!res.battleP1.isNullOrBlank()) obj.put("battleP1", res.battleP1)
+        if (!res.battleP2.isNullOrBlank()) obj.put("battleP2", res.battleP2)
+        res.dare?.let { obj.put("dare", dareToJson(it)) }
+        return obj
+    }
+
+    private fun parseOptionalDare(json: JSONObject): DesktopRouletteDare? {
+        val dareObj = json.optJSONObject("dare")
+        if (dareObj != null) {
+            val title = dareObj.optString("title", "").trim()
+            val desc = dareObj.optString("description", "").trim()
+            val penalty = dareObj.optString("penalty", dareObj.optString("penaltyDesc", "")).trim()
+            val target = dareObj.optInt("targetScore", 80).coerceIn(50, 100)
+            if (title.isNotBlank() || penalty.isNotBlank()) {
+                return DesktopRouletteDare(
+                    title = title.ifBlank { "Party Dare!" },
+                    description = desc.ifBlank { "Score $target+ to stay safe!" },
+                    penaltyDesc = penalty.ifBlank { "Take 1 Penalty Shot!" },
+                    targetScore = target
+                )
+            }
+        }
+        val flatTitle = json.optString("dareTitle", "").trim()
+        val flatPenalty = json.optString("darePenalty", "").trim()
+        if (flatTitle.isNotBlank() || flatPenalty.isNotBlank()) {
+            val target = json.optInt("dareTargetScore", 80).coerceIn(50, 100)
+            return DesktopRouletteDare(
+                title = flatTitle.ifBlank { "Party Dare!" },
+                description = "Score $target+ to stay safe!",
+                penaltyDesc = flatPenalty.ifBlank { "Take 1 Penalty Shot!" },
+                targetScore = target
+            )
+        }
+        return null
+    }
+
+    private fun resolveBattleSingersFromJson(json: JSONObject, rawSinger: String): Triple<String, String?, String?> {
+        val p1 = json.optString("battleP1", json.optString("player1", "")).trim().ifBlank { null }
+        val p2 = json.optString("battleP2", json.optString("player2", "")).trim().ifBlank { null }
+        if (p1 != null && p2 != null) {
+            val effectiveSinger = if (rawSinger.isBlank() || rawSinger.equals("Guest", ignoreCase = true)) {
+                "$p1 vs $p2"
+            } else {
+                rawSinger
+            }
+            return Triple(effectiveSinger, p1, p2)
+        }
+        val parsed = DesktopBattleHelper.parseBattleSingers(rawSinger)
+        return if (parsed != null) {
+            Triple(rawSinger, parsed.first, parsed.second)
+        } else {
+            Triple(rawSinger, null, null)
+        }
+    }
+
+    private fun performRouletteSpin(
+        mode: DesktopPartyGameMode?,
+        dareTitle: String? = null,
+        darePenalty: String? = null,
+        targetScore: Int? = null
+    ): DesktopRouletteSpinResult {
+        val effMode = mode ?: fallbackRouletteMode
+        val spun = onRouletteSpin?.invoke(effMode, dareTitle, darePenalty, targetScore) ?: run {
+            val songs = repository.searchSongs("", limit = 1000)
+            val roster = synchronized(checkedInSingers) { checkedInSingers.toList() }
+            DesktopRouletteEngine.spin(
+                mode = effMode,
+                contestants = roster,
+                songs = songs,
+                customDareTitle = dareTitle,
+                customDarePenalty = darePenalty,
+                customTargetScore = targetScore
+            )
+        }
+        fallbackRouletteOpen = true
+        fallbackRouletteMode = spun.mode
+        fallbackLastRouletteResult = spun
+        return spun
+    }
+
+    private fun handleRouletteSpin(output: OutputStream, query: String, body: String) {
+        val json = if (body.trim().startsWith("{")) {
+            try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        } else {
+            JSONObject()
+        }
+        val modeStr = json.optString("mode", extractQueryParam(query, "mode")).trim()
+        val parsedMode = if (modeStr.isNotBlank()) DesktopPartyGameMode.fromParam(modeStr) else null
+        val dareTitle = json.optString("dareTitle", json.optString("customDareTitle", extractQueryParam(query, "dareTitle")))
+            .trim().ifBlank { null }
+        val darePenalty = json.optString("penalty", json.optString("darePenalty", extractQueryParam(query, "penalty")))
+            .trim().ifBlank { null }
+        val targetRaw = if (json.has("targetScore")) json.optInt("targetScore", 0)
+        else extractQueryParam(query, "targetScore").toIntOrNull() ?: 0
+        val targetScore = if (targetRaw > 0) targetRaw.coerceIn(50, 100) else null
+
+        val result = performRouletteSpin(parsedMode, dareTitle, darePenalty, targetScore)
+        val payload = rouletteResultToJson(result).put("success", true)
+        writeResponse(output, "200 OK", "application/json", payload.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleBattleVote(output: OutputStream, body: String, resolvedClientId: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val rawPlayer = json.opt("player") ?: json.opt("team") ?: json.opt("choice")
+        val player = when (rawPlayer) {
+            is Number -> rawPlayer.toInt()
+            is String -> when (rawPlayer.trim().lowercase(Locale.US)) {
+                "1", "p1", "player1" -> 1
+                "2", "p2", "player2" -> 2
+                else -> 0
+            }
+            else -> 0
+        }
+        val effClient = json.optString("clientId", "").trim().ifBlank { resolvedClientId }
+        val accepted = midiPlayer.battleVoteManager.submitVote(effClient, player)
+        if (!accepted) {
+            val err = JSONObject()
+                .put("success", false)
+                .put("error", "player must be 1 or 2")
+                .toString()
+            writeResponse(output, "400 Bad Request", "application/json", err.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+        val resp = JSONObject()
+            .put("success", true)
+            .put("player", player)
+            .put("battleVotes1", midiPlayer.battleVoteManager.votes1)
+            .put("battleVotes2", midiPlayer.battleVoteManager.votes2)
+            .put("totalVotes", midiPlayer.battleVoteManager.totalVotes)
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
     private fun handleReserve(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
         val num = json.optInt("songNumber", -1)
-        val singer = json.optString("singerName", "Guest").ifBlank { "Guest" }
+        val rawSinger = json.optString("singerName", "Guest").ifBlank { "Guest" }
+        val (singer, battleP1, battleP2) = resolveBattleSingersFromJson(json, rawSinger)
+        val dare = parseOptionalDare(json)
         val isFirst = json.optBoolean("isFirst", json.optBoolean("priority", false))
 
         if (isFirst && !isAdminAuthorized(json)) {
@@ -2222,7 +2943,10 @@ class DesktopKaraokeHttpServer(
                         number = song.songNumber,
                         title = song.title,
                         artist = song.artist,
-                        singerName = singer
+                        singerName = singer,
+                        battleP1 = battleP1,
+                        battleP2 = battleP2,
+                        dare = dare
                     )
                 )
                 normalizeQueueIndicesLocked()
@@ -2230,11 +2954,19 @@ class DesktopKaraokeHttpServer(
             }
             val label = if (isFirst) "Priority Reserved (#1)" else "Song reserved (#$pos)"
             midiPlayer.showHudMessage("${if (isFirst) "PRIORITY RSV" else "RESERVED"}: #${"%06d".format(song.songNumber)} ${song.title} ($singer)")
+            val resp = JSONObject()
+                .put("success", true)
+                .put("message", label)
+                .put("queuePosition", pos)
+                .put("isBattle", battleP1 != null && battleP2 != null)
+            if (battleP1 != null) resp.put("battleP1", battleP1)
+            if (battleP2 != null) resp.put("battleP2", battleP2)
+            if (dare != null) resp.put("dare", dareToJson(dare))
             writeResponse(
                 output,
                 "200 OK",
                 "application/json",
-                JSONObject().put("success", true).put("message", label).put("queuePosition", pos).toString().toByteArray(StandardCharsets.UTF_8)
+                resp.toString().toByteArray(StandardCharsets.UTF_8)
             )
         } else {
             writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Song not found"}""".toByteArray())
@@ -2500,7 +3232,10 @@ class DesktopKaraokeHttpServer(
     private fun handlePlayNow(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
         val num = json.optInt("songNumber", -1)
-        val singer = json.optString("singerName", "").trim().ifBlank { null }
+        val rawSinger = json.optString("singerName", "").trim()
+        val (resolvedSinger, battleP1, battleP2) = resolveBattleSingersFromJson(json, rawSinger)
+        val singer = resolvedSinger.trim().ifBlank { null }
+        val dare = parseOptionalDare(json)
         if (num > 0) {
             val song = repository.findSongByNumber(num)
             if (song != null) {
@@ -2522,14 +3257,25 @@ class DesktopKaraokeHttpServer(
                 }
                 val bytes = repository.extractMidiBytes(song)
                 if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
-                    val ok = onPlaySongWithSinger?.invoke(song, singer)
-                        ?: onPlaySongDirect?.invoke(song)
-                        ?: midiPlayer.playMidi(bytes, song, singer)
+                    val ok = onPlayTrackWithDetails?.invoke(song, singer, battleP1, battleP2, dare)
+                        ?: if (battleP1 == null && battleP2 == null && dare == null) {
+                            onPlaySongWithSinger?.invoke(song, singer) ?: onPlaySongDirect?.invoke(song)
+                        } else {
+                            null
+                        }
+                        ?: midiPlayer.playMidi(bytes, song, singer, battleP1, battleP2, dare)
                     if (ok) {
                         midiPlayer.consumeCreditIfRequired()
                         val singerTag = if (!singer.isNullOrBlank()) " ($singer)" else ""
                         midiPlayer.showHudMessage("PLAYING #${"%06d".format(song.songNumber)} ${song.title}$singerTag")
-                        writeResponse(output, "200 OK", "application/json", JSONObject().put("success", true).put("title", song.title).toString().toByteArray(StandardCharsets.UTF_8))
+                        val resp = JSONObject()
+                            .put("success", true)
+                            .put("title", song.title)
+                            .put("isBattle", battleP1 != null && battleP2 != null)
+                        if (battleP1 != null) resp.put("battleP1", battleP1)
+                        if (battleP2 != null) resp.put("battleP2", battleP2)
+                        if (dare != null) resp.put("dare", dareToJson(dare))
+                        writeResponse(output, "200 OK", "application/json", resp.toString().toByteArray(StandardCharsets.UTF_8))
                         return
                     }
                 }
@@ -2573,13 +3319,18 @@ class DesktopKaraokeHttpServer(
         }
         val song = repository.findSongByNumber(nextQueued.number) ?: return false
         val qSinger = nextQueued.singerName.trim().ifBlank { null }
-        val withSingerResult = onPlaySongWithSinger?.invoke(song, qSinger)
-        if (withSingerResult != null) return withSingerResult
-        val directResult = onPlaySongDirect?.invoke(song)
-        if (directResult != null) return directResult
+        val pair = nextQueued.resolvedBattlePair()
+        val detailResult = onPlayTrackWithDetails?.invoke(song, qSinger, pair?.first, pair?.second, nextQueued.dare)
+        if (detailResult != null) return detailResult
+        if (pair == null && nextQueued.dare == null) {
+            val withSingerResult = onPlaySongWithSinger?.invoke(song, qSinger)
+            if (withSingerResult != null) return withSingerResult
+            val directResult = onPlaySongDirect?.invoke(song)
+            if (directResult != null) return directResult
+        }
         val bytes = repository.extractMidiBytes(song) ?: return false
         if (!DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) return false
-        return midiPlayer.playMidi(bytes, song, qSinger)
+        return midiPlayer.playMidi(bytes, song, qSinger, pair?.first, pair?.second, nextQueued.dare)
     }
 
     private fun handleQueueRemove(output: OutputStream, body: String) {
@@ -2856,9 +3607,47 @@ class DesktopKaraokeHttpServer(
                     reservationQueue.clear()
                 }
             }
+            "open_roulette" -> {
+                val modeStr = actionLower.substringAfter(":", "").ifBlank { json.optString("mode", "") }
+                val m = if (modeStr.isNotBlank()) DesktopPartyGameMode.fromParam(modeStr) else null
+                fallbackRouletteOpen = true
+                if (m != null) fallbackRouletteMode = m
+                onRouletteAction?.invoke("open_roulette", m)
+            }
+            "close_roulette" -> {
+                fallbackRouletteOpen = false
+                onRouletteAction?.invoke("close_roulette", null)
+            }
+            "roulette_spin" -> {
+                val modeStr = actionLower.substringAfter(":", "").ifBlank { json.optString("mode", "") }
+                val m = if (modeStr.isNotBlank()) DesktopPartyGameMode.fromParam(modeStr) else null
+                val dareTitle = json.optString("dareTitle", "").trim().ifBlank { null }
+                val darePenalty = json.optString("penalty", json.optString("darePenalty", "")).trim().ifBlank { null }
+                val targetRaw = json.optInt("targetScore", 0)
+                val target = if (targetRaw > 0) targetRaw.coerceIn(50, 100) else null
+                val spun = performRouletteSpin(m, dareTitle, darePenalty, target)
+                val resp = JSONObject()
+                    .put("success", true)
+                    .put("action", action)
+                    .put("result", rouletteResultToJson(spun))
+                writeResponse(output, "200 OK", "application/json", resp.toString().toByteArray(StandardCharsets.UTF_8))
+                return
+            }
+            "vote_battle" -> {
+                val p = actionLower.substringAfter(":", "").toIntOrNull() ?: json.optInt("player", 0)
+                val effClient = json.optString("clientId", "").trim().ifBlank { resolvedClientId }
+                if (!midiPlayer.battleVoteManager.submitVote(effClient, p)) {
+                    writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"error":"player must be 1 or 2"}""".toByteArray())
+                    return
+                }
+            }
         }
         val resp = JSONObject().put("success", true).put("action", action)
         if (extraBgv != null) resp.put("currentBgv", extraBgv)
+        if (action == "vote_battle") {
+            resp.put("battleVotes1", midiPlayer.battleVoteManager.votes1)
+            resp.put("battleVotes2", midiPlayer.battleVoteManager.votes2)
+        }
         writeResponse(output, "200 OK", "application/json", resp.toString().toByteArray(StandardCharsets.UTF_8))
     }
 

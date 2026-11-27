@@ -27,6 +27,7 @@ enum class DuetSingerTurn {
  */
 data class DuetBattleState(
     val isEnabled: Boolean = false,
+    val isTrackBattleOverride: Boolean = false,
     val player1Name: String = "Player 1",
     val player2Name: String = "Player 2",
     val player1Score: Int = 0,
@@ -120,6 +121,23 @@ class DesktopScoreEngine(
         synchronized(duetLock) {
             _duetBattleState.value = _duetBattleState.value.copy(
                 isEnabled = enabled,
+                isTrackBattleOverride = false,
+                player1Name = player1Name.trim().ifBlank { "Player 1" },
+                player2Name = player2Name.trim().ifBlank { "Player 2" }
+            )
+        }
+    }
+
+    fun configureTrackBattle(
+        enabled: Boolean,
+        player1Name: String = _duetBattleState.value.player1Name,
+        player2Name: String = _duetBattleState.value.player2Name,
+        isTrackOverride: Boolean = true
+    ) {
+        synchronized(duetLock) {
+            _duetBattleState.value = _duetBattleState.value.copy(
+                isEnabled = enabled,
+                isTrackBattleOverride = isTrackOverride,
                 player1Name = player1Name.trim().ifBlank { "Player 1" },
                 player2Name = player2Name.trim().ifBlank { "Player 2" }
             )

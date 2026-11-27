@@ -166,5 +166,7 @@ data class DesktopScoreResult(
     val title: String,
     val greeting: String,
     val trophyCount: Int,
-    val soundFile: String
+    val soundFile: String,
+    val battleMatch: DesktopBattleMatch? = null,
+    val dareEvaluation: DesktopDareEvaluation? = null
 )

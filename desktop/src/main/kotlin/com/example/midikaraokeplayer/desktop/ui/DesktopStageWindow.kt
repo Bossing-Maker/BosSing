@@ -7,6 +7,9 @@ import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreetingType
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveReaction
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveReactionType
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricLine
+import com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteDare
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteSpinResult
 import com.example.midikaraokeplayer.desktop.model.DesktopScoreResult
 import com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
@@ -14,6 +17,7 @@ import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettingsManager
 import com.example.midikaraokeplayer.desktop.model.DesktopUpNextHelper
 import com.example.midikaraokeplayer.desktop.model.LyricStylePreset
+import com.example.midikaraokeplayer.desktop.model.QueuedSong
 import com.example.midikaraokeplayer.desktop.player.DesktopMidiPlayer
 import com.example.midikaraokeplayer.desktop.score.DuetBattleState
 import com.example.midikaraokeplayer.desktop.score.DuetSingerTurn
@@ -48,6 +52,7 @@ import javafx.scene.paint.Color as FxColor
 import javafx.scene.paint.CycleMethod
 import javafx.scene.paint.LinearGradient
 import javafx.scene.paint.Stop
+import javafx.scene.shape.Circle as FxCircle
 import javafx.scene.shape.Rectangle as FxRectangle
 import javafx.scene.shape.StrokeLineJoin
 import javafx.scene.text.Font as FxFont
@@ -158,10 +163,15 @@ class DesktopStageWindow(
         }
     }
 
+    // Song Roulette / Mystery Wheel State
+    val rouletteController = DesktopRouletteController()
+    private val rouletteRenderer = DesktopRouletteOverlayRenderer()
+
     // Click Bounds for Top-Left Floating Circular Buttons & Drawer Edge Toggle Tab
     private var keypadCircleBounds = Rectangle(20, 16, 42, 42)
     private var qrCircleBounds = Rectangle(72, 16, 42, 42)
     private var hallOfFameCircleBounds = Rectangle(124, 16, 42, 42)
+    private var rouletteCircleBounds = Rectangle(176, 16, 42, 42)
     private var drawerToggleBounds: Rectangle? = null
 
     // Real-Time Pitch Guide Particle Physics Engine
@@ -366,7 +376,8 @@ class DesktopStageWindow(
                     continue
                 }
 
-                val started = midiPlayer.playMidi(bytes, song)
+                val pair = entry.resolvedBattlePair()
+                val started = midiPlayer.playMidi(bytes, song, entry.singerName, pair?.first, pair?.second, entry.dare)
                 if (!started) {
                     midiPlayer.showHudMessage("PLAYBACK FAILED: Could not play #${"%06d".format(song.songNumber)} ${song.title}")
                     try { Thread.sleep(1) } catch (_: InterruptedException) {}
@@ -438,7 +449,8 @@ class DesktopStageWindow(
                         continue
                     }
 
-                    val started = midiPlayer.playMidi(bytes, song, entry.singerName)
+                    val pair = entry.resolvedBattlePair()
+                    val started = midiPlayer.playMidi(bytes, song, entry.singerName, pair?.first, pair?.second, entry.dare)
                     if (!started) {
                         midiPlayer.showHudMessage("PLAYBACK FAILED: Could not play #${"%06d".format(song.songNumber)} ${song.title}")
                         try { Thread.sleep(1) } catch (_: InterruptedException) {}
@@ -463,16 +475,30 @@ class DesktopStageWindow(
         return taskAccepted
     }
 
-    fun playOrReserveSong(song: DesktopSongItem, playNow: Boolean = false, singerName: String? = null): Boolean {
+    @JvmOverloads
+    fun playOrReserveSong(
+        song: DesktopSongItem,
+        playNow: Boolean = false,
+        singerName: String? = null,
+        battleP1: String? = null,
+        battleP2: String? = null,
+        dare: DesktopRouletteDare? = null
+    ): Boolean {
         if (SwingUtilities.isEventDispatchThread() && playNow) {
             submitPlaybackTask {
                 lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
                 lastPlaybackWorkThreadName = Thread.currentThread().name
-                playOrReserveSong(song, playNow = true, singerName = singerName)
+                playOrReserveSong(song, playNow = true, singerName = singerName, battleP1 = battleP1, battleP2 = battleP2, dare = dare)
             }
             return false
         }
-        val cleanSinger = singerName?.trim()?.ifBlank { "Guest" } ?: "Guest"
+        val cleanP1 = battleP1?.trim()?.takeIf { it.isNotBlank() }
+        val cleanP2 = battleP2?.trim()?.takeIf { it.isNotBlank() }
+        val cleanSinger = when {
+            !singerName.isNullOrBlank() -> singerName.trim()
+            cleanP1 != null && cleanP2 != null -> "$cleanP1 vs $cleanP2"
+            else -> "Guest"
+        }
         val queue = server?.reservationQueue
         if (playNow || (queue != null && synchronized(queue) { queue.isEmpty() } && !midiPlayer.playbackState.value.isPlaying)) {
             if (!midiPlayer.canPlayOrReserve()) {
@@ -491,7 +517,7 @@ class DesktopStageWindow(
             }
             midiPlayer.consumeCreditIfRequired()
             activeSingerName = cleanSinger
-            val started = midiPlayer.playMidi(bytes, song, cleanSinger)
+            val started = midiPlayer.playMidi(bytes, song, cleanSinger, cleanP1, cleanP2, dare)
             if (started) {
                 midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title} ($cleanSinger)")
             } else {
@@ -514,18 +540,74 @@ class DesktopStageWindow(
             midiPlayer.consumeCreditIfRequired()
             synchronized(queue) {
                 queue.add(
-                    com.example.midikaraokeplayer.desktop.model.QueuedSong(
+                    QueuedSong(
                         index = queue.size,
                         number = song.songNumber,
                         title = song.title,
                         artist = song.artist,
-                        singerName = cleanSinger
+                        singerName = cleanSinger,
+                        battleP1 = cleanP1,
+                        battleP2 = cleanP2,
+                        dare = dare
                     )
                 )
             }
             midiPlayer.showHudMessage("RESERVED #${"%06d".format(song.songNumber)} ${song.title} ($cleanSinger)")
             runOnEdtAndRequestRender()
             return true
+        }
+    }
+
+    fun queueOrPlayRouletteResult(result: DesktopRouletteSpinResult, playNow: Boolean): Boolean {
+        return playOrReserveSong(
+            song = result.song,
+            playNow = playNow,
+            singerName = result.singer,
+            battleP1 = result.battleP1,
+            battleP2 = result.battleP2,
+            dare = result.dare
+        )
+    }
+
+    fun promptQueueBattleTrack(presetSong: DesktopSongItem? = null) {
+        val p1 = promptTextSetting(
+            title = "Reserve Duet Battle - Player 1",
+            message = "Enter Player 1 (Cyan) name:",
+            initialValue = stageSettings.duetPlayer1Name,
+            isPassword = false
+        )?.trim()?.ifBlank { null } ?: return
+        val p2 = promptTextSetting(
+            title = "Reserve Duet Battle - Player 2",
+            message = "Enter Player 2 (Red) name:",
+            initialValue = stageSettings.duetPlayer2Name,
+            isPassword = false
+        )?.trim()?.ifBlank { null } ?: return
+        val song = presetSong ?: run {
+            val numStr = promptTextSetting(
+                title = "Battle Song Number",
+                message = "Enter Song # (or leave blank for first song):",
+                initialValue = dialBuffer,
+                isPassword = false
+            )?.trim() ?: return
+            val parsedNum = numStr.toIntOrNull()
+            if (parsedNum != null && parsedNum > 0) {
+                repository.findSongByNumber(parsedNum)
+            } else {
+                repository.searchSongs("", limit = 1).firstOrNull()
+            }
+        }
+        if (song == null) {
+            midiPlayer.showHudMessage("BATTLE RESERVE FAILED: Song not found")
+            return
+        }
+        submitPlaybackTask {
+            playOrReserveSong(
+                song = song,
+                playNow = false,
+                singerName = "$p1 vs $p2",
+                battleP1 = p1,
+                battleP2 = p2
+            )
         }
     }
 
@@ -635,6 +717,16 @@ class DesktopStageWindow(
                     midiPlayer.applyStageSettings(updated)
                 }
             }
+            if (srv.onPlayTrackWithDetails == null) {
+                srv.onPlayTrackWithDetails = { song, singer, p1, p2, dare ->
+                    val bytes = repository.extractMidiBytes(song)
+                    if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                        val cleanSinger = singer?.trim()?.ifBlank { null }
+                        if (cleanSinger != null) activeSingerName = cleanSinger
+                        midiPlayer.playMidi(bytes, song, cleanSinger, p1, p2, dare)
+                    } else false
+                }
+            }
             if (srv.onPlaySongWithSinger == null) {
                 srv.onPlaySongWithSinger = { song, singer ->
                     val bytes = repository.extractMidiBytes(song)
@@ -651,6 +743,49 @@ class DesktopStageWindow(
                     if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
                         midiPlayer.playMidi(bytes, song, activeSingerName)
                     } else false
+                }
+            }
+            if (srv.onGetRouletteSnapshot == null) {
+                srv.onGetRouletteSnapshot = {
+                    DesktopKaraokeHttpServer.DesktopRouletteSnapshot(
+                        isOpen = rouletteController.isOpen,
+                        mode = rouletteController.mode,
+                        isSpinning = rouletteController.isSpinning,
+                        lastResult = rouletteController.lastResult
+                    )
+                }
+            }
+            if (srv.onRouletteAction == null) {
+                srv.onRouletteAction = { act, mode ->
+                    when (act) {
+                        "open_roulette" -> rouletteController.open(mode)
+                        "close_roulette" -> rouletteController.close()
+                        "roulette_spin" -> {
+                            rouletteController.open(mode)
+                            rouletteController.startSpin(repository.searchSongs("", limit = 1000), mode)
+                        }
+                    }
+                    runOnEdtAndRequestRender()
+                    DesktopKaraokeHttpServer.DesktopRouletteSnapshot(
+                        isOpen = rouletteController.isOpen,
+                        mode = rouletteController.mode,
+                        isSpinning = rouletteController.isSpinning,
+                        lastResult = rouletteController.lastResult
+                    )
+                }
+            }
+            if (srv.onRouletteSpin == null) {
+                srv.onRouletteSpin = { mode, dareTitle, darePenalty, targetScore ->
+                    rouletteController.open(mode)
+                    val res = rouletteController.startSpin(
+                        songs = repository.searchSongs("", limit = 1000),
+                        modeOverride = mode,
+                        customTitle = dareTitle,
+                        customPenalty = darePenalty,
+                        customTarget = targetScore
+                    )
+                    runOnEdtAndRequestRender()
+                    res
                 }
             }
             if (srv.onReactionReceived == null) {
@@ -915,7 +1050,10 @@ class DesktopStageWindow(
                         stageCanvas.repaint()
                     }
                     e.keyCode == KeyEvent.VK_ESCAPE -> {
-                        if (isQrModalOpen) {
+                        if (rouletteController.isOpen) {
+                            rouletteController.close()
+                            renderStageFrame()
+                        } else if (isQrModalOpen) {
                             isQrModalOpen = false
                             renderStageFrame()
                         } else if (isDrawerOpen) {
@@ -924,6 +1062,10 @@ class DesktopStageWindow(
                         } else if (isFullScreen) {
                             toggleFullScreen()
                         }
+                    }
+                    e.keyCode == KeyEvent.VK_R -> {
+                        if (rouletteController.isOpen) rouletteController.close() else rouletteController.open()
+                        renderStageFrame()
                     }
                     e.keyChar in '0'..'9' -> {
                         isDrawerOpen = true
@@ -1029,13 +1171,20 @@ class DesktopStageWindow(
         renderStageFrame()
     }
 
-    private fun playSongDirect(song: DesktopSongItem, singerName: String? = null) {
+    @JvmOverloads
+    private fun playSongDirect(
+        song: DesktopSongItem,
+        singerName: String? = null,
+        battleP1: String? = null,
+        battleP2: String? = null,
+        dare: DesktopRouletteDare? = null
+    ) {
         if (midiPlayer.consumeCreditIfRequired()) {
             val bytes = repository.extractMidiBytes(song)
             if (bytes != null) {
                 val effSinger = singerName?.trim()?.ifBlank { null } ?: activeSingerName
                 activeSingerName = effSinger
-                midiPlayer.playMidi(bytes, song, effSinger)
+                midiPlayer.playMidi(bytes, song, effSinger, battleP1, battleP2, dare)
             }
         }
     }
@@ -1043,6 +1192,74 @@ class DesktopStageWindow(
     private fun handleCanvasClick(x: Int, y: Int) {
         lastUserInteractionTime = System.currentTimeMillis()
         stageCanvas.requestFocusInWindow()
+
+        // 00. If Song Roulette / Mystery Wheel Overlay is Open
+        if (rouletteController.isOpen) {
+            when (val act = rouletteRenderer.handleClick(x, y, rouletteController)) {
+                DesktopRouletteClickAction.Close -> rouletteController.close()
+                DesktopRouletteClickAction.Spin -> {
+                    rouletteController.startSpin(repository.searchSongs("", limit = 1000))
+                }
+                DesktopRouletteClickAction.Queue -> {
+                    rouletteController.activeRevealResult()?.let { res ->
+                        queueOrPlayRouletteResult(res, playNow = false)
+                        rouletteController.close()
+                    }
+                }
+                DesktopRouletteClickAction.PlayNow -> {
+                    rouletteController.activeRevealResult()?.let { res ->
+                        rouletteController.close()
+                        submitPlaybackTask {
+                            queueOrPlayRouletteResult(res, playNow = true)
+                        }
+                    }
+                }
+                DesktopRouletteClickAction.EditContestants -> {
+                    val entered = promptTextSetting(
+                        title = "Roulette Contestants",
+                        message = "Enter contestant names (comma-separated):",
+                        initialValue = rouletteController.contestants.joinToString(", "),
+                        isPassword = false
+                    )
+                    if (entered != null) {
+                        rouletteController.setContestantsCsv(entered)
+                    }
+                }
+                DesktopRouletteClickAction.EditDare -> {
+                    val title = promptTextSetting(
+                        title = "Custom 1v1 Dare Title",
+                        message = "Enter dare challenge (blank = random):",
+                        initialValue = rouletteController.customDareTitle,
+                        isPassword = false
+                    )
+                    if (title != null) {
+                        rouletteController.customDareTitle = title.trim()
+                        val penalty = promptTextSetting(
+                            title = "Custom Dare Penalty",
+                            message = "Enter fail penalty (blank = default):",
+                            initialValue = rouletteController.customDarePenalty,
+                            isPassword = false
+                        )
+                        if (penalty != null) rouletteController.customDarePenalty = penalty.trim()
+                        val targetStr = promptTextSetting(
+                            title = "Dare Target Score",
+                            message = "Target score (50 - 100):",
+                            initialValue = rouletteController.customTargetScore.toString(),
+                            isPassword = false
+                        )
+                        targetStr?.trim()?.toIntOrNull()?.let {
+                            rouletteController.customTargetScore = it.coerceIn(50, 100)
+                        }
+                    }
+                }
+                is DesktopRouletteClickAction.SelectMode -> {
+                    rouletteController.mode = act.mode
+                }
+                DesktopRouletteClickAction.None -> Unit
+            }
+            renderStageFrame()
+            return
+        }
 
         // 0. If QR Remote Dialog is Open
         if (isQrModalOpen) {
@@ -1089,7 +1306,7 @@ class DesktopStageWindow(
             return
         }
 
-        // 2. Check Top-Left Floating Circle Buttons (Keypad / QR Remote / Hall of Fame)
+        // 2. Check Top-Left Floating Circle Buttons (Keypad / QR Remote / Hall of Fame / Roulette)
         if (keypadCircleBounds.contains(x, y)) {
             isDrawerOpen = !isDrawerOpen
             if (isDrawerOpen) drawerTab = 0
@@ -1106,6 +1323,12 @@ class DesktopStageWindow(
         if (hallOfFameCircleBounds.contains(x, y)) {
             isHallOfFameModalOpen = !isHallOfFameModalOpen
             if (isHallOfFameModalOpen) refreshHallOfFameRecordsAsync()
+            renderStageFrame()
+            return
+        }
+
+        if (rouletteCircleBounds.contains(x, y)) {
+            if (rouletteController.isOpen) rouletteController.close() else rouletteController.open()
             renderStageFrame()
             return
         }
@@ -1424,7 +1647,8 @@ class DesktopStageWindow(
                     if (x in 250..292) {
                         val item = queue.removeAt(realIdx)
                         val song = repository.findSongByNumber(item.number)
-                        if (song != null) playSongDirect(song, item.singerName)
+                        val pair = item.resolvedBattlePair()
+                        if (song != null) playSongDirect(song, item.singerName, pair?.first, pair?.second, item.dare)
                         renderStageFrame()
                         return
                     }
@@ -1868,6 +2092,18 @@ class DesktopStageWindow(
                     renderStageFrame()
                     return
                 }
+                // Row 11: Song Roulette / Mystery Wheel (Y ~ 662..700)
+                if (cy in 662..700 && isAction) {
+                    rouletteController.open()
+                    isDrawerOpen = false
+                    renderStageFrame()
+                    return
+                }
+                // Row 12: Reserve P1 vs P2 Battle Track (Y ~ 706..744)
+                if (cy in 706..744 && isAction) {
+                    promptQueueBattleTrack()
+                    return
+                }
             }
         }
     }
@@ -2124,13 +2360,14 @@ class DesktopStageWindow(
                 hudAlpha = 1.0f
             }
 
-            // Smooth drawer slide animation
+            // Smooth drawer slide animation & Roulette Wheel spin tick
             val targetAnim = if (isDrawerOpen) 1.0f else 0.0f
             if (drawerAnimProgress < targetAnim) {
                 drawerAnimProgress = (drawerAnimProgress + 0.22f).coerceAtMost(1.0f)
             } else if (drawerAnimProgress > targetAnim) {
                 drawerAnimProgress = (drawerAnimProgress - 0.22f).coerceAtLeast(0.0f)
             }
+            rouletteController.tickAnimation()
 
             renderStageFrame()
         }
@@ -2329,6 +2566,14 @@ class DesktopStageWindow(
         private val p2Label = FxLabel("Player 2")
         private val p1ProgressProp = SimpleDoubleProperty(0.02)
         private val p2ProgressProp = SimpleDoubleProperty(0.02)
+        private val p1VotesLabel = FxLabel("P1 VOTES: 0")
+        private val p2VotesLabel = FxLabel("P2 VOTES: 0")
+        private val battlePitchOrb = FxCircle(6.5)
+        private val battleOrbNoteLabel = FxLabel("MIC READY")
+
+        // Active Party Dare Badge (1v1 Dare / All-In Chaos)
+        private val dareBadgeBox = HBox(8.0)
+        private val dareBadgeLabel = FxLabel("")
 
         // Stage Intro Banner (Next On Stage / Now Singing)
         private val introBannerBox = VBox(5.0)
@@ -2438,16 +2683,56 @@ class DesktopStageWindow(
                 children.addAll(p1Track, vsBadge, p2Track)
             }
 
+            p1VotesLabel.apply {
+                padding = Insets(1.0, 8.0, 1.0, 8.0)
+                style = "-fx-background-color: rgba(0, 245, 255, 0.14); -fx-text-fill: #00F5FF; -fx-font-size: 10px; -fx-font-weight: bold; -fx-background-radius: 999; -fx-border-color: #00F5FF; -fx-border-radius: 999; -fx-border-width: 1;"
+            }
+            p2VotesLabel.apply {
+                padding = Insets(1.0, 8.0, 1.0, 8.0)
+                style = "-fx-background-color: rgba(255, 23, 68, 0.14); -fx-text-fill: #FF8A80; -fx-font-size: 10px; -fx-font-weight: bold; -fx-background-radius: 999; -fx-border-color: #FF5252; -fx-border-radius: 999; -fx-border-width: 1;"
+            }
+            battlePitchOrb.fill = FxColor.web("#37474F")
+            battleOrbNoteLabel.style = "-fx-text-fill: #90A4AE; -fx-font-size: 10px; -fx-font-weight: bold;"
+            val orbPill = HBox(5.0).apply {
+                alignment = Pos.CENTER
+                padding = Insets(1.0, 9.0, 1.0, 9.0)
+                style = "-fx-background-color: rgba(20, 30, 50, 0.9); -fx-background-radius: 999; -fx-border-color: #2E4266; -fx-border-radius: 999; -fx-border-width: 1;"
+                children.addAll(battlePitchOrb, battleOrbNoteLabel)
+            }
+            val crowdPitchRow = HBox(8.0).apply {
+                alignment = Pos.CENTER
+                val leftSpacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+                val rightSpacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+                children.addAll(p1VotesLabel, leftSpacer, orbPill, rightSpacer, p2VotesLabel)
+            }
+
             duetBox.apply {
                 maxWidth = 640.0
                 maxHeight = Region.USE_PREF_SIZE
                 padding = Insets(7.0, 14.0, 8.0, 14.0)
                 style = "-fx-background-color: rgba(13, 19, 34, 0.88); -fx-background-radius: 12; -fx-border-color: #283750; -fx-border-radius: 12; -fx-border-width: 1.2;"
-                children.addAll(namesRow, barsRow)
+                children.addAll(namesRow, barsRow, crowdPitchRow)
                 isVisible = false
+                isManaged = false
             }
             StackPane.setAlignment(duetBox, Pos.TOP_CENTER)
             StackPane.setMargin(duetBox, Insets(72.0, 24.0, 0.0, 24.0))
+
+            // 1a. Active Party Dare Badge (Top Right below status pills)
+            dareBadgeLabel.style = "-fx-text-fill: #FFE082; -fx-font-size: 11px; -fx-font-weight: bold;"
+            dareBadgeBox.apply {
+                alignment = Pos.CENTER
+                maxWidth = Region.USE_PREF_SIZE
+                maxHeight = Region.USE_PREF_SIZE
+                padding = Insets(5.0, 12.0, 5.0, 12.0)
+                style = "-fx-background-color: rgba(42, 12, 22, 0.92); -fx-background-radius: 999; -fx-border-color: #FF5252; -fx-border-radius: 999; -fx-border-width: 1.5;"
+                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 82, 82, 0.45), 12.0, 0.2, 0.0, 2.0)
+                children.addAll(DesktopIcons.createShieldIcon(13.0, FxColor.web("#FF5252")), dareBadgeLabel)
+                isVisible = false
+                isManaged = false
+            }
+            StackPane.setAlignment(dareBadgeBox, Pos.TOP_RIGHT)
+            StackPane.setMargin(dareBadgeBox, Insets(72.0, 24.0, 0.0, 24.0))
 
             // 1b. Stage Intro Banner (Next On Stage / Song Intro Splash)
             val introPill = HBox(6.0).apply {
@@ -2621,6 +2906,7 @@ class DesktopStageWindow(
 
             root.children.addAll(
                 duetBox,
+                dareBadgeBox,
                 introBannerBox,
                 upNextBannerBox,
                 lyricsVBox,
@@ -2890,9 +3176,19 @@ class DesktopStageWindow(
             // B. Update Live Crowd Reactions & TV Greeting Marquee
             updateLiveReactionsAndGreetings(w, h, nowMs)
 
-            // C. Update Duet Battle Score Bar Overlay
-            val showDuet = settings.isDuetBattleEnabled && duet.isEnabled && !state.isScoreVisible
+            // B2. Update Active Party Dare Badge
+            val activeDare = state.activePartyDare
+            val showDare = activeDare != null && state.isPlaying && !state.isScoreVisible
+            dareBadgeBox.isVisible = showDare
+            dareBadgeBox.isManaged = showDare
+            if (showDare && activeDare != null) {
+                dareBadgeLabel.text = "[TARGET ${activeDare.targetScore}+ PTS] ${activeDare.title.take(26)} | Fail: ${activeDare.penaltyDesc.take(28)}"
+            }
+
+            // C. Update Duet Battle Score Bar Overlay + Live Crowd Votes + Pitch Orb
+            val showDuet = (settings.isDuetBattleEnabled || duet.isTrackBattleOverride) && duet.isEnabled && !state.isScoreVisible
             duetBox.isVisible = showDuet
+            duetBox.isManaged = showDuet
             if (showDuet) {
                 val p1Active = duet.activeTurn == DuetSingerTurn.PLAYER_1 || duet.activeTurn == DuetSingerTurn.BOTH
                 val p2Active = duet.activeTurn == DuetSingerTurn.PLAYER_2 || duet.activeTurn == DuetSingerTurn.BOTH
@@ -2921,6 +3217,27 @@ class DesktopStageWindow(
                     "-fx-background-color: rgba(255, 23, 68, 0.18); -fx-background-radius: 6; -fx-border-color: #FF1744; -fx-border-radius: 6; -fx-border-width: 1;"
                 } else {
                     "-fx-background-color: transparent;"
+                }
+
+                p1VotesLabel.text = "P1 VOTES: ${midiPlayer.battleVoteManager.votes1}"
+                p2VotesLabel.text = "P2 VOTES: ${midiPlayer.battleVoteManager.votes2}"
+
+                val pitchState = midiPlayer.pitchScorer.scoreState.value
+                if (pitchState.isSinging) {
+                    val isGood = pitchState.rating == "PERFECT" || pitchState.rating == "GOOD"
+                    battlePitchOrb.fill = when {
+                        pitchState.rating == "PERFECT" -> FxColor.web("#FFD700")
+                        isGood -> FxColor.web("#00E676")
+                        else -> FxColor.web("#00F5FF")
+                    }
+                    battlePitchOrb.radius = if (pitchState.rating == "PERFECT") 8.0 else 6.5
+                    battleOrbNoteLabel.text = if (pitchState.singerNoteName != "--") "VOICE ${pitchState.singerNoteName}" else "SINGING"
+                    battleOrbNoteLabel.style = "-fx-text-fill: #00F5A0; -fx-font-size: 10px; -fx-font-weight: bold;"
+                } else {
+                    battlePitchOrb.fill = FxColor.web("#37474F")
+                    battlePitchOrb.radius = 6.0
+                    battleOrbNoteLabel.text = "MIC READY"
+                    battleOrbNoteLabel.style = "-fx-text-fill: #90A4AE; -fx-font-size: 10px; -fx-font-weight: bold;"
                 }
 
                 val targetP1 = (duet.player1Score.coerceIn(0, 100) / 100.0).coerceIn(0.02, 1.0)
@@ -3260,8 +3577,9 @@ class DesktopStageWindow(
                 drawLyrics(g2, w, h, state)
             }
 
-            // 6b. SWING FALLBACK STAGE BANNERS, REACTIONS & TV GREETING MARQUEE (when JavaFX unavailable)
+            // 6b. SWING FALLBACK STAGE BANNERS, REACTIONS, DARE BADGE, BATTLE BAR & GREETING MARQUEE
             if (jfxPanel == null) {
+                drawBattleAndDareSwing(g2, w, state)
                 drawStageIntroAndUpNextSwing(g2, w, h, state)
                 drawLiveReactionsSwing(g2, w, h)
                 drawGreetingMarqueeSwing(g2, w, h)
@@ -3293,6 +3611,11 @@ class DesktopStageWindow(
             // 12. PERSISTENT HALL OF FAME LEADERBOARD DIALOG
             if (isHallOfFameModalOpen) {
                 drawHallOfFameDialog(g2, w, h)
+            }
+
+            // 13. SONG ROULETTE / MYSTERY WHEEL MODAL
+            if (rouletteController.isOpen) {
+                rouletteRenderer.draw(g2, w, h, rouletteController, state.isPlaying)
             }
         }
 
@@ -3487,6 +3810,19 @@ class DesktopStageWindow(
                 drawTrophyIcon(g2, cx, cy, tint)
             }
 
+            // Circle 4: [ Song Roulette / Mystery Wheel ] (Top-Left 3D Button)
+            rouletteCircleBounds = Rectangle(176, 16, 42, 42)
+            draw3DCircleButton(
+                g2, 176f, 16f, 42f,
+                topColor = Color(0x2A, 0x3D, 0x5E),
+                bottomColor = Color(0x11, 0x1A, 0x2C),
+                rimColor = if (rouletteController.isOpen) Color(0xFF, 0xE6, 0x00) else Color(0xE0, 0x40, 0xFB),
+                isPressed = rouletteController.isOpen
+            ) { cx, cy ->
+                val tint = if (rouletteController.isOpen) Color(0xFF, 0xE6, 0x00) else Color(0xE0, 0x40, 0xFB)
+                DesktopIcons.drawRouletteWheelIcon(g2, cx, cy, 22f, tint)
+            }
+
             // Current Playing Song Marquee Pill (If song is active)
             if (state.isPlaying) {
                 val song = state.currentSong
@@ -3494,7 +3830,7 @@ class DesktopStageWindow(
                 val artist = song?.artist ?: ""
                 val numStr = if (song != null) String.format("%06d", song.songNumber) else ""
 
-                val pillX = 178f
+                val pillX = 230f
                 val pillY = 16f
                 val maxAllowedW = (topRightLeftEdge - 12f - pillX).coerceAtLeast(160f)
                 val pillW = maxAllowedW.coerceAtMost(480f)
@@ -4381,48 +4717,196 @@ class DesktopStageWindow(
         private fun drawScoreCard(g2: Graphics2D, w: Int, h: Int, score: DesktopScoreResult) {
             val crowdMgr = midiPlayer.crowdRatingManager
             val hasCrowdVotes = crowdMgr.voteCount > 0
-            val cardW = (w * 0.58f).coerceIn(460f, 720f)
-            val cardH = (h * 0.64f).coerceIn(380f, 540f)
+            val battle = score.battleMatch
+            val dareEval = score.dareEvaluation
+            val hasExtras = battle != null || dareEval != null
+
+            val cardW = (w * if (battle != null) 0.68f else 0.58f).coerceIn(480f, 820f)
+            val baseH = if (hasExtras) h * 0.78f else h * 0.64f
+            val cardH = baseH.coerceIn(400f, 640f)
             val cardX = (w - cardW) / 2f
             val cardY = (h - cardH) / 2f
 
-            g2.color = Color(0, 0, 0, 220)
+            g2.color = Color(0, 0, 0, 228)
             g2.fill(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 32f, 32f))
-            g2.color = Color(0xFF, 0xD7, 0x00)
+            g2.color = if (battle != null) Color(0xFF, 0x91, 0x00) else Color(0xFF, 0xD7, 0x00)
             g2.stroke = BasicStroke(3f)
             g2.draw(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 32f, 32f))
 
-            g2.font = Font("Segoe UI", Font.BOLD, 22)
+            g2.font = Font("Segoe UI", Font.BOLD, 21)
             g2.color = Color(0x00, 0xBF, 0xFF)
-            val headerLabel = "BOS-SING ARCADIA SCORE"
+            val headerLabel = if (battle != null) "DUET BATTLE RESULT" else "BOS-SING ARCADIA SCORE"
             val headerW = g2.fontMetrics.stringWidth(headerLabel)
             val headerX = (w - headerW) / 2
-            val headerY = (cardY + 54).toInt()
-            DesktopIcons.drawStarIcon(g2, headerX - 18f, headerY - 7f, 14f, Color(0xFF, 0xD7, 0x00))
-            g2.drawString(headerLabel, headerX, headerY)
-            DesktopIcons.drawStarIcon(g2, headerX + headerW + 18f, headerY - 7f, 14f, Color(0xFF, 0xD7, 0x00))
-
-            g2.font = Font("Courier New", Font.BOLD, (cardH * 0.30f).toInt())
-            val scoreStr = score.score.toString()
-            val scoreW = g2.fontMetrics.stringWidth(scoreStr)
-            val scoreY = (cardY + (cardH * 0.50f)).toInt()
-            drawOutlinedText(g2, scoreStr, (w - scoreW) / 2, scoreY, Color(0xFF, 0xD7, 0x00), Color(0x44, 0x22, 0x00))
-
-            val starCount = score.trophyCount.coerceAtLeast(1)
-            val starSize = 24f
-            val starGap = 10f
-            val totalStarsW = (starCount * starSize) + ((starCount - 1) * starGap)
-            val startStarX = (w - totalStarsW) / 2f
-            val starCenterY = cardY + (cardH * (if (hasCrowdVotes) 0.63f else 0.68f))
-            for (i in 0 until starCount) {
-                val scx = startStarX + (i * (starSize + starGap)) + (starSize / 2f)
-                DesktopIcons.drawStarIcon(g2, scx, starCenterY, starSize, Color(0x00, 0xF5, 0xA0))
+            val headerY = (cardY + 46).toInt()
+            if (battle != null) {
+                DesktopIcons.drawSwordsIcon(g2, headerX - 18f, headerY - 7f, 16f, Color(0xFF, 0xD7, 0x00))
+                g2.drawString(headerLabel, headerX, headerY)
+                DesktopIcons.drawSwordsIcon(g2, headerX + headerW + 18f, headerY - 7f, 16f, Color(0xFF, 0xD7, 0x00))
+            } else {
+                DesktopIcons.drawStarIcon(g2, headerX - 18f, headerY - 7f, 14f, Color(0xFF, 0xD7, 0x00))
+                g2.drawString(headerLabel, headerX, headerY)
+                DesktopIcons.drawStarIcon(g2, headerX + headerW + 18f, headerY - 7f, 14f, Color(0xFF, 0xD7, 0x00))
             }
 
-            g2.font = Font("Segoe UI", Font.BOLD, 20)
-            g2.color = Color.WHITE
-            val greetW = g2.fontMetrics.stringWidth(score.greeting)
-            g2.drawString(score.greeting, (w - greetW) / 2, (cardY + (cardH * (if (hasCrowdVotes) 0.77f else 0.85f))).toInt())
+            if (battle != null) {
+                // Winner Match Breakdown
+                val winnerText = when (battle.winnerIndex) {
+                    1 -> "WINNER: ${battle.singer1.uppercase()} (${battle.score1} PTS)"
+                    2 -> "WINNER: ${battle.singer2.uppercase()} (${battle.score2} PTS)"
+                    else -> "IT'S A DRAW! (${battle.score1} - ${battle.score2})"
+                }
+                val winAccent = when (battle.winnerIndex) {
+                    1 -> Color(0x00, 0xF5, 0xFF)
+                    2 -> Color(0xFF, 0x52, 0x52)
+                    else -> Color(0xFF, 0xD7, 0x00)
+                }
+                g2.font = Font("Segoe UI", Font.BOLD, 24)
+                val winW = g2.fontMetrics.stringWidth(winnerText)
+                drawOutlinedText(g2, winnerText, (w - winW) / 2, (cardY + 88f).toInt(), winAccent, Color.BLACK)
+
+                val colGap = 18f
+                val boxW = (cardW - 56f - colGap) / 2f
+                val boxH = 128f
+                val boxY = cardY + 106f
+                val p1BoxX = cardX + 28f
+                val p2BoxX = p1BoxX + boxW + colGap
+
+                fun drawFighterCard(
+                    bx: Float,
+                    name: String,
+                    finalScore: Int,
+                    baseScore: Int,
+                    votes: Int,
+                    bonus: Int,
+                    isWinner: Boolean,
+                    accent: Color
+                ) {
+                    g2.color = if (isWinner) Color(accent.red, accent.green, accent.blue, 36) else Color(16, 24, 42, 220)
+                    g2.fill(RoundRectangle2D.Float(bx, boxY, boxW, boxH, 16f, 16f))
+                    g2.color = if (isWinner) accent else Color(accent.red, accent.green, accent.blue, 130)
+                    g2.stroke = BasicStroke(if (isWinner) 2.2f else 1.4f)
+                    g2.draw(RoundRectangle2D.Float(bx, boxY, boxW, boxH, 16f, 16f))
+
+                    g2.font = Font("Segoe UI", Font.BOLD, 14)
+                    g2.color = accent
+                    val tag = if (isWinner) "${name.take(14)} [WIN]" else name.take(18)
+                    val tw = g2.fontMetrics.stringWidth(tag)
+                    g2.drawString(tag, bx + (boxW - tw) / 2f, boxY + 24f)
+
+                    g2.font = Font("Courier New", Font.BOLD, 40)
+                    g2.color = Color.WHITE
+                    val fs = finalScore.toString()
+                    val fsw = g2.fontMetrics.stringWidth(fs)
+                    g2.drawString(fs, bx + (boxW - fsw) / 2f, boxY + 68f)
+
+                    g2.font = Font("Segoe UI", Font.BOLD, 12)
+                    g2.color = Color(200, 215, 235)
+                    val bText = "Pitch: $baseScore  |  +$bonus Crowd"
+                    val bw = g2.fontMetrics.stringWidth(bText)
+                    g2.drawString(bText, bx + (boxW - bw) / 2f, boxY + 94f)
+
+                    g2.font = Font("Segoe UI", Font.BOLD, 12)
+                    g2.color = Color(0xFF, 0xD7, 0x00)
+                    val vText = "CROWD VOTES: $votes"
+                    val vw = g2.fontMetrics.stringWidth(vText)
+                    g2.drawString(vText, bx + (boxW - vw) / 2f, boxY + 114f)
+                }
+
+                drawFighterCard(
+                    bx = p1BoxX,
+                    name = battle.singer1,
+                    finalScore = battle.score1,
+                    baseScore = battle.baseScore1,
+                    votes = battle.votes1,
+                    bonus = battle.bonus1,
+                    isWinner = battle.winnerIndex == 1,
+                    accent = Color(0x00, 0xF5, 0xFF)
+                )
+                drawFighterCard(
+                    bx = p2BoxX,
+                    name = battle.singer2,
+                    finalScore = battle.score2,
+                    baseScore = battle.baseScore2,
+                    votes = battle.votes2,
+                    bonus = battle.bonus2,
+                    isWinner = battle.winnerIndex == 2,
+                    accent = Color(0xFF, 0x52, 0x52)
+                )
+
+                val starCount = score.trophyCount.coerceAtLeast(1)
+                val starSize = 20f
+                val starGap = 8f
+                val totalStarsW = (starCount * starSize) + ((starCount - 1) * starGap)
+                val startStarX = (w - totalStarsW) / 2f
+                val starCenterY = boxY + boxH + 22f
+                for (i in 0 until starCount) {
+                    val scx = startStarX + (i * (starSize + starGap)) + (starSize / 2f)
+                    DesktopIcons.drawStarIcon(g2, scx, starCenterY, starSize, Color(0x00, 0xF5, 0xA0))
+                }
+                g2.font = Font("Segoe UI", Font.BOLD, 17)
+                g2.color = Color.WHITE
+                val greetW = g2.fontMetrics.stringWidth(score.greeting)
+                g2.drawString(score.greeting, (w - greetW) / 2, (starCenterY + 34f).toInt())
+            } else {
+                val scoreFontPx = if (dareEval != null) (cardH * 0.23f).toInt() else (cardH * 0.30f).toInt()
+                g2.font = Font("Courier New", Font.BOLD, scoreFontPx)
+                val scoreStr = score.score.toString()
+                val scoreW = g2.fontMetrics.stringWidth(scoreStr)
+                val scoreY = (cardY + (cardH * (if (dareEval != null) 0.40f else 0.50f))).toInt()
+                drawOutlinedText(g2, scoreStr, (w - scoreW) / 2, scoreY, Color(0xFF, 0xD7, 0x00), Color(0x44, 0x22, 0x00))
+
+                val starCount = score.trophyCount.coerceAtLeast(1)
+                val starSize = 24f
+                val starGap = 10f
+                val totalStarsW = (starCount * starSize) + ((starCount - 1) * starGap)
+                val startStarX = (w - totalStarsW) / 2f
+                val starYFrac = when {
+                    dareEval != null -> 0.51f
+                    hasCrowdVotes -> 0.63f
+                    else -> 0.68f
+                }
+                val starCenterY = cardY + (cardH * starYFrac)
+                for (i in 0 until starCount) {
+                    val scx = startStarX + (i * (starSize + starGap)) + (starSize / 2f)
+                    DesktopIcons.drawStarIcon(g2, scx, starCenterY, starSize, Color(0x00, 0xF5, 0xA0))
+                }
+
+                g2.font = Font("Segoe UI", Font.BOLD, 19)
+                g2.color = Color.WHITE
+                val greetW = g2.fontMetrics.stringWidth(score.greeting)
+                val greetYFrac = when {
+                    dareEval != null -> 0.61f
+                    hasCrowdVotes -> 0.77f
+                    else -> 0.85f
+                }
+                g2.drawString(score.greeting, (w - greetW) / 2, (cardY + (cardH * greetYFrac)).toInt())
+            }
+
+            if (dareEval != null) {
+                val dareY = cardY + cardH - (if (hasCrowdVotes) 114f else 74f)
+                val dareW = cardW - 56f
+                val dareX = cardX + 28f
+                val dareH = 54f
+                val dareAccent = when {
+                    dareEval.immunity -> Color(0xFF, 0xD7, 0x00)
+                    dareEval.passed -> Color(0x00, 0xE6, 0x76)
+                    else -> Color(0xFF, 0x52, 0x52)
+                }
+                g2.color = Color(dareAccent.red, dareAccent.green, dareAccent.blue, 34)
+                g2.fill(RoundRectangle2D.Float(dareX, dareY, dareW, dareH, 14f, 14f))
+                g2.color = dareAccent
+                g2.stroke = BasicStroke(1.8f)
+                g2.draw(RoundRectangle2D.Float(dareX, dareY, dareW, dareH, 14f, 14f))
+
+                DesktopIcons.drawShieldIcon(g2, dareX + 22f, dareY + dareH / 2f, 20f, dareAccent)
+                g2.font = Font("Segoe UI", Font.BOLD, 14)
+                g2.color = dareAccent
+                g2.drawString(dareEval.verdictTitle, dareX + 42f, dareY + 22f)
+                g2.font = Font("Segoe UI", Font.PLAIN, 12)
+                g2.color = Color.WHITE
+                g2.drawString(dareEval.verdictDetail.take(72), dareX + 42f, dareY + 42f)
+            }
 
             if (hasCrowdVotes) {
                 val avgStr = String.format(java.util.Locale.US, "%.1f", crowdMgr.averageRating)
@@ -4434,7 +4918,7 @@ class DesktopStageWindow(
                 val pillW = (cw + 44f).coerceAtMost(cardW - 36f)
                 val pillH = 30f
                 val pillX = (w - pillW) / 2f
-                val pillY = cardY + cardH - 46f
+                val pillY = cardY + cardH - 44f
 
                 g2.color = Color(255, 215, 0, 35)
                 g2.fill(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 15f, 15f))
@@ -4443,6 +4927,74 @@ class DesktopStageWindow(
                 g2.draw(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 15f, 15f))
                 DesktopIcons.drawStarIcon(g2, pillX + 18f, pillY + pillH / 2f, 13f, Color(0xFF, 0xD7, 0x00))
                 g2.drawString(crowdText, pillX + 32f, pillY + 20f)
+            }
+        }
+
+        private fun drawBattleAndDareSwing(g2: Graphics2D, w: Int, state: DesktopMidiPlayer.State) {
+            val activeDare = state.activePartyDare
+            if (activeDare != null && state.isPlaying && !state.isScoreVisible) {
+                val msg = "[TARGET ${activeDare.targetScore}+ PTS] ${activeDare.title.take(24)} | Fail: ${activeDare.penaltyDesc.take(22)}"
+                g2.font = Font("Segoe UI", Font.BOLD, 11)
+                val mw = g2.fontMetrics.stringWidth(msg)
+                val pillW = (mw + 40f).coerceAtMost((w - 48f).coerceAtLeast(240f))
+                val pillH = 26f
+                val pillX = w - pillW - 24f
+                val pillY = 72f
+                g2.color = Color(42, 12, 22, 235)
+                g2.fill(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 13f, 13f))
+                g2.color = Color(0xFF, 0x52, 0x52)
+                g2.stroke = BasicStroke(1.5f)
+                g2.draw(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 13f, 13f))
+                DesktopIcons.drawShieldIcon(g2, pillX + 15f, pillY + pillH / 2f, 13f, Color(0xFF, 0x52, 0x52))
+                g2.color = Color(0xFF, 0xE0, 0x82)
+                g2.drawString(msg, pillX + 28f, pillY + 17f)
+            }
+
+            val duet = midiPlayer.scoreEngine.duetBattleState.value
+            val showDuet = (stageSettings.isDuetBattleEnabled || duet.isTrackBattleOverride) && duet.isEnabled && !state.isScoreVisible
+            if (showDuet) {
+                val boxW = (w * 0.50f).coerceIn(380f, 620f)
+                val boxH = 56f
+                val boxX = (w - boxW) / 2f
+                val boxY = 72f
+                g2.color = Color(13, 19, 34, 228)
+                g2.fill(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 12f, 12f))
+                g2.color = Color(40, 55, 80)
+                g2.stroke = BasicStroke(1.4f)
+                g2.draw(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 12f, 12f))
+
+                g2.font = Font("Segoe UI", Font.BOLD, 12)
+                g2.color = Color(0x00, 0xF5, 0xFF)
+                g2.drawString("${duet.player1Name} (${duet.player1Score})", boxX + 14f, boxY + 20f)
+
+                val p2Txt = "(${duet.player2Score}) ${duet.player2Name}"
+                val p2w = g2.fontMetrics.stringWidth(p2Txt)
+                g2.color = Color(0xFF, 0x52, 0x52)
+                g2.drawString(p2Txt, boxX + boxW - p2w - 14f, boxY + 20f)
+
+                g2.font = Font("Segoe UI", Font.BOLD, 10)
+                g2.color = Color(0x00, 0xF5, 0xFF)
+                g2.drawString("P1 VOTES: ${midiPlayer.battleVoteManager.votes1}", boxX + 14f, boxY + 42f)
+
+                val p2v = "P2 VOTES: ${midiPlayer.battleVoteManager.votes2}"
+                val p2vw = g2.fontMetrics.stringWidth(p2v)
+                g2.color = Color(0xFF, 0x8A, 0x80)
+                g2.drawString(p2v, boxX + boxW - p2vw - 14f, boxY + 42f)
+
+                val pitchState = midiPlayer.pitchScorer.scoreState.value
+                val orbColor = when {
+                    !pitchState.isSinging -> Color(0x37, 0x47, 0x4F)
+                    pitchState.rating == "PERFECT" -> Color(0xFF, 0xD7, 0x00)
+                    pitchState.rating == "GOOD" -> Color(0x00, 0xE6, 0x76)
+                    else -> Color(0x00, 0xF5, 0xFF)
+                }
+                val orbX = boxX + (boxW / 2f) - 34f
+                val orbY = boxY + 32f
+                g2.color = orbColor
+                g2.fill(Ellipse2D.Float(orbX, orbY, 10f, 10f))
+                g2.color = Color(200, 215, 235)
+                val orbLabel = if (pitchState.isSinging && pitchState.singerNoteName != "--") "VOICE ${pitchState.singerNoteName}" else "MIC READY"
+                g2.drawString(orbLabel, orbX + 15f, boxY + 41f)
             }
         }
 
@@ -5149,7 +5701,7 @@ class DesktopStageWindow(
             val contentTotalBottom = when (catTab) {
                 0 -> 642
                 1 -> 836
-                else -> 674
+                else -> 762
             }
             settingsMaxScroll = (contentTotalBottom - (viewTop + viewH)).coerceAtLeast(0)
             if (settingsScrollOffset > settingsMaxScroll) {
@@ -5408,7 +5960,7 @@ class DesktopStageWindow(
                         draw3DCompactSettingRow(scrollG2, dx, 352f, "Live Pitch Ribbon", pitchLabel, pitchColor)
 
                         // Section Card 2: PARTY SYSTEM & WEB ADMIN
-                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 256f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
+                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 344f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
                             DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0xFF, 0xE6, 0x00))
                         }
 
@@ -5424,6 +5976,10 @@ class DesktopStageWindow(
                         draw3DActionSettingRow(scrollG2, dx, 574f, "Phone Web Remote", "OPEN QR REMOTE >", Color(0x00, 0xF5, 0xFF))
 
                         draw3DActionSettingRow(scrollG2, dx, 618f, "Hall of Fame", "TOP SINGERS >", Color(0xFF, 0xE6, 0x00))
+
+                        draw3DActionSettingRow(scrollG2, dx, 662f, "Song Roulette / Wheel", "OPEN WHEEL >", Color(0xE0, 0x40, 0xFB))
+
+                        draw3DActionSettingRow(scrollG2, dx, 706f, "Reserve Battle Track", "QUEUE P1 VS P2 >", Color(0xFF, 0x91, 0x00))
                     }
                 }
             } finally {

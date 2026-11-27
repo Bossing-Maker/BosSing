@@ -58,6 +58,9 @@ object DesktopIcons {
     const val PATH_LAUGH = "M 10 2 A 8 8 0 1 0 18 10 A 8 8 0 0 0 10 2 Z M 6 8 L 8 8 M 12 8 L 14 8 M 6 12 C 7 15 13 15 14 12 Z"
     const val PATH_PARTY = "M 3 17 L 7 7 L 13 13 Z M 11 4 L 13 2 M 16 7 L 18 5 M 16 12 L 19 12 M 8 3 L 8 5"
     const val PATH_THUMBS_DOWN = "M 4 3 H 13 L 15 10 H 11 V 16 C 11 17 9.5 17.5 9 16 L 7 10 H 4 Z M 16 3 H 18 V 11 H 16 Z"
+    const val PATH_WHEEL = "M 10 2 A 8 8 0 1 0 18 10 A 8 8 0 0 0 10 2 Z M 10 7 A 3 3 0 1 1 7 10 A 3 3 0 0 1 10 7 Z M 10 2 V 7 M 10 13 V 18 M 2 10 H 7 M 13 10 H 18 M 4.3 4.3 L 7.9 7.9 M 12.1 12.1 L 15.7 15.7 M 15.7 4.3 L 12.1 7.9 M 7.9 12.1 L 4.3 15.7"
+    const val PATH_SWORDS = "M 3 17 L 16 4 L 17 3 L 16 6 L 6 16 Z M 17 17 L 4 4 L 3 3 L 6 4 L 16 14 Z M 4 13 L 7 16 M 16 13 L 13 16"
+    const val PATH_SHIELD = "M 10 2 L 17 5 V 10 C 17 14.5 13.8 17.5 10 19 C 6.2 17.5 3 14.5 3 10 V 5 Z"
 
     fun createSvgIcon(pathData: String, size: Double = 16.0, color: FxColor = FxColor.WHITE): SVGPath {
         return SVGPath().apply {
@@ -102,6 +105,9 @@ object DesktopIcons {
     fun createLaughIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_LAUGH, size, color)
     fun createPartyIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_PARTY, size, color)
     fun createThumbsDownIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_THUMBS_DOWN, size, color)
+    fun createWheelIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_WHEEL, size, color)
+    fun createSwordsIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_SWORDS, size, color)
+    fun createShieldIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_SHIELD, size, color)
 
     // =========================================================================
     // GRAPHICS2D AWT VECTOR DRAWING PRIMITIVES (FOR STAGE & ARCADE CONSOLE)
@@ -688,6 +694,67 @@ object DesktopIcons {
         g2.draw(RoundRectangle2D.Float(x, ey, size, eh, 2.5f, 2.5f))
         g2.drawLine(x.toInt(), (ey + 2f).toInt(), (x + size * 0.5f).toInt(), (ey + eh * 0.55f).toInt())
         g2.drawLine((x + size).toInt(), (ey + 2f).toInt(), (x + size * 0.5f).toInt(), (ey + eh * 0.55f).toInt())
+        g2.color = origColor
+        g2.stroke = origStroke
+        g2.setRenderingHints(origHints)
+    }
+
+    fun drawRouletteWheelIcon(g2: Graphics2D, cx: Float, cy: Float, size: Float, color: AwtColor) {
+        val origColor = g2.color
+        val origStroke = g2.stroke
+        val origHints = g2.renderingHints
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.color = color
+        val strokeW = (size * 0.11f).coerceAtLeast(1.5f)
+        g2.stroke = BasicStroke(strokeW, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        val r = size * 0.44f
+        g2.draw(Ellipse2D.Float(cx - r, cy - r, r * 2f, r * 2f))
+        for (i in 0 until 6) {
+            val angle = Math.toRadians(i * 60.0)
+            val x2 = cx + (r * cos(angle)).toFloat()
+            val y2 = cy + (r * sin(angle)).toFloat()
+            g2.drawLine(cx.toInt(), cy.toInt(), x2.toInt(), y2.toInt())
+        }
+        val hubR = r * 0.28f
+        g2.fill(Ellipse2D.Float(cx - hubR, cy - hubR, hubR * 2f, hubR * 2f))
+        g2.color = origColor
+        g2.stroke = origStroke
+        g2.setRenderingHints(origHints)
+    }
+
+    fun drawSwordsIcon(g2: Graphics2D, cx: Float, cy: Float, size: Float, color: AwtColor) {
+        val origColor = g2.color
+        val origStroke = g2.stroke
+        val origHints = g2.renderingHints
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.color = color
+        val r = size * 0.42f
+        g2.stroke = BasicStroke((size * 0.13f).coerceAtLeast(1.6f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        g2.drawLine((cx - r).toInt(), (cy + r).toInt(), (cx + r).toInt(), (cy - r).toInt())
+        g2.drawLine((cx + r).toInt(), (cy + r).toInt(), (cx - r).toInt(), (cy - r).toInt())
+        g2.drawLine((cx - r * 0.85f).toInt(), (cy + r * 0.35f).toInt(), (cx - r * 0.35f).toInt(), (cy + r * 0.85f).toInt())
+        g2.drawLine((cx + r * 0.85f).toInt(), (cy + r * 0.35f).toInt(), (cx + r * 0.35f).toInt(), (cy + r * 0.85f).toInt())
+        g2.color = origColor
+        g2.stroke = origStroke
+        g2.setRenderingHints(origHints)
+    }
+
+    fun drawShieldIcon(g2: Graphics2D, cx: Float, cy: Float, size: Float, color: AwtColor) {
+        val origColor = g2.color
+        val origStroke = g2.stroke
+        val origHints = g2.renderingHints
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.color = color
+        val r = size * 0.46f
+        val p = Path2D.Float()
+        p.moveTo(cx, cy - r)
+        p.lineTo(cx + r * 0.85f, cy - r * 0.6f)
+        p.lineTo(cx + r * 0.85f, cy + r * 0.05f)
+        p.curveTo(cx + r * 0.8f, cy + r * 0.55f, cx + r * 0.35f, cy + r * 0.85f, cx, cy + r)
+        p.curveTo(cx - r * 0.35f, cy + r * 0.85f, cx - r * 0.8f, cy + r * 0.55f, cx - r * 0.85f, cy + r * 0.05f)
+        p.lineTo(cx - r * 0.85f, cy - r * 0.6f)
+        p.closePath()
+        g2.fill(p)
         g2.color = origColor
         g2.stroke = origStroke
         g2.setRenderingHints(origHints)
