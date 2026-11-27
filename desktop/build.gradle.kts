@@ -347,7 +347,62 @@ tasks.named<CreateStartScripts>("startScripts") {
     }
 }
 
+val rustReleaseDir = layout.projectDirectory.dir("../rust_core/target/release")
+
+distributions {
+    main {
+        contents {
+            from(rustReleaseDir) {
+                include("rust_core.dll", "librust_core.so", "librust_core.dylib")
+            }
+            from(rustReleaseDir) {
+                include("rust_core.dll", "librust_core.so", "librust_core.dylib")
+                into("bin")
+            }
+        }
+    }
+}
+
+val buildRustDesktop = tasks.register<Exec>("buildRustDesktop") {
+    group = "rust"
+    description = "Compiles rust_core for Windows host in release mode when Rust sources change"
+
+    val rustDir = rustReleaseDir.asFile.parentFile.parentFile
+    workingDir = rustDir
+
+    inputs.dir(File(rustDir, "src"))
+    inputs.file(File(rustDir, "Cargo.toml"))
+    val cargoLock = File(rustDir, "Cargo.lock")
+    if (cargoLock.exists()) {
+        inputs.file(cargoLock)
+    }
+
+    val outputDll = File(rustDir, "target/release/rust_core.dll")
+    outputs.file(outputDll)
+
+    val cargoBin = File(System.getProperty("user.home"), ".cargo/bin/cargo.exe")
+    val cargoCmd = if (cargoBin.exists()) cargoBin.absolutePath else "cargo"
+
+    commandLine(cargoCmd, "build", "--release")
+}
+
+val copyRustDll = tasks.register<Copy>("copyRustDll") {
+    dependsOn(buildRustDesktop)
+    from(rustReleaseDir)
+    include("rust_core.dll", "librust_core.so", "librust_core.dylib")
+    into(layout.buildDirectory.dir("install/desktop"))
+    into(layout.buildDirectory.dir("install/desktop/bin"))
+}
+
 tasks.named<Sync>("installDist") {
+    dependsOn(buildRustDesktop)
+    finalizedBy(copyRustDll)
+    val checkDll = rustReleaseDir.file("rust_core.dll").asFile
+    doFirst {
+        if (!checkDll.exists()) {
+            logger.warn("⚠️ WARNING [installDist]: rust_core.dll not found at ${checkDll.absolutePath}. Portable distribution may lack native Rust audio engine!")
+        }
+    }
     preserve {
         include("Assets/**")
         include("runtime/**")
@@ -369,39 +424,10 @@ tasks.register<BundleDesktopRuntimeTask>("bundleRuntime") {
     runtimeDestDir.set(layout.buildDirectory.dir("install/desktop/runtime"))
 }
 
-val buildRustDesktop = tasks.register<Exec>("buildRustDesktop") {
-    group = "rust"
-    description = "Compiles rust_core for Windows host in release mode when Rust sources change"
-
-    val rustDir = File(rootProject.projectDir, "rust_core")
-    workingDir = rustDir
-
-    inputs.dir(File(rustDir, "src"))
-    inputs.file(File(rustDir, "Cargo.toml"))
-    val cargoLock = File(rustDir, "Cargo.lock")
-    if (cargoLock.exists()) {
-        inputs.file(cargoLock)
-    }
-
-    val outputDll = File(rustDir, "target/release/rust_core.dll")
-    outputs.file(outputDll)
-
-    val cargoBin = File(System.getProperty("user.home"), ".cargo/bin/cargo.exe")
-    val cargoCmd = if (cargoBin.exists()) cargoBin.absolutePath else "cargo"
-
-    commandLine(cargoCmd, "build", "--release")
-}
-
-tasks.register<Copy>("copyRustDll") {
-    dependsOn("installDist", buildRustDesktop)
-    from(File(rootProject.projectDir, "rust_core/target/release"))
-    include("rust_core.dll", "librust_core.so", "librust_core.dylib")
-    into("build/install/desktop")
-}
-
 tasks.register("packageExe") {
     dependsOn("installDist", "bundleRuntime", "copyRustDll", "compileWindowsLauncher", "compileWindowsInstaller")
 }
+
 
 
 
