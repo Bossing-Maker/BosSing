@@ -108,12 +108,25 @@ data class DesktopMelodyNote(
 }
 
 /**
+ * Origin of synchronized karaoke lyrics.
+ */
+enum class DesktopLyricsSource {
+    NONE,
+    EMBEDDED_MIDI,
+    EXTERNAL_LRC
+}
+
+/**
  * Complete collection of parsed lyric lines and vocal melody notes for a song.
  */
 data class DesktopLyricsData(
     val lines: List<DesktopLyricLine> = emptyList(),
     val melodyNotes: List<DesktopMelodyNote> = emptyList(),
-    val melodyChannel: Int = 0
+    val melodyChannel: Int = 0,
+    val source: DesktopLyricsSource = DesktopLyricsSource.NONE,
+    val title: String? = null,
+    val artist: String? = null,
+    val offsetMs: Long = 0L
 ) {
     val hasLyrics: Boolean get() = lines.isNotEmpty()
     val lineCount: Int get() = lines.size

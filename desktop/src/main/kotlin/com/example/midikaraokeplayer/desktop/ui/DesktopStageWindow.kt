@@ -2,6 +2,11 @@ package com.example.midikaraokeplayer.desktop.ui
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
+import com.example.midikaraokeplayer.desktop.library.SongbookExporter
+import com.example.midikaraokeplayer.desktop.library.SongbookGrouping
+import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricFontManager
+import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricFontOption
+import com.example.midikaraokeplayer.desktop.lyrics.LyricSentenceCaseFormatter
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreeting
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreetingType
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveReaction
@@ -117,6 +122,9 @@ class DesktopStageWindow(
     // Real-time Dial & Search State
     var dialBuffer = ""
     var searchQuery = ""
+    var searchFilterMode = "ALL" // ALL, FAVORITES, RECENT
+    var searchCategory = ""      // "", popular, opm, rock90s, duet, hugot
+    var searchLetter = "ALL"     // ALL, A..Z, #
     var searchResults: List<DesktopSongItem> = emptyList()
     var searchScrollOffset = 0
     var queueScrollOffset = 0
@@ -134,6 +142,70 @@ class DesktopStageWindow(
     var drawerAnimProgress = 0.0f
     var lastUserInteractionTime = System.currentTimeMillis()
     var hudAlpha = 1.0f
+
+    // Lyric Font & BGV Picker State
+    var availableLyricFonts: List<DesktopLyricFontOption> =
+        DesktopLyricFontManager.scanAvailableFonts(repository.findLyricFontDirectories())
+
+    // Full Lyrics Preview Modal State
+    var isLyricsPreviewModalOpen = false
+    var lyricsPreviewScrollOffset = 0
+    var lyricsPreviewModalBounds: Rectangle? = null
+    var lyricsPreviewCloseBounds: Rectangle? = null
+    private val lyricsPreviewLineBounds = mutableListOf<Pair<Rectangle, Long>>()
+    private var nowPlayingPillBounds: Rectangle? = null
+
+    fun refreshLyricFonts(): List<DesktopLyricFontOption> {
+        val scanned = DesktopLyricFontManager.scanAvailableFonts(repository.findLyricFontDirectories())
+        availableLyricFonts = scanned
+        renderStageFrame()
+        return scanned
+    }
+
+    fun selectLyricFont(option: DesktopLyricFontOption) {
+        if (!option.filePath.isNullOrBlank()) {
+            DesktopLyricFontManager.loadCustomFxFontFamily(option.filePath)
+        }
+        updateStageSettings {
+            it.copy(
+                lyricFontId = option.id,
+                lyricFontDisplayName = option.displayName,
+                customLyricFontPath = option.filePath ?: ""
+            )
+        }
+        midiPlayer.showHudMessage("LYRIC FONT: ${option.displayName}")
+    }
+
+    fun openLyricsPreviewModal() {
+        lyricsPreviewScrollOffset = 0
+        isLyricsPreviewModalOpen = true
+        renderStageFrame()
+    }
+
+    fun closeLyricsPreviewModal() {
+        isLyricsPreviewModalOpen = false
+        renderStageFrame()
+    }
+
+    fun scrollLyricsPreview(deltaRows: Int) {
+        val lineCount = midiPlayer.playbackState.value.lyricsData.lines.size
+        val maxOffset = (lineCount - 10).coerceAtLeast(0)
+        lyricsPreviewScrollOffset = (lyricsPreviewScrollOffset + deltaRows).coerceIn(0, maxOffset)
+        renderStageFrame()
+    }
+
+    fun exportSongbookFromSettings(groupBy: SongbookGrouping = SongbookGrouping.ALPHABETICAL): SongbookExporter.ExportResult? {
+        val songs = repository.getAllSongs()
+        val res = SongbookExporter.exportSongbook(songs, SongbookExporter.getDefaultExportDirectory(), groupBy)
+        val out = res.getOrNull()
+        if (out != null) {
+            midiPlayer.showHudMessage("SONGBOOK EXPORTED (${out.totalSongCount}): ${out.htmlFile.name}")
+        } else {
+            midiPlayer.showHudMessage("SONGBOOK EXPORT FAILED")
+        }
+        renderStageFrame()
+        return out
+    }
 
     // Wireless Smartphone QR Remote Dialog State (Matches APK KaraokeQrRemoteDialog)
     var isQrModalOpen = false
@@ -266,8 +338,10 @@ class DesktopStageWindow(
 
     // BGV Video Management
     private var currentBgvPlayer: MediaPlayer? = null
-    private var bgvVideos: List<File> = emptyList()
-    private var activeBgvIndex = 0
+    var bgvVideos: List<File> = emptyList()
+        private set
+    var activeBgvIndex = 0
+        private set
     var hasActiveVideo = false
         private set
     private var lastObservedSongNumber = -1
@@ -703,6 +777,15 @@ class DesktopStageWindow(
         // Apply persistent audio, volume, reverb, guide, and coin mode settings to player
         midiPlayer.applyStageSettings(stageSettings)
 
+        // Wire external .lrc lyrics directory resolver & play count/history tracker
+        midiPlayer.onResolveLyricsDirs = { repository.findLyricsDirectories() }
+        midiPlayer.onSongStarted = { song ->
+            repository.recordSongPlayed(song.songNumber)
+            if (isDrawerOpen && drawerTab == 1 && searchFilterMode == "RECENT") {
+                SwingUtilities.invokeLater { updateSearch() }
+            }
+        }
+
         // Register end-of-song queue auto-advance callback
         midiPlayer.onSongFinished = songFinishedCallback
 
@@ -957,8 +1040,10 @@ class DesktopStageWindow(
 
             target.addMouseWheelListener { e ->
                 lastUserInteractionTime = System.currentTimeMillis()
-                if (isDrawerOpen) {
-                    val rot = e.wheelRotation
+                val rot = e.wheelRotation
+                if (isLyricsPreviewModalOpen) {
+                    scrollLyricsPreview(rot * 2)
+                } else if (isDrawerOpen) {
                     when (drawerTab) {
                         1 -> scrollSearch(rot * 2)
                         2 -> scrollQueue(rot)
@@ -1050,7 +1135,9 @@ class DesktopStageWindow(
                         stageCanvas.repaint()
                     }
                     e.keyCode == KeyEvent.VK_ESCAPE -> {
-                        if (rouletteController.isOpen) {
+                        if (isLyricsPreviewModalOpen) {
+                            closeLyricsPreviewModal()
+                        } else if (rouletteController.isOpen) {
                             rouletteController.close()
                             renderStageFrame()
                         } else if (isQrModalOpen) {
@@ -1161,11 +1248,14 @@ class DesktopStageWindow(
     }
 
     private fun updateSearch() {
-        searchResults = if (searchQuery.isBlank()) {
-            repository.searchSongs("", limit = 200)
-        } else {
-            repository.searchSongs(searchQuery, limit = 200)
-        }
+        searchResults = repository.getCatalogPage(
+            query = searchQuery,
+            letter = searchLetter,
+            category = searchCategory,
+            filterMode = searchFilterMode,
+            page = 0,
+            limit = 300
+        )
         val maxOffset = (searchResults.size - 7).coerceAtLeast(0)
         searchScrollOffset = searchScrollOffset.coerceIn(0, maxOffset)
         renderStageFrame()
@@ -1189,7 +1279,7 @@ class DesktopStageWindow(
         }
     }
 
-    private fun handleCanvasClick(x: Int, y: Int) {
+    internal fun handleCanvasClick(x: Int, y: Int) {
         lastUserInteractionTime = System.currentTimeMillis()
         stageCanvas.requestFocusInWindow()
 
@@ -1297,6 +1387,29 @@ class DesktopStageWindow(
             return
         }
 
+        // 0c. If Full Lyrics Preview Dialog is Open
+        if (isLyricsPreviewModalOpen) {
+            if (lyricsPreviewCloseBounds?.contains(x, y) == true) {
+                closeLyricsPreviewModal()
+                return
+            }
+            val lineHit = lyricsPreviewLineBounds.firstOrNull { (rect, _) -> rect.contains(x, y) }
+            if (lineHit != null) {
+                val targetMs = lineHit.second.coerceAtLeast(0L)
+                midiPlayer.seek(targetMs)
+                val secs = (targetMs / 1000L).toInt()
+                midiPlayer.showHudMessage(String.format("SEEKED TO %02d:%02d", secs / 60, secs % 60))
+                renderStageFrame()
+                return
+            }
+            val mb = lyricsPreviewModalBounds
+            if (mb != null && !mb.contains(x, y)) {
+                closeLyricsPreviewModal()
+                return
+            }
+            return
+        }
+
         val drawerW = 400
 
         // 1. Check Drawer Edge Collapse Tab (<) - only active when drawer is open
@@ -1330,6 +1443,12 @@ class DesktopStageWindow(
         if (rouletteCircleBounds.contains(x, y)) {
             if (rouletteController.isOpen) rouletteController.close() else rouletteController.open()
             renderStageFrame()
+            return
+        }
+
+        // 2b. Clicking the Now Playing Pill opens the Full Lyrics Preview & Seek modal
+        if (!isDrawerOpen && nowPlayingPillBounds?.contains(x, y) == true && midiPlayer.playbackState.value.isPlaying) {
+            openLyricsPreviewModal()
             return
         }
 
@@ -1556,11 +1675,11 @@ class DesktopStageWindow(
         }
     }
 
-    private fun handleSearchClick(x: Int, y: Int) {
+    internal fun handleSearchClick(x: Int, y: Int) {
         // 1. Search Bar at Y ~ 58..92
         if (y in 58..92) {
             stageCanvas.requestFocusInWindow()
-            // Click [ ✕ ] Clear Button inside search bar
+            // Click [ X ] Clear Button inside search bar
             if (x in 345..380 && searchQuery.isNotEmpty()) {
                 searchQuery = ""
                 searchScrollOffset = 0
@@ -1569,27 +1688,129 @@ class DesktopStageWindow(
             return
         }
 
-        // 2. Pagination Controls at Y ~ 96..124: [ ▲ ] and [ ▼ ] (8 items per page)
-        if (y in 96..124) {
+        // 2. Quick Filter & Category Chips at Y ~ 96..118 (8 chips: ALL, FAV, REC, POP, OPM, ROCK, DUET, BLLD)
+        if (y in 96..118) {
+            for (i in 0 until 8) {
+                val cx1 = 18 + (i * 46)
+                val cx2 = cx1 + 43
+                if (x in cx1..cx2) {
+                    when (i) {
+                        0 -> {
+                            searchFilterMode = "ALL"
+                            searchCategory = ""
+                        }
+                        1 -> {
+                            searchFilterMode = if (searchFilterMode == "FAVORITES") "ALL" else "FAVORITES"
+                        }
+                        2 -> {
+                            searchFilterMode = if (searchFilterMode == "RECENT") "ALL" else "RECENT"
+                        }
+                        3 -> {
+                            searchCategory = if (searchCategory == "popular") "" else "popular"
+                        }
+                        4 -> {
+                            searchCategory = if (searchCategory == "opm") "" else "opm"
+                        }
+                        5 -> {
+                            searchCategory = if (searchCategory == "rock90s") "" else "rock90s"
+                        }
+                        6 -> {
+                            searchCategory = if (searchCategory == "duet") "" else "duet"
+                        }
+                        7 -> {
+                            searchCategory = if (searchCategory == "hugot") "" else "hugot"
+                        }
+                    }
+                    searchScrollOffset = 0
+                    updateSearch()
+                    return
+                }
+            }
+        }
+
+        // 3. A-Z + # Letter Paging Strip at Y ~ 122..158
+        if (y in 122..158) {
+            val row1Letters = listOf("ALL", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M")
+            val row2Letters = listOf("N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "#")
+            val targetRow = if (y <= 139) row1Letters else row2Letters
+            for (col in targetRow.indices) {
+                val lx1 = 18 + (col * 26)
+                val lx2 = lx1 + 24
+                if (x in lx1..lx2) {
+                    searchLetter = targetRow[col]
+                    searchScrollOffset = 0
+                    updateSearch()
+                    return
+                }
+            }
+        }
+
+        // 4. Pagination Controls at Y ~ 162..186: [ Up ] and [ Down ] (7 items per page)
+        if (y in 162..186) {
             if (x in 280..325) {
-                scrollSearch(-8)
+                scrollSearch(-7)
                 return
             } else if (x in 335..380) {
-                scrollSearch(8)
+                scrollSearch(7)
                 return
             }
         }
 
-        // 3. Song item rows at Y ~ 126 onwards (8 items visible per page)
-        val startY = 126
-        val rowH = 46
-        val visibleResults = searchResults.drop(searchScrollOffset).take(8)
+        // 5. Song item rows at Y ~ 190 onwards (7 items visible per page)
+        val startY = 190
+        val rowH = 48
+        val visibleResults = searchResults.drop(searchScrollOffset).take(7)
         for (i in visibleResults.indices) {
             val ry = startY + (i * rowH)
             if (y in ry..(ry + rowH - 4)) {
                 val song = visibleResults[i]
-                // +RSV Button: x in 250..312
-                if (x in 250..312) {
+                // Favorite Star Toggle: x in 20..44
+                if (x in 20..44) {
+                    val nowFav = repository.toggleFavorite(song.songNumber)
+                    midiPlayer.showHudMessage(
+                        if (nowFav) "FAVORITED: ${song.title}" else "UNFAVORITED: ${song.title}"
+                    )
+                    if (searchFilterMode == "FAVORITES") {
+                        updateSearch()
+                    } else {
+                        renderStageFrame()
+                    }
+                    return
+                }
+                // EDT (Edit Title/Artist Metadata): x in 212..246
+                if (x in 212..246) {
+                    val newTitle = promptTextSetting(
+                        title = "Edit Song Title (#${song.songNumber})",
+                        message = "Enter custom song title:",
+                        initialValue = song.title,
+                        isPassword = false
+                    )
+                    if (newTitle != null && newTitle.isNotBlank()) {
+                        val newArtist = promptTextSetting(
+                            title = "Edit Song Artist (#${song.songNumber})",
+                            message = "Enter custom artist name:",
+                            initialValue = song.artist,
+                            isPassword = false
+                        ) ?: song.artist
+                        repository.updateSongMetadata(
+                            songNumber = song.songNumber,
+                            customTitle = newTitle.trim(),
+                            customArtist = newArtist.trim().ifBlank { song.artist }
+                        )
+                        midiPlayer.showHudMessage("UPDATED #${song.songNumber}")
+                        updateSearch()
+                    }
+                    return
+                }
+                // HID (Hide Song from Library): x in 248..280
+                if (x in 248..280) {
+                    repository.setHidden(song.songNumber, true)
+                    midiPlayer.showHudMessage("HIDDEN: ${song.title}")
+                    updateSearch()
+                    return
+                }
+                // +RSV Button: x in 284..332
+                if (x in 284..332) {
                     if (midiPlayer.consumeCreditIfRequired()) {
                         server?.reservationQueue?.add(
                             com.example.midikaraokeplayer.desktop.model.QueuedSong(
@@ -1604,8 +1825,8 @@ class DesktopStageWindow(
                     renderStageFrame()
                     return
                 }
-                // ▶ Sing Button: x in 314..382
-                if (x in 314..382) {
+                // Sing Button: x in 336..382
+                if (x in 336..382) {
                     playSongDirect(song)
                     isDrawerOpen = false
                     renderStageFrame()
@@ -1767,6 +1988,58 @@ class DesktopStageWindow(
         }
     }
 
+    internal data class Tab0SettingsLayout(
+        val bgvCardY: Float,
+        val bgvCardH: Float,
+        val bgvAutoRowY: Float,
+        val bgvListStartY: Float,
+        val fontCardY: Float,
+        val fontCardH: Float,
+        val fontListStartY: Float,
+        val toolsCardY: Float,
+        val toolsCardH: Float,
+        val toolsPreviewRowY: Float,
+        val toolsSongbookAzRowY: Float,
+        val toolsSongbookCatRowY: Float,
+        val totalBottom: Int
+    )
+
+    internal fun computeTab0Layout(): Tab0SettingsLayout {
+        val bgvCardY = 646f
+        val bgvAutoRowY = bgvCardY + 34f
+        val bgvListStartY = bgvAutoRowY + 38f
+        val bgvCount = bgvVideos.size.coerceAtLeast(1)
+        val bgvCardH = 34f + 38f + (bgvCount * 36f) + 8f
+
+        val fontCardY = bgvCardY + bgvCardH + 10f
+        val fontListStartY = fontCardY + 34f
+        val fontCount = availableLyricFonts.size.coerceAtLeast(1)
+        val fontCardH = 34f + (fontCount * 36f) + 8f
+
+        val toolsCardY = fontCardY + fontCardH + 10f
+        val toolsPreviewRowY = toolsCardY + 34f
+        val toolsSongbookAzRowY = toolsPreviewRowY + 44f
+        val toolsSongbookCatRowY = toolsSongbookAzRowY + 44f
+        val toolsCardH = 34f + 44f + 44f + 46f
+        val totalBottom = (toolsCardY + toolsCardH + 10f).toInt()
+
+        return Tab0SettingsLayout(
+            bgvCardY = bgvCardY,
+            bgvCardH = bgvCardH,
+            bgvAutoRowY = bgvAutoRowY,
+            bgvListStartY = bgvListStartY,
+            fontCardY = fontCardY,
+            fontCardH = fontCardH,
+            fontListStartY = fontListStartY,
+            toolsCardY = toolsCardY,
+            toolsCardH = toolsCardH,
+            toolsPreviewRowY = toolsPreviewRowY,
+            toolsSongbookAzRowY = toolsSongbookAzRowY,
+            toolsSongbookCatRowY = toolsSongbookCatRowY,
+            totalBottom = totalBottom
+        )
+    }
+
     internal fun handleSettingsClick(x: Int, y: Int) {
         // 1. Category Sub-Nav Chips at Y ~ 56..88: [ Display ] [ Audio ] [ Party ]
         if (y in 56..88) {
@@ -1867,6 +2140,60 @@ class DesktopStageWindow(
                     val nextEnabled = !stageSettings.isCountdownEnabled
                     midiPlayer.setCountdownEnabled(nextEnabled)
                     updateStageSettings { it.copy(isCountdownEnabled = nextEnabled) }
+                    return
+                }
+
+                // Card 3: BGV VIDEO PICKER
+                val t0 = computeTab0Layout()
+                val bgvHeaderY1 = t0.bgvCardY.toInt()
+                val bgvHeaderY2 = (t0.bgvCardY + 30f).toInt()
+                if (cy in bgvHeaderY1..bgvHeaderY2 && x in 300..384) {
+                    refreshBgvVideos(autoLoad = jfxPanel != null)
+                    midiPlayer.showHudMessage("BGV LIST REFRESHED (${bgvVideos.size})")
+                    return
+                }
+                if (cy in t0.bgvAutoRowY.toInt()..(t0.bgvAutoRowY + 34f).toInt() && x in 16..384) {
+                    updateStageSettings { it.copy(selectedBgvName = "") }
+                    midiPlayer.showHudMessage("BGV: AUTO-CYCLE ON SONG")
+                    return
+                }
+                for (i in bgvVideos.indices) {
+                    val ry = (t0.bgvListStartY + i * 36f).toInt()
+                    if (cy in ry..(ry + 32) && x in 16..384) {
+                        selectBgvVideo(i)
+                        return
+                    }
+                }
+
+                // Card 4: LYRIC FONT SELECTOR
+                val fontHeaderY1 = t0.fontCardY.toInt()
+                val fontHeaderY2 = (t0.fontCardY + 30f).toInt()
+                if (cy in fontHeaderY1..fontHeaderY2 && x in 300..384) {
+                    val scanned = refreshLyricFonts()
+                    midiPlayer.showHudMessage("LYRIC FONTS SCANNED (${scanned.size})")
+                    return
+                }
+                for (i in availableLyricFonts.indices) {
+                    val ry = (t0.fontListStartY + i * 36f).toInt()
+                    if (cy in ry..(ry + 32) && x in 16..384) {
+                        selectLyricFont(availableLyricFonts[i])
+                        return
+                    }
+                }
+
+                // Card 5: STAGE TOOLS & SONGBOOK
+                if (cy in t0.toolsPreviewRowY.toInt()..(t0.toolsPreviewRowY + 38f).toInt() && isAction) {
+                    openLyricsPreviewModal()
+                    isDrawerOpen = false
+                    renderStageFrame()
+                    return
+                }
+                if (cy in t0.toolsSongbookAzRowY.toInt()..(t0.toolsSongbookAzRowY + 38f).toInt() && isAction) {
+                    exportSongbookFromSettings(SongbookGrouping.ALPHABETICAL)
+                    return
+                }
+                if (cy in t0.toolsSongbookCatRowY.toInt()..(t0.toolsSongbookCatRowY + 38f).toInt() && isAction) {
+                    exportSongbookFromSettings(SongbookGrouping.CATEGORY)
                     return
                 }
             }
@@ -2104,6 +2431,11 @@ class DesktopStageWindow(
                     promptQueueBattleTrack()
                     return
                 }
+                // Row 13: Export Printable Songbook (Y ~ 750..788)
+                if (cy in 750..788 && isAction) {
+                    exportSongbookFromSettings(SongbookGrouping.ALPHABETICAL)
+                    return
+                }
             }
         }
     }
@@ -2217,14 +2549,51 @@ class DesktopStageWindow(
         renderStageFrame()
     }
 
-    fun initBgvPlayer() {
-        if (jfxPanel == null) return
-        bgvVideos = repository.findBgvVideos().filter { it.exists() && it.length() > 1000 }
-        if (bgvVideos.isEmpty()) return
-
-        Platform.runLater {
-            loadVideoAtIndex(0)
+    fun refreshBgvVideos(autoLoad: Boolean = false): List<File> {
+        val found = repository.findBgvVideos().filter { it.exists() }
+        bgvVideos = found
+        if (found.isNotEmpty()) {
+            val savedName = stageSettings.selectedBgvName.trim()
+            val matchedIdx = if (savedName.isNotBlank()) {
+                found.indexOfFirst { it.name.equals(savedName, ignoreCase = true) }
+            } else -1
+            activeBgvIndex = if (matchedIdx >= 0) matchedIdx else activeBgvIndex.coerceIn(0, found.lastIndex)
+            repository.activeBgvIndex = activeBgvIndex
+            if (autoLoad && jfxPanel != null) {
+                val playable = found[activeBgvIndex]
+                if (playable.length() > 1000) {
+                    Platform.runLater { loadVideoAtIndex(activeBgvIndex) }
+                }
+            }
+        } else {
+            activeBgvIndex = 0
         }
+        renderStageFrame()
+        return found
+    }
+
+    fun selectBgvVideo(index: Int): String {
+        if (bgvVideos.isEmpty()) {
+            refreshBgvVideos(autoLoad = false)
+        }
+        if (bgvVideos.isEmpty()) return "None"
+        val safeIdx = index.coerceIn(0, bgvVideos.lastIndex)
+        val file = bgvVideos[safeIdx]
+        activeBgvIndex = safeIdx
+        repository.activeBgvIndex = safeIdx
+        updateStageSettings { it.copy(selectedBgvName = file.name) }
+        if (jfxPanel != null && file.length() > 1000) {
+            Platform.runLater {
+                loadVideoAtIndex(safeIdx)
+            }
+        }
+        val cleanName = file.nameWithoutExtension.replace(".BGV", "")
+        midiPlayer.showHudMessage("BGV SELECTED: $cleanName")
+        return cleanName
+    }
+
+    fun initBgvPlayer() {
+        refreshBgvVideos(autoLoad = jfxPanel != null)
     }
 
     private fun loadVideoAtIndex(index: Int) {
@@ -2234,6 +2603,10 @@ class DesktopStageWindow(
         }
         activeBgvIndex = (index % bgvVideos.size).coerceAtLeast(0)
         val file = bgvVideos[activeBgvIndex]
+        if (!file.exists() || file.length() <= 1000) {
+            hasActiveVideo = false
+            return
+        }
         repository.activeBgvIndex = activeBgvIndex
 
         lastBgvLoadTime = System.currentTimeMillis()
@@ -2297,8 +2670,12 @@ class DesktopStageWindow(
     fun nextBgvVideo(): String {
         if (bgvVideos.isEmpty()) return "None"
         val nextIdx = (activeBgvIndex + 1) % bgvVideos.size
-        Platform.runLater {
-            loadVideoAtIndex(nextIdx)
+        activeBgvIndex = nextIdx
+        repository.activeBgvIndex = nextIdx
+        if (jfxPanel != null) {
+            Platform.runLater {
+                loadVideoAtIndex(nextIdx)
+            }
         }
         return bgvVideos[nextIdx].nameWithoutExtension.replace(".BGV", "")
     }
@@ -2314,7 +2691,7 @@ class DesktopStageWindow(
             val currentNum = state.currentSong?.songNumber ?: -1
             if (state.isPlaying && currentNum != lastObservedSongNumber && currentNum != -1) {
                 lastObservedSongNumber = currentNum
-                if (bgvVideos.size > 1) {
+                if (bgvVideos.size > 1 && stageSettings.selectedBgvName.isBlank()) {
                     nextBgvVideo()
                 }
             }
@@ -3338,9 +3715,11 @@ class DesktopStageWindow(
                 countdownRow.isManaged = false
             }
 
-            // Font sizing with bounds protection matching :app (Radio Canada / Segoe UI Bold, ~1.32x spacing)
-            val slot1Text = slot1Line?.text?.takeIf { it.isNotBlank() } ?: if (slot2Line == null) "~ ~ ~" else " "
-            val slot2Text = slot2Line?.text?.takeIf { it.isNotBlank() } ?: " "
+            // Font sizing with bounds protection matching :app (sentence-case formatted + selected LyricFont)
+            val rawSlot1Text = slot1Line?.text?.takeIf { it.isNotBlank() } ?: if (slot2Line == null) "~ ~ ~" else " "
+            val rawSlot2Text = slot2Line?.text?.takeIf { it.isNotBlank() } ?: " "
+            val slot1Text = if (rawSlot1Text == "~ ~ ~" || rawSlot1Text == " ") rawSlot1Text else LyricSentenceCaseFormatter.formatText(rawSlot1Text)
+            val slot2Text = if (rawSlot2Text == "~ ~ ~" || rawSlot2Text == " ") rawSlot2Text else LyricSentenceCaseFormatter.formatText(rawSlot2Text)
 
             val basePx = (h * 0.056).coerceIn(22.0, 46.0)
             var fontPx = (basePx * settings.lyricFontScale.toDouble().coerceIn(0.75, 1.75)).coerceIn(18.0, 74.0)
@@ -3348,7 +3727,7 @@ class DesktopStageWindow(
             val maxLyricsH = (h * 0.30).coerceAtLeast(110.0)
             val probeText = FxText()
             while (fontPx > 18.0) {
-                val fxFont = FxFont.font("Segoe UI", FxFontWeight.BOLD, fontPx)
+                val fxFont = DesktopLyricFontManager.resolveFxFont(settings, fontPx, FxFontWeight.BOLD)
                 probeText.font = fxFont
                 probeText.text = slot1Text
                 val w1 = probeText.layoutBounds.width
@@ -3369,7 +3748,7 @@ class DesktopStageWindow(
                 lyricsVBox.padding = Insets.EMPTY
                 lyricsVBox.style = "-fx-background-color: transparent;"
             }
-            val fxFont = FxFont.font("Segoe UI", FxFontWeight.BOLD, fontPx)
+            val fxFont = DesktopLyricFontManager.resolveFxFont(settings, fontPx, FxFontWeight.BOLD)
 
             renderLyricSlot(
                 slot = slot1,
@@ -3617,6 +3996,11 @@ class DesktopStageWindow(
             if (rouletteController.isOpen) {
                 rouletteRenderer.draw(g2, w, h, rouletteController, state.isPlaying)
             }
+
+            // 14. FULL LYRICS PREVIEW & CLICK-TO-SEEK MODAL
+            if (isLyricsPreviewModalOpen) {
+                drawLyricsPreviewDialog(g2, w, h, state)
+            }
         }
 
         private fun drawDrawerToggleTab(g2: Graphics2D, w: Int, h: Int) {
@@ -3823,7 +4207,7 @@ class DesktopStageWindow(
                 DesktopIcons.drawRouletteWheelIcon(g2, cx, cy, 22f, tint)
             }
 
-            // Current Playing Song Marquee Pill (If song is active)
+            // Current Playing Song Marquee Pill (If song is active — click to open Full Lyrics Preview)
             if (state.isPlaying) {
                 val song = state.currentSong
                 val title = song?.title ?: "BOS-SING ARCADIA KARAOKE"
@@ -3835,13 +4219,14 @@ class DesktopStageWindow(
                 val maxAllowedW = (topRightLeftEdge - 12f - pillX).coerceAtLeast(160f)
                 val pillW = maxAllowedW.coerceAtMost(480f)
                 val pillH = 46f
+                nowPlayingPillBounds = Rectangle(pillX.toInt(), pillY.toInt(), pillW.toInt(), pillH.toInt())
 
                 // 3D Glass Pill Container
                 g2.color = Color(0, 0, 0, 100)
                 g2.fill(RoundRectangle2D.Float(pillX, pillY + 2f, pillW, pillH, 22f, 22f))
                 g2.paint = GradientPaint(pillX, pillY, Color(0x1F, 0x2A, 0x40, 220), pillX, pillY + pillH, Color(0x0D, 0x14, 0x24, 240))
                 g2.fill(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
-                g2.color = Color(0x00, 0xBF, 0xFF)
+                g2.color = if (isLyricsPreviewModalOpen) Color(0xFF, 0xE6, 0x00) else Color(0x00, 0xBF, 0xFF)
                 g2.stroke = BasicStroke(1.8f)
                 g2.draw(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
 
@@ -3854,6 +4239,8 @@ class DesktopStageWindow(
                 val fullTitle = "$title - $artist"
                 val clipped = if (g2.fontMetrics.stringWidth(fullTitle) > pillW - numW - 28) fullTitle.take(30) + "..." else fullTitle
                 g2.drawString(clipped, pillX + 16 + numW, pillY + 29)
+            } else {
+                nowPlayingPillBounds = null
             }
         }
 
@@ -4211,6 +4598,104 @@ class DesktopStageWindow(
 
                     ry += rowH
                 }
+            }
+        }
+
+        private fun drawLyricsPreviewDialog(g2: Graphics2D, w: Int, h: Int, state: DesktopMidiPlayer.State) {
+            val cardW = (w * 0.62f).coerceIn(460f, 680f)
+            val cardH = (h * 0.78f).coerceIn(380f, 580f)
+            val cardX = (w - cardW) / 2f
+            val cardY = (h - cardH) / 2f
+            lyricsPreviewModalBounds = Rectangle(cardX.toInt(), cardY.toInt(), cardW.toInt(), cardH.toInt())
+            lyricsPreviewLineBounds.clear()
+
+            // Dark backdrop scrim
+            g2.color = Color(0, 0, 0, 185)
+            g2.fillRect(0, 0, w, h)
+
+            // Rounded Neon Console Dialog
+            g2.color = Color(10, 15, 28, 252)
+            g2.fill(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 22f, 22f))
+            g2.color = Color(0x00, 0xF5, 0xFF)
+            g2.stroke = BasicStroke(2.2f)
+            g2.draw(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 22f, 22f))
+
+            // Header Title + Source Badge
+            val song = state.currentSong
+            val headerTitle = if (song != null) "LYRICS PREVIEW: ${song.title.take(28)}" else "FULL LYRICS PREVIEW"
+            g2.font = Font("Segoe UI", Font.BOLD, 17)
+            drawOutlinedText(g2, headerTitle, (cardX + 22f).toInt(), (cardY + 32f).toInt(), Color(0x00, 0xF5, 0xFF), Color.BLACK)
+
+            val sourceTag = when (state.lyricsData.source) {
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricsSource.EXTERNAL_LRC -> "SOURCE: EXTERNAL .LRC | CLICK A LINE TO SEEK"
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricsSource.EMBEDDED_MIDI -> "SOURCE: EMBEDDED MIDI | CLICK A LINE TO SEEK"
+                else -> "CLICK A LINE TO SEEK | ESC OR X TO CLOSE"
+            }
+            g2.font = Font("Segoe UI", Font.BOLD, 10)
+            g2.color = Color(0x00, 0xF5, 0xA0)
+            g2.drawString(sourceTag, cardX + 22f, cardY + 50f)
+
+            // Close Button
+            val closeX = cardX + cardW - 38f
+            val closeY = cardY + 14f
+            lyricsPreviewCloseBounds = Rectangle(closeX.toInt(), closeY.toInt(), 24, 24)
+            draw3DCircleButton(g2, closeX, closeY, 24f, Color(0xEF, 0x53, 0x50), Color(0xC6, 0x28, 0x28), Color(0xFF, 0x8A, 0x80)) { cx, cy ->
+                DesktopIcons.drawCloseIcon(g2, cx, cy, 6f, Color.WHITE)
+            }
+
+            val lines = state.lyricsData.lines
+            val listTop = cardY + 62f
+            val listH = cardH - 80f
+            if (lines.isEmpty()) {
+                g2.font = Font("Segoe UI", Font.BOLD, 14)
+                g2.color = Color(150, 168, 195)
+                val emptyMsg = "No timed lyrics loaded for this track yet."
+                val ew = g2.fontMetrics.stringWidth(emptyMsg)
+                g2.drawString(emptyMsg, cardX + (cardW - ew) / 2f, cardY + cardH / 2f)
+                return
+            }
+
+            val livePosMs = if (state.isPlaying) {
+                DesktopAudioEngine.getPlaybackPositionMs(state.currentPositionMs)
+            } else {
+                state.currentPositionMs
+            }
+            val activeLine = state.lyricsData.getActiveAndNextLines(livePosMs).first
+
+            val rowH = 38f
+            val maxVisible = (listH / rowH).toInt().coerceAtLeast(1)
+            val maxScroll = (lines.size - maxVisible).coerceAtLeast(0)
+            lyricsPreviewScrollOffset = lyricsPreviewScrollOffset.coerceIn(0, maxScroll)
+
+            val visible = lines.drop(lyricsPreviewScrollOffset).take(maxVisible)
+            for (i in visible.indices) {
+                val line = visible[i]
+                val ry = listTop + (i * rowH)
+                val rx = cardX + 16f
+                val rw = cardW - 32f
+                val rh = rowH - 5f
+                val isCurrent = (activeLine != null && line.timestampMs == activeLine.timestampMs && line.text == activeLine.text)
+
+                g2.color = if (isCurrent) Color(0x00, 0x60, 0x64, 220) else Color(18, 26, 44, 225)
+                g2.fill(RoundRectangle2D.Float(rx, ry, rw, rh, 8f, 8f))
+                g2.color = if (isCurrent) Color(0x00, 0xF5, 0xFF) else Color(40, 56, 82)
+                g2.stroke = BasicStroke(if (isCurrent) 1.6f else 1f)
+                g2.draw(RoundRectangle2D.Float(rx, ry, rw, rh, 8f, 8f))
+
+                val secs = (line.timestampMs / 1000L).toInt().coerceAtLeast(0)
+                val tsLabel = String.format("%02d:%02d", secs / 60, secs % 60)
+                g2.font = Font("Courier New", Font.BOLD, 12)
+                g2.color = if (isCurrent) Color(0xFF, 0xE6, 0x00) else Color(0x00, 0xF5, 0xA0)
+                g2.drawString(tsLabel, rx + 12f, ry + 21f)
+
+                val formattedText = LyricSentenceCaseFormatter.formatText(line.text).ifBlank { "~ ~ ~" }
+                g2.font = Font("Segoe UI", if (isCurrent) Font.BOLD else Font.PLAIN, 13)
+                g2.color = if (isCurrent) Color.WHITE else Color(210, 224, 242)
+                val maxChars = ((rw - 92f) / 7.5f).toInt().coerceAtLeast(24)
+                val clipped = if (formattedText.length > maxChars) formattedText.take(maxChars - 3) + "..." else formattedText
+                g2.drawString(clipped, rx + 68f, ry + 21f)
+
+                lyricsPreviewLineBounds.add(Rectangle(rx.toInt(), ry.toInt(), rw.toInt(), rh.toInt()) to line.timestampMs)
             }
         }
 
@@ -4605,8 +5090,8 @@ class DesktopStageWindow(
             val topTextRaw = if (isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "~ ~ ~"
             val botTextRaw = if (!isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "~ ~ ~"
 
-            val topText = if (topTextRaw.isBlank()) "~ ~ ~" else topTextRaw
-            val botText = if (botTextRaw.isBlank()) "~ ~ ~" else botTextRaw
+            val topText = if (topTextRaw.isBlank() || topTextRaw == "~ ~ ~") "~ ~ ~" else LyricSentenceCaseFormatter.formatText(topTextRaw)
+            val botText = if (botTextRaw.isBlank() || botTextRaw == "~ ~ ~") "~ ~ ~" else LyricSentenceCaseFormatter.formatText(botTextRaw)
 
             val baseSize = (h * 0.055f).coerceIn(20f, 44f)
             val desiredSize = (baseSize * stageSettings.lyricFontScale).coerceIn(18f, 62f)
@@ -4614,12 +5099,12 @@ class DesktopStageWindow(
             // Dynamic Font Bounds Protection to prevent overlapping or clipping
             val maxSpaceH = (h * 0.28f).toInt()
             val maxLineWidth = (w - 90f).coerceAtLeast(300f)
-            var font = Font("Segoe UI", Font.BOLD, desiredSize.toInt())
+            var font = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, desiredSize)
             g2.font = font
             var fm = g2.fontMetrics
 
             while ((fm.stringWidth(topText) > maxLineWidth || fm.stringWidth(botText) > maxLineWidth || fm.height * 2 + 28 > maxSpaceH) && font.size > 16) {
-                font = Font("Segoe UI", Font.BOLD, font.size - 2)
+                font = font.deriveFont(Font.BOLD, (font.size - 2).toFloat())
                 g2.font = font
                 fm = g2.fontMetrics
             }
@@ -5436,21 +5921,73 @@ class DesktopStageWindow(
                 }
             }
 
-            // 2. Status & Paging Control Bar at y = 98f (8 items per page)
+            // 2. Quick Filter & Category Chips at Y = 96..118
+            val chipSpecs = listOf(
+                Triple("ALL", searchFilterMode == "ALL" && searchCategory.isEmpty(), Color(0x00, 0xF5, 0xFF)),
+                Triple("FAV", searchFilterMode == "FAVORITES", Color(0xFF, 0xD7, 0x00)),
+                Triple("REC", searchFilterMode == "RECENT", Color(0x00, 0xF5, 0xA0)),
+                Triple("POP", searchCategory == "popular", Color(0x00, 0xBF, 0xFF)),
+                Triple("OPM", searchCategory == "opm", Color(0xFF, 0x91, 0x00)),
+                Triple("ROCK", searchCategory == "rock90s", Color(0xFF, 0x52, 0x52)),
+                Triple("DUET", searchCategory == "duet", Color(0xE0, 0x40, 0xFB)),
+                Triple("BLLD", searchCategory == "hugot", Color(0x64, 0xB5, 0xF6))
+            )
+            for (i in chipSpecs.indices) {
+                val (label, isActive, accent) = chipSpecs[i]
+                val cx = dx + 18f + (i * 46f)
+                draw3DButton(
+                    g2, text = label, x = cx, y = 96f, w = 43f, h = 22f,
+                    topColor = if (isActive) Color(accent.red / 3, accent.green / 3, accent.blue / 3) else Color(0x1E, 0x28, 0x3D),
+                    bottomColor = Color(0x10, 0x16, 0x24),
+                    rimColor = if (isActive) accent else Color(0x32, 0x44, 0x62),
+                    textColor = if (isActive) accent else Color(175, 190, 210),
+                    fontSize = 9, isPressed = isActive, cornerRadius = 5f
+                )
+            }
+
+            // 3. A-Z + # Letter Paging Strip at Y = 122..158 (2 rows x 14 buttons)
+            val row1Letters = listOf("ALL", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M")
+            val row2Letters = listOf("N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "#")
+            for (col in row1Letters.indices) {
+                val lt = row1Letters[col]
+                val sel = searchLetter == lt
+                draw3DButton(
+                    g2, text = lt, x = dx + 18f + (col * 26f), y = 122f, w = 24f, h = 17f,
+                    topColor = if (sel) Color(0x00, 0x60, 0x64) else Color(0x1A, 0x23, 0x36),
+                    bottomColor = Color(0x0E, 0x14, 0x20),
+                    rimColor = if (sel) Color(0x00, 0xF5, 0xFF) else Color(0x2B, 0x3B, 0x56),
+                    textColor = if (sel) Color(0x00, 0xF5, 0xFF) else Color(165, 180, 200),
+                    fontSize = 8, isPressed = sel, cornerRadius = 4f
+                )
+            }
+            for (col in row2Letters.indices) {
+                val lt = row2Letters[col]
+                val sel = searchLetter == lt
+                draw3DButton(
+                    g2, text = lt, x = dx + 18f + (col * 26f), y = 141f, w = 24f, h = 17f,
+                    topColor = if (sel) Color(0x00, 0x60, 0x64) else Color(0x1A, 0x23, 0x36),
+                    bottomColor = Color(0x0E, 0x14, 0x20),
+                    rimColor = if (sel) Color(0x00, 0xF5, 0xFF) else Color(0x2B, 0x3B, 0x56),
+                    textColor = if (sel) Color(0x00, 0xF5, 0xFF) else Color(165, 180, 200),
+                    fontSize = 8, isPressed = sel, cornerRadius = 4f
+                )
+            }
+
+            // 4. Status & Paging Control Bar at y = 162f (7 items per page)
             val totalCount = searchResults.size
             val startIdx = if (totalCount == 0) 0 else searchScrollOffset + 1
-            val endIdx = (searchScrollOffset + 8).coerceAtMost(totalCount)
+            val endIdx = (searchScrollOffset + 7).coerceAtMost(totalCount)
             val counterText = if (totalCount == 0) "NO MATCHES FOUND" else "SONGS: $startIdx-$endIdx OF $totalCount"
 
             g2.font = Font("Segoe UI", Font.BOLD, 11)
             g2.color = Color(0xFF, 0xE6, 0x00)
-            g2.drawString(counterText, dx + 22, 114f)
+            g2.drawString(counterText, dx + 22, 178f)
 
             // Paging Buttons [ Up ] and [ Down ]
             val canScrollUp = searchScrollOffset > 0
-            val canScrollDown = searchScrollOffset + 8 < totalCount
+            val canScrollDown = searchScrollOffset + 7 < totalCount
             draw3DButton(
-                g2, text = "", x = dx + 280, y = 98f, w = 45f, h = 24f,
+                g2, text = "", x = dx + 280, y = 162f, w = 45f, h = 24f,
                 topColor = if (canScrollUp) Color(0x28, 0x38, 0x54) else Color(0x18, 0x20, 0x2E),
                 bottomColor = if (canScrollUp) Color(0x14, 0x1E, 0x30) else Color(0x0E, 0x14, 0x20),
                 rimColor = if (canScrollUp) Color(0x00, 0xF5, 0xFF) else Color(0x26, 0x33, 0x48),
@@ -5461,7 +5998,7 @@ class DesktopStageWindow(
                 DesktopIcons.drawArrowUpIcon(g2, ix + sz / 2f, iy + sz / 2f, sz, clr)
             }
             draw3DButton(
-                g2, text = "", x = dx + 335, y = 98f, w = 45f, h = 24f,
+                g2, text = "", x = dx + 335, y = 162f, w = 45f, h = 24f,
                 topColor = if (canScrollDown) Color(0x28, 0x38, 0x54) else Color(0x18, 0x20, 0x2E),
                 bottomColor = if (canScrollDown) Color(0x14, 0x1E, 0x30) else Color(0x0E, 0x14, 0x20),
                 rimColor = if (canScrollDown) Color(0x00, 0xF5, 0xFF) else Color(0x26, 0x33, 0x48),
@@ -5472,50 +6009,70 @@ class DesktopStageWindow(
                 DesktopIcons.drawArrowDownIcon(g2, ix + sz / 2f, iy + sz / 2f, sz, clr)
             }
 
-            // 3. Results List with 3D Row Cards (8 items visible per page)
-            val startY = 126
-            val rowH = 46
-            val visibleResults = searchResults.drop(searchScrollOffset).take(8)
+            // 5. Results List with 3D Row Cards (7 items visible per page)
+            val startY = 190
+            val rowH = 48
+            val visibleResults = searchResults.drop(searchScrollOffset).take(7)
             for (i in visibleResults.indices) {
                 val ry = startY + (i * rowH)
                 val s = visibleResults[i]
+                val isFav = repository.isFavorite(s.songNumber)
 
                 g2.color = Color(0, 0, 0, 80)
-                g2.fill(RoundRectangle2D.Float(dx + 18, ry.toFloat() + 2f, 364f, 42f, 8f, 8f))
-                g2.paint = GradientPaint(dx + 18, ry.toFloat(), Color(0x1F, 0x2A, 0x40), dx + 18, (ry + 42).toFloat(), Color(0x11, 0x18, 0x28))
-                g2.fill(RoundRectangle2D.Float(dx + 18, ry.toFloat(), 364f, 42f, 8f, 8f))
+                g2.fill(RoundRectangle2D.Float(dx + 18, ry.toFloat() + 2f, 364f, 44f, 8f, 8f))
+                g2.paint = GradientPaint(dx + 18, ry.toFloat(), Color(0x1F, 0x2A, 0x40), dx + 18, (ry + 44).toFloat(), Color(0x11, 0x18, 0x28))
+                g2.fill(RoundRectangle2D.Float(dx + 18, ry.toFloat(), 364f, 44f, 8f, 8f))
                 g2.color = Color(40, 55, 80)
                 g2.stroke = BasicStroke(1f)
-                g2.draw(RoundRectangle2D.Float(dx + 18, ry.toFloat(), 364f, 42f, 8f, 8f))
+                g2.draw(RoundRectangle2D.Float(dx + 18, ry.toFloat(), 364f, 44f, 8f, 8f))
 
-                g2.font = Font("Courier New", Font.BOLD, 12)
+                // Favorite Star Toggle
+                DesktopIcons.drawStarIcon(
+                    g2, dx + 32f, ry + 22f, 13f,
+                    if (isFav) Color(0xFF, 0xD7, 0x00) else Color(75, 92, 118)
+                )
+
+                g2.font = Font("Courier New", Font.BOLD, 10)
                 g2.color = Color(0x00, 0xF5, 0xA0)
-                g2.drawString("#${String.format("%06d", s.songNumber)}", dx + 26, ry + 18f)
+                g2.drawString("#${String.format("%06d", s.songNumber)}", dx + 46, ry + 16f)
 
-                g2.font = Font("Segoe UI", Font.BOLD, 12)
+                g2.font = Font("Segoe UI", Font.BOLD, 11)
                 g2.color = Color.WHITE
-                g2.drawString(s.title.take(17), dx + 90, ry + 18f)
+                g2.drawString(s.title.take(15), dx + 100, ry + 16f)
 
                 g2.font = Font("Segoe UI", Font.PLAIN, 10)
                 g2.color = Color(160, 175, 195)
-                g2.drawString(s.artist.take(22), dx + 90, ry + 32f)
+                g2.drawString(s.artist.take(18), dx + 46, ry + 32f)
+
+                // EDT Button
+                draw3DButton(
+                    g2, text = "EDT", x = dx + 212f, y = ry + 9f, w = 32f, h = 26f,
+                    topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                    rimColor = Color(0x64, 0xB5, 0xF6), textColor = Color(0x64, 0xB5, 0xF6),
+                    fontSize = 9, cornerRadius = 5f
+                )
+
+                // HID Button
+                draw3DButton(
+                    g2, text = "HID", x = dx + 248f, y = ry + 9f, w = 32f, h = 26f,
+                    topColor = Color(0x42, 0x22, 0x2E), bottomColor = Color(0x26, 0x12, 0x1A),
+                    rimColor = Color(0xFF, 0x8A, 0x80), textColor = Color(0xFF, 0x8A, 0x80),
+                    fontSize = 9, cornerRadius = 5f
+                )
 
                 // 3D +RSV Button
                 draw3DButton(
-                    g2, text = "+RSV", x = dx + 250, y = ry + 7f, w = 58f, h = 28f,
+                    g2, text = "+RSV", x = dx + 284f, y = ry + 9f, w = 48f, h = 26f,
                     topColor = Color(0x2E, 0x8B, 0x57), bottomColor = Color(0x14, 0x52, 0x2A),
-                    rimColor = Color(0x00, 0xF5, 0xA0), fontSize = 11, cornerRadius = 6f
+                    rimColor = Color(0x00, 0xF5, 0xA0), fontSize = 10, cornerRadius = 5f
                 )
 
                 // 3D Sing Button
                 draw3DButton(
-                    g2, text = "Sing", x = dx + 316, y = ry + 7f, w = 62f, h = 28f,
+                    g2, text = "Sing", x = dx + 336f, y = ry + 9f, w = 46f, h = 26f,
                     topColor = Color(0x00, 0xAC, 0xC1), bottomColor = Color(0x00, 0x60, 0x64),
-                    rimColor = Color(0x00, 0xF5, 0xFF), fontSize = 11, cornerRadius = 6f,
-                    iconSize = 9f, iconLeading = true
-                ) { ix, iy, sz, clr ->
-                    DesktopIcons.drawPlayIcon(g2, ix, iy, sz, clr)
-                }
+                    rimColor = Color(0x00, 0xF5, 0xFF), fontSize = 10, cornerRadius = 5f
+                )
             }
         }
 
@@ -5698,10 +6255,11 @@ class DesktopStageWindow(
 
             val viewTop = 94
             val viewH = (dh - viewTop - 12f).toInt().coerceAtLeast(180)
+            val t0Layout = computeTab0Layout()
             val contentTotalBottom = when (catTab) {
-                0 -> 642
+                0 -> t0Layout.totalBottom
                 1 -> 836
-                else -> 762
+                else -> 808
             }
             settingsMaxScroll = (contentTotalBottom - (viewTop + viewH)).coerceAtLeast(0)
             if (settingsScrollOffset > settingsMaxScroll) {
@@ -5798,6 +6356,89 @@ class DesktopStageWindow(
                         val cdLabel = if (stageSettings.isCountdownEnabled) "ON" else "OFF"
                         val cdColor = if (stageSettings.isCountdownEnabled) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
                         draw3DCompactSettingRow(scrollG2, dx, 582f, "Pre-Lyric Countdown", cdLabel, cdColor)
+
+                        // Section Card 3: BGV VIDEO PICKER
+                        drawSettingsSectionCard(
+                            scrollG2, dx + 10f, t0Layout.bgvCardY, 380f, t0Layout.bgvCardH,
+                            "BGV VIDEO PICKER (${bgvVideos.size})", Color(0x00, 0xF5, 0xFF)
+                        ) { ix, iy ->
+                            DesktopIcons.drawFilmIcon(scrollG2, ix, iy, 12f, Color(0x00, 0xF5, 0xFF))
+                        }
+                        draw3DButton(
+                            scrollG2, text = "Refresh", x = dx + 306f, y = t0Layout.bgvCardY + 6f, w = 72f, h = 22f,
+                            topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                            rimColor = Color(0x00, 0xF5, 0xFF), textColor = Color(0x00, 0xF5, 0xFF),
+                            fontSize = 10, cornerRadius = 5f
+                        )
+
+                        val isAutoCycle = stageSettings.selectedBgvName.isBlank()
+                        draw3DActionSettingRow(
+                            scrollG2, dx, t0Layout.bgvAutoRowY,
+                            "Auto-Cycle on Song",
+                            if (isAutoCycle) "ACTIVE" else "USE AUTO >",
+                            if (isAutoCycle) Color(0x00, 0xE6, 0x76) else Color(160, 175, 195)
+                        )
+
+                        if (bgvVideos.isEmpty()) {
+                            scrollG2.font = Font("Segoe UI", Font.PLAIN, 11)
+                            scrollG2.color = Color(145, 160, 185)
+                            scrollG2.drawString("Drop .mp4 videos into Assets/BGV/ folder", dx + 24f, t0Layout.bgvListStartY + 20f)
+                        } else {
+                            for (i in bgvVideos.indices) {
+                                val file = bgvVideos[i]
+                                val ry = t0Layout.bgvListStartY + (i * 36f)
+                                val isSel = if (stageSettings.selectedBgvName.isNotBlank()) {
+                                    file.name.equals(stageSettings.selectedBgvName, ignoreCase = true)
+                                } else {
+                                    i == activeBgvIndex
+                                }
+                                val cleanTitle = file.nameWithoutExtension.replace(".BGV", "").take(22)
+                                draw3DActionSettingRow(
+                                    scrollG2, dx, ry,
+                                    cleanTitle,
+                                    if (isSel) "ACTIVE" else "SELECT",
+                                    if (isSel) Color(0x00, 0xF5, 0xFF) else Color(180, 195, 215)
+                                )
+                            }
+                        }
+
+                        // Section Card 4: LYRIC FONT SELECTOR
+                        drawSettingsSectionCard(
+                            scrollG2, dx + 10f, t0Layout.fontCardY, 380f, t0Layout.fontCardH,
+                            "LYRIC FONT (${availableLyricFonts.size})", Color(0xFF, 0xD7, 0x00)
+                        ) { ix, iy ->
+                            DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0xFF, 0xD7, 0x00))
+                        }
+                        draw3DButton(
+                            scrollG2, text = "Rescan", x = dx + 306f, y = t0Layout.fontCardY + 6f, w = 72f, h = 22f,
+                            topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                            rimColor = Color(0xFF, 0xD7, 0x00), textColor = Color(0xFF, 0xD7, 0x00),
+                            fontSize = 10, cornerRadius = 5f
+                        )
+
+                        for (i in availableLyricFonts.indices) {
+                            val opt = availableLyricFonts[i]
+                            val ry = t0Layout.fontListStartY + (i * 36f)
+                            val isSel = stageSettings.lyricFontId == opt.id
+                            val tag = if (opt.isCustom) "[TTF]" else "[SYS]"
+                            draw3DActionSettingRow(
+                                scrollG2, dx, ry,
+                                "$tag ${opt.displayName.take(20)}",
+                                if (isSel) "ACTIVE" else "USE FONT",
+                                if (isSel) Color(0x00, 0xE6, 0x76) else Color(180, 195, 215)
+                            )
+                        }
+
+                        // Section Card 5: STAGE TOOLS & SONGBOOK
+                        drawSettingsSectionCard(
+                            scrollG2, dx + 10f, t0Layout.toolsCardY, 380f, t0Layout.toolsCardH,
+                            "STAGE TOOLS & SONGBOOK", Color(0x00, 0xF5, 0xA0)
+                        ) { ix, iy ->
+                            DesktopIcons.drawListIcon(scrollG2, ix, iy, 12f, Color(0x00, 0xF5, 0xA0))
+                        }
+                        draw3DActionSettingRow(scrollG2, dx, t0Layout.toolsPreviewRowY, "Full Lyrics Preview", "OPEN LYRICS >", Color(0x00, 0xF5, 0xFF))
+                        draw3DActionSettingRow(scrollG2, dx, t0Layout.toolsSongbookAzRowY, "Songbook (A-Z HTML)", "EXPORT A-Z >", Color(0x00, 0xF5, 0xA0))
+                        draw3DActionSettingRow(scrollG2, dx, t0Layout.toolsSongbookCatRowY, "Songbook (Category)", "EXPORT CAT >", Color(0xFF, 0xD7, 0x00))
                     }
                     1 -> { // AUDIO MIXER, DSP & VOCALS
                         // Section Card 1: AUDIO MIXER & DSP
@@ -5960,7 +6601,7 @@ class DesktopStageWindow(
                         draw3DCompactSettingRow(scrollG2, dx, 352f, "Live Pitch Ribbon", pitchLabel, pitchColor)
 
                         // Section Card 2: PARTY SYSTEM & WEB ADMIN
-                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 344f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
+                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 388f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
                             DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0xFF, 0xE6, 0x00))
                         }
 
@@ -5980,6 +6621,8 @@ class DesktopStageWindow(
                         draw3DActionSettingRow(scrollG2, dx, 662f, "Song Roulette / Wheel", "OPEN WHEEL >", Color(0xE0, 0x40, 0xFB))
 
                         draw3DActionSettingRow(scrollG2, dx, 706f, "Reserve Battle Track", "QUEUE P1 VS P2 >", Color(0xFF, 0x91, 0x00))
+
+                        draw3DActionSettingRow(scrollG2, dx, 750f, "Printable Songbook", "EXPORT HTML >", Color(0x00, 0xF5, 0xA0))
                     }
                 }
             } finally {

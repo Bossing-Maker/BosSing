@@ -1,6 +1,10 @@
 package com.example.midikaraokeplayer.desktop.server
 
+import com.example.midikaraokeplayer.desktop.library.CategoryFilterMatchers
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
+import com.example.midikaraokeplayer.desktop.library.SongbookExporter
+import com.example.midikaraokeplayer.desktop.library.SongbookGrouping
+import com.example.midikaraokeplayer.desktop.lyrics.LyricSentenceCaseFormatter
 import com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopHallOfFameManager
 import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreeting
@@ -370,8 +374,13 @@ class DesktopKaraokeHttpServer(
                 method == "OPTIONS" -> writeResponse(output, "204 No Content", "text/plain", ByteArray(0))
                 path == "/" || path == "/index.html" -> serveRemoteHtml(output)
                 path == "/stage" || path == "/stage.html" -> serveStageHtml(output)
+                path == "/songbook" || path == "/songbook.html" || path == "/api/songbook.html" -> serveSongbook(output, query)
                 path == "/api/status" || path == "/status" -> serveStatus(output)
                 path == "/api/songs" -> serveSongs(output, query)
+                path == "/api/songs/favorite" && method == "POST" -> handleToggleFavorite(output, body)
+                path == "/api/songs/hide" && method == "POST" -> handleSetHidden(output, body)
+                path == "/api/songs/metadata" && method == "POST" -> handleUpdateMetadata(output, body)
+                path == "/api/songbook/export" && method == "POST" -> handleExportSongbook(output, body)
                 path == "/api/lyrics" -> serveLyrics(output)
                 path == "/api/leaderboard" -> serveLeaderboard(output)
                 path == "/api/soundboard/list" -> serveSoundboardList(output)
@@ -458,7 +467,16 @@ class DesktopKaraokeHttpServer(
     /* Songbook & Search */
     .singer-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 8px; padding: 6px 10px; font-size: 0.8rem; }
     .singer-input { background: transparent; border: none; color: var(--accent-green); font-weight: 700; outline: none; flex: 1; font-size: 0.85rem; }
-    .search-box { width: 100%; background: var(--card-bg); border: 1.5px solid var(--accent-blue); border-radius: 10px; padding: 10px 14px; color: #FFF; font-size: 15px; outline: none; margin-bottom: 10px; }
+    .search-box { width: 100%; background: var(--card-bg); border: 1.5px solid var(--accent-blue); border-radius: 10px; padding: 10px 14px; color: #FFF; font-size: 15px; outline: none; margin-bottom: 8px; }
+    .cat-chips-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 6px; scrollbar-width: none; }
+    .cat-chips-row::-webkit-scrollbar { display: none; }
+    .cat-chip { background: #141B2D; border: 1px solid #2A3B5E; color: #CBD5E1; border-radius: 14px; padding: 5px 10px; font-size: 0.72rem; font-weight: 800; white-space: nowrap; cursor: pointer; }
+    .cat-chip.active { background: var(--accent-blue); color: #080B12; border-color: var(--accent-blue); }
+    .alpha-strip { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 6px; scrollbar-width: none; }
+    .alpha-strip::-webkit-scrollbar { display: none; }
+    .alpha-chip { background: #0E1528; border: 1px solid #25334F; color: #9AA8BC; border-radius: 6px; padding: 4px 8px; font-size: 0.72rem; font-weight: 800; white-space: nowrap; cursor: pointer; }
+    .alpha-chip.active { background: var(--accent-gold); color: #080B12; border-color: var(--accent-gold); }
+    .btn-songbook-link { background: rgba(255,215,0,0.14); border: 1px solid rgba(255,215,0,0.55); color: var(--accent-gold); border-radius: 14px; padding: 4px 10px; font-size: 0.72rem; font-weight: 800; text-decoration: none; white-space: nowrap; }
     .song-card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 10px; padding: 9px 12px; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .song-info { flex: 1; min-width: 0; }
     .song-num-pill { display: inline-block; background: #172138; color: var(--accent-green); font-family: "Courier New", monospace; font-size: 0.76rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; margin-right: 6px; }
@@ -648,8 +666,28 @@ class DesktopKaraokeHttpServer(
           <input type="text" class="battle-input" id="battleP2Input" placeholder="Player 2 (Red)" value="Player 2">
         </div>
       </div>
-      <input type="text" class="search-box" id="searchBox" placeholder="Search 47,000+ songs, artists, or #..." oninput="onSearch()">
+      <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+        <input type="text" class="search-box" id="searchBox" style="margin-bottom:0; flex:1;" placeholder="Search 47,000+ songs, artists, or #..." oninput="resetAndSearch()">
+        <a href="/songbook" target="_blank" class="btn-songbook-link">📖 Songbook</a>
+      </div>
+      <div class="cat-chips-row" id="catChipsRow">
+        <button class="cat-chip active" onclick="selectCategoryFilter('ALL', '', this)">ALL</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('FAVORITES', '', this)">❤️ FAVS</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('RECENT', '', this)">🕘 RECENT</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('ALL', 'popular', this)">POPULAR</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('ALL', 'opm', this)">OPM</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('ALL', 'rock90s', this)">ROCK</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('ALL', 'duet', this)">DUETS</button>
+        <button class="cat-chip" onclick="selectCategoryFilter('ALL', 'hugot', this)">BALLADS</button>
+      </div>
+      <div class="alpha-strip" id="alphaStrip">
+        <button class="alpha-chip active" onclick="selectAlphaFilter('ALL', this)">ALL</button>
+        ${(('A'..'Z').map { ch -> """<button class="alpha-chip" onclick="selectAlphaFilter('$ch', this)">$ch</button>""" } + """<button class="alpha-chip" onclick="selectAlphaFilter('#', this)">#</button>""").joinToString("")}
+      </div>
       <div id="songsList"></div>
+      <div id="songsLoadMoreWrap" style="display:none; text-align:center; padding:8px 0 14px 0;">
+        <button class="btn-mini-pill" onclick="loadMoreSongs()">Load More Songs</button>
+      </div>
     </div>
 
     <!-- TAB 2: LIVE QUEUE -->
@@ -1423,19 +1461,60 @@ class DesktopKaraokeHttpServer(
       if (targetId === 'favs') renderFavorites();
     }
 
-    function onSearch() {
+    let activeRemoteFilter = 'ALL';
+    let activeRemoteCategory = '';
+    let activeRemoteLetter = 'ALL';
+    let activeRemotePage = 0;
+    const REMOTE_PAGE_LIMIT = 40;
+
+    function selectCategoryFilter(filterMode, category, btnEl) {
+      activeRemoteFilter = filterMode || 'ALL';
+      activeRemoteCategory = category || '';
+      activeRemotePage = 0;
+      document.querySelectorAll('.cat-chip').forEach(b => b.classList.remove('active'));
+      if (btnEl) btnEl.classList.add('active');
+      onSearch();
+    }
+
+    function selectAlphaFilter(letter, btnEl) {
+      activeRemoteLetter = letter || 'ALL';
+      activeRemotePage = 0;
+      document.querySelectorAll('.alpha-chip').forEach(b => b.classList.remove('active'));
+      if (btnEl) btnEl.classList.add('active');
+      onSearch();
+    }
+
+    function resetAndSearch() {
+      activeRemotePage = 0;
+      onSearch();
+    }
+
+    function loadMoreSongs() {
+      activeRemotePage += 1;
+      onSearch(true);
+    }
+
+    function onSearch(append) {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(async () => {
         const q = document.getElementById('searchBox').value.trim();
-        const res = await fetch('/api/songs?q=' + encodeURIComponent(q) + '&limit=40');
+        const url = '/api/songs?q=' + encodeURIComponent(q) +
+          '&letter=' + encodeURIComponent(activeRemoteLetter) +
+          '&category=' + encodeURIComponent(activeRemoteCategory) +
+          '&filter=' + encodeURIComponent(activeRemoteFilter) +
+          '&page=' + activeRemotePage +
+          '&limit=' + REMOTE_PAGE_LIMIT;
+        const res = await fetch(url);
         const list = await res.json();
         const container = document.getElementById('songsList');
-        if (!list || list.length === 0) {
+        const loadMoreWrap = document.getElementById('songsLoadMoreWrap');
+        if (!append && (!list || list.length === 0)) {
           container.innerHTML = '<div style="text-align:center; color:var(--text-dim); padding:16px;">No songs found</div>';
+          if (loadMoreWrap) loadMoreWrap.style.display = 'none';
           return;
         }
-        container.innerHTML = list.map(s => {
-          const isFav = favorites.some(f => f.number === s.number);
+        const html = (list || []).map(s => {
+          const isFav = !!s.isFavorite || favorites.some(f => f.number === s.number);
           return '<div class="song-card">' +
             '<div class="song-info">' +
               '<div class="song-name"><span class="song-num-pill">#' + String(s.number).padStart(6, '0') + '</span>' + escapeHtml(s.title) + '</div>' +
@@ -1449,6 +1528,14 @@ class DesktopKaraokeHttpServer(
             '</div>' +
           '</div>';
         }).join('');
+        if (append) {
+          container.insertAdjacentHTML('beforeend', html);
+        } else {
+          container.innerHTML = html;
+        }
+        if (loadMoreWrap) {
+          loadMoreWrap.style.display = (list && list.length >= REMOTE_PAGE_LIMIT) ? 'block' : 'none';
+        }
       }, 100);
     }
 
@@ -1587,9 +1674,10 @@ class DesktopKaraokeHttpServer(
       showToast('DJ Drop: ' + name.toUpperCase() + ' 💥');
     }
 
-    function toggleFav(num, title, artist) {
+    async function toggleFav(num, title, artist) {
       const idx = favorites.findIndex(f => f.number === num);
-      if (idx >= 0) {
+      const nextFav = idx < 0;
+      if (!nextFav) {
         favorites.splice(idx, 1);
         showToast('Removed from Favorites');
       } else {
@@ -1597,6 +1685,14 @@ class DesktopKaraokeHttpServer(
         showToast('Added to Favorites ❤️');
       }
       localStorage.setItem('bossing_favs', JSON.stringify(favorites));
+      try {
+        await fetch('/api/songs/favorite', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ songNumber: num, favorite: nextFav })
+        });
+      } catch (e) {}
+      activeRemotePage = 0;
       onSearch();
     }
 
@@ -2613,12 +2709,42 @@ class DesktopKaraokeHttpServer(
         }
     }
 
-    private fun serveSongs(output: OutputStream, queryStr: String) {
-        val q = queryStr.substringAfter("q=", "").substringBefore("&").let {
-            try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
+    private fun serveSongbook(output: OutputStream, queryStr: String) {
+        val groupParam = extractQueryParam(queryStr, "group").trim().lowercase(Locale.US)
+        val groupBy = if (groupParam == "category" || groupParam == "categories") {
+            SongbookGrouping.CATEGORY
+        } else {
+            SongbookGrouping.ALPHABETICAL
         }
-        val limit = queryStr.substringAfter("limit=", "50").substringBefore("&").toIntOrNull() ?: 50
-        val results = repository.searchSongs(q, limit)
+        val songs = repository.getAllSongs()
+        val bytes = SongbookExporter.getOrGenerateHtmlSongbookBytes(songs, groupBy)
+        writeResponse(output, "200 OK", "text/html; charset=utf-8", bytes)
+    }
+
+    private fun serveSongs(output: OutputStream, queryStr: String) {
+        val q = extractQueryParam(queryStr, "q").trim()
+        val letter = extractQueryParam(queryStr, "letter").trim().ifBlank { "ALL" }
+        val rawCategory = extractQueryParam(queryStr, "category").trim()
+        val filter = extractQueryParam(queryStr, "filter").trim().ifBlank { "ALL" }
+        val page = (extractQueryParam(queryStr, "page").toIntOrNull() ?: 0).coerceAtLeast(0)
+        val limit = (extractQueryParam(queryStr, "limit").toIntOrNull() ?: 50).coerceIn(1, 100)
+
+        val resolvedAlias = if (rawCategory.isBlank() && q.isNotBlank() && letter.equals("ALL", ignoreCase = true)) {
+            CategoryFilterMatchers.resolveCategoryKey(q)
+        } else {
+            null
+        }
+        val effectiveCategory = rawCategory.ifBlank { resolvedAlias ?: "" }
+        val effectiveQuery = if (resolvedAlias != null) "" else q
+
+        val results = repository.getCatalogPage(
+            query = effectiveQuery,
+            letter = letter,
+            category = effectiveCategory,
+            filterMode = filter,
+            page = page,
+            limit = limit
+        )
 
         val arr = JSONArray()
         results.forEach { s ->
@@ -2626,9 +2752,101 @@ class DesktopKaraokeHttpServer(
             obj.put("number", s.songNumber)
             obj.put("title", s.title)
             obj.put("artist", s.artist)
+            obj.put("isFavorite", repository.isFavorite(s.songNumber))
+            obj.put("playCount", repository.getPlayCount(s.songNumber))
             arr.put(obj)
         }
         writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleToggleFavorite(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val songNum = json.optInt("songNumber", -1)
+        if (songNum <= 0) {
+            writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"error":"Invalid songNumber"}""".toByteArray())
+            return
+        }
+        val nextFav = if (json.has("favorite")) {
+            val target = json.optBoolean("favorite", true)
+            repository.metadataStore.setFavorite(songNum, target)
+            target
+        } else {
+            repository.toggleFavorite(songNum)
+        }
+        val resp = JSONObject()
+            .put("success", true)
+            .put("songNumber", songNum)
+            .put("isFavorite", nextFav)
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleSetHidden(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val songNum = json.optInt("songNumber", -1)
+        if (songNum <= 0) {
+            writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"error":"Invalid songNumber"}""".toByteArray())
+            return
+        }
+        val hidden = json.optBoolean("hidden", true)
+        repository.setHidden(songNum, hidden)
+        SongbookExporter.invalidateCache()
+        val resp = JSONObject()
+            .put("success", true)
+            .put("songNumber", songNum)
+            .put("isHidden", hidden)
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleUpdateMetadata(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val songNum = json.optInt("songNumber", -1)
+        if (songNum <= 0) {
+            writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"error":"Invalid songNumber"}""".toByteArray())
+            return
+        }
+        val title = json.optString("title", "").trim().takeIf { it.isNotEmpty() }
+        val artist = json.optString("artist", "").trim().takeIf { it.isNotEmpty() }
+        repository.updateSongMetadata(songNum, title, artist)
+        SongbookExporter.invalidateCache()
+        val updated = repository.findSongByNumber(songNum)
+        val resp = JSONObject()
+            .put("success", true)
+            .put("songNumber", songNum)
+            .put("title", updated?.title ?: title ?: "")
+            .put("artist", updated?.artist ?: artist ?: "")
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleExportSongbook(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val groupStr = json.optString("group", "alpha").trim().lowercase(Locale.US)
+        val groupBy = if (groupStr == "category" || groupStr == "categories") {
+            SongbookGrouping.CATEGORY
+        } else {
+            SongbookGrouping.ALPHABETICAL
+        }
+        val result = SongbookExporter.exportSongbook(
+            songs = repository.getAllSongs(),
+            targetDir = SongbookExporter.getDefaultExportDirectory(),
+            groupBy = groupBy
+        )
+        if (result.isSuccess) {
+            val r = result.getOrThrow()
+            val resp = JSONObject()
+                .put("success", true)
+                .put("htmlPath", r.htmlFile.absolutePath)
+                .put("textPath", r.textFile.absolutePath)
+                .put("totalSongs", r.totalSongCount)
+                .toString()
+            writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+        } else {
+            val err = result.exceptionOrNull()?.message ?: "Export failed"
+            val resp = JSONObject().put("success", false).put("error", err).toString()
+            writeResponse(output, "500 Internal Server Error", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+        }
     }
 
     private fun serveLyrics(output: OutputStream) {
@@ -2638,7 +2856,7 @@ class DesktopKaraokeHttpServer(
             val o = JSONObject()
             o.put("timestampMs", l.timestampMs)
             o.put("endTimestampMs", l.endTimestampMs)
-            o.put("text", l.text)
+            o.put("text", LyricSentenceCaseFormatter.formatText(l.text))
             arr.put(o)
         }
         writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
