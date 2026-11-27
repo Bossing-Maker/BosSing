@@ -2,6 +2,7 @@ package com.example.midikaraokeplayer.desktop.ui
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
 import com.example.midikaraokeplayer.desktop.audio.DesktopSoundFontManager
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
@@ -97,7 +98,6 @@ class DesktopKaraokeWindow(
     private val playbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BosSing-HostPlayback").apply { isDaemon = true }
     }
-
     @Volatile
     private var isSyncingSettingsUi = false
     private var refreshJavaFxSettingsUi: ((DesktopStageSettings) -> Unit)? = null
@@ -1224,6 +1224,338 @@ class DesktopKaraokeWindow(
             duckingRow
         )
 
+        // Section Card 2B: VOCAL FX & MIC STUDIO (Parity Phase 5)
+        val vocalFxCard = createSettingsSectionCard(
+            title = "VOCAL FX & MIC STUDIO",
+            accentHex = "#00F5FF",
+            icon = DesktopIcons.createMicIcon(15.0, FxColor.web("#00F5FF"))
+        )
+
+        val micMonitorPlaybackToggle = ToggleButton(if (currentSettings.isMicMonitorEnabled) "ON" else "OFF").apply {
+            isSelected = currentSettings.isMicMonitorEnabled
+            prefWidth = 96.0
+            styleSyncToggle(this, isSelected, activeBgHex = "#12263A", activeFgHex = "#00F5FF")
+            setOnAction {
+                if (isSyncingSettingsUi) return@setOnAction
+                val enabled = isSelected
+                midiPlayer.setMicMonitorEnabled(enabled)
+                styleSyncToggle(this, enabled, activeBgHex = "#12263A", activeFgHex = "#00F5FF")
+                updateAndPersistStageSettings { it.copy(isMicMonitorEnabled = enabled) }
+                SwingUtilities.invokeLater {
+                    if (midiPlayer.pitchScorer.micCapture.isActive) {
+                        btnMic.text = "Mic: LIVE"
+                        btnMic.foreground = Color(0x00, 0xF5, 0xA0)
+                    }
+                    updateStatusFooter()
+                }
+            }
+        }
+        val micMonitorPlaybackRow = HBox(12.0).apply {
+            alignment = Pos.CENTER_LEFT
+            padding = Insets(8.0, 12.0, 8.0, 12.0)
+            style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
+            val labelCol = VBox(2.0).apply {
+                children.addAll(
+                    FxLabel("Live Mic Monitor Playback").apply {
+                        style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
+                    },
+                    FxLabel("Routes mic vocal FX chain to speakers via low-latency SourceDataLine").apply {
+                        style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+                    }
+                )
+            }
+            val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+            children.addAll(labelCol, spacer, micMonitorPlaybackToggle)
+        }
+
+        val (micVolSliderRow, micVolSlider) = createSliderSettingRowWithControl(
+            label = "Mic Volume Gain",
+            min = 0.0,
+            max = 150.0,
+            initialValue = (currentSettings.micVolume.coerceIn(0f, 1.5f) * 100.0),
+            valueFormatter = { v -> "${v.toInt()}%" },
+            accentHex = "#00F5A0"
+        ) { pct ->
+            if (isSyncingSettingsUi) return@createSliderSettingRowWithControl
+            val gain = (pct / 100.0).toFloat().coerceIn(0f, 1.5f)
+            midiPlayer.setMicVolume(gain)
+            updateAndPersistStageSettings { it.copy(micVolume = gain) }
+        }
+
+        val (echoSliderRow, echoSlider) = createSliderSettingRowWithControl(
+            label = "Vocal Echo Level",
+            min = 0.0,
+            max = 100.0,
+            initialValue = (currentSettings.echoLevel.coerceIn(0f, 1.0f) * 100.0),
+            valueFormatter = { v -> "${v.toInt()}%" },
+            accentHex = "#00F5FF"
+        ) { pct ->
+            if (isSyncingSettingsUi) return@createSliderSettingRowWithControl
+            val level = (pct / 100.0).toFloat().coerceIn(0f, 1.0f)
+            midiPlayer.setEchoLevel(level)
+            updateAndPersistStageSettings { it.copy(echoLevel = level) }
+        }
+
+        val vocalPresetButtons = mutableMapOf<DesktopVocalPreset, FxButton>()
+        val updateVocalPresetButtons: (DesktopVocalPreset) -> Unit = { selectedPreset ->
+            for ((preset, btn) in vocalPresetButtons) {
+                val active = (preset == selectedPreset)
+                btn.style = if (active) {
+                    "-fx-background-color: #12263A; -fx-text-fill: #00F5FF; -fx-font-size: 11px; -fx-font-weight: bold; -fx-border-color: #00F5FF; -fx-border-radius: 6; -fx-background-radius: 6;"
+                } else {
+                    "-fx-background-color: #182234; -fx-text-fill: #E8EDF5; -fx-font-size: 11px; -fx-font-weight: bold; -fx-border-color: #35486A; -fx-border-radius: 6; -fx-background-radius: 6;"
+                }
+            }
+        }
+        val vocalPresetBar = HBox(8.0).apply {
+            alignment = Pos.CENTER_RIGHT
+            for (preset in DesktopVocalPreset.entries) {
+                val btn = FxButton(preset.displayName).apply {
+                    setOnAction {
+                        midiPlayer.setVocalPreset(preset, applyDefaultEcho = true)
+                        isSyncingSettingsUi = true
+                        echoSlider.value = (preset.defaultEchoLevel.coerceIn(0f, 1.0f) * 100.0)
+                        isSyncingSettingsUi = false
+                        updateVocalPresetButtons(preset)
+                        updateAndPersistStageSettings {
+                            it.copy(
+                                vocalPreset = preset.name,
+                                echoLevel = preset.defaultEchoLevel
+                            )
+                        }
+                    }
+                }
+                vocalPresetButtons[preset] = btn
+                children.add(btn)
+            }
+        }
+        updateVocalPresetButtons(currentSettings.resolvedVocalPreset)
+
+        val vocalPresetRow = HBox(12.0).apply {
+            alignment = Pos.CENTER_LEFT
+            padding = Insets(8.0, 12.0, 8.0, 12.0)
+            style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
+            val labelCol = VBox(2.0).apply {
+                children.addAll(
+                    FxLabel("Vocal DSP Preset").apply {
+                        style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
+                    },
+                    FxLabel("Echo delay & vocal presence profile (Dry, Karaoke, Concert, Studio Pro)").apply {
+                        style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+                    }
+                )
+            }
+            val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+            children.addAll(labelCol, spacer, vocalPresetBar)
+        }
+
+        val noiseGateToggle = ToggleButton(if (currentSettings.isNoiseGateEnabled) "ON" else "OFF").apply {
+            isSelected = currentSettings.isNoiseGateEnabled
+            prefWidth = 96.0
+            styleSyncToggle(this, isSelected)
+            setOnAction {
+                if (isSyncingSettingsUi) return@setOnAction
+                val enabled = isSelected
+                styleSyncToggle(this, enabled)
+                midiPlayer.setNoiseGateEnabled(enabled)
+                updateAndPersistStageSettings { it.copy(isNoiseGateEnabled = enabled) }
+            }
+        }
+        val noiseGateRow = HBox(12.0).apply {
+            alignment = Pos.CENTER_LEFT
+            padding = Insets(8.0, 12.0, 8.0, 12.0)
+            style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
+            val labelCol = VBox(2.0).apply {
+                children.addAll(
+                    FxLabel("Mic Noise Gate").apply {
+                        style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
+                    },
+                    FxLabel("Suppresses room hum & hiss below threshold when not singing").apply {
+                        style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+                    }
+                )
+            }
+            val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+            children.addAll(labelCol, spacer, noiseGateToggle)
+        }
+
+        val keypadVoiceToggle = ToggleButton(if (currentSettings.isKeypadVoiceEnabled) "ON" else "OFF").apply {
+            isSelected = currentSettings.isKeypadVoiceEnabled
+            prefWidth = 96.0
+            styleSyncToggle(this, isSelected, activeBgHex = "#2A2012", activeFgHex = "#FFD700")
+            setOnAction {
+                if (isSyncingSettingsUi) return@setOnAction
+                val enabled = isSelected
+                styleSyncToggle(this, enabled, activeBgHex = "#2A2012", activeFgHex = "#FFD700")
+                midiPlayer.setKeypadVoiceEnabled(enabled)
+                updateAndPersistStageSettings { it.copy(isKeypadVoiceEnabled = enabled) }
+            }
+        }
+        val keypadVoiceRow = HBox(12.0).apply {
+            alignment = Pos.CENTER_LEFT
+            padding = Insets(8.0, 12.0, 8.0, 12.0)
+            style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
+            val labelCol = VBox(2.0).apply {
+                children.addAll(
+                    FxLabel("Keypad Voice SFX (0-9)").apply {
+                        style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
+                    },
+                    FxLabel("Speaks dialed digits aloud on background thread without stalling playback").apply {
+                        style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+                    }
+                )
+            }
+            val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+            children.addAll(labelCol, spacer, keypadVoiceToggle)
+        }
+
+        vocalFxCard.children.addAll(
+            micMonitorPlaybackRow,
+            micVolSliderRow,
+            echoSliderRow,
+            vocalPresetRow,
+            noiseGateRow,
+            keypadVoiceRow
+        )
+
+        // Section Card 2C: PERFORMANCE RECORDER (Parity Phase 5)
+        val recorderCard = createSettingsSectionCard(
+            title = "PERFORMANCE RECORDER",
+            accentHex = "#FF5252",
+            icon = DesktopIcons.createRecordIcon(15.0, FxColor.web("#FF5252"))
+        )
+
+        val recStatusLabel = FxLabel("Standby — Saves 44.1 kHz WAV to Recordings/").apply {
+            style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+        }
+        val btnRecToggle = FxButton("Start Recording").apply {
+            graphic = DesktopIcons.createRecordIcon(12.0, FxColor.web("#FF5252"))
+        }
+        val btnOpenRecFolder = FxButton("Open Folder").apply {
+            graphic = DesktopIcons.createFolderIcon(12.0, FxColor.web("#FFD700"))
+            style = "-fx-background-color: #2A2012; -fx-text-fill: #FFD700; -fx-font-weight: bold; -fx-border-color: #FFD700; -fx-border-radius: 6; -fx-background-radius: 6;"
+            setOnAction {
+                midiPlayer.performanceRecorder.openRecordingsFolder()
+            }
+        }
+        val recControlBar = HBox(10.0).apply {
+            alignment = Pos.CENTER_LEFT
+            padding = Insets(8.0, 12.0, 8.0, 12.0)
+            style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
+            val labelCol = VBox(2.0).apply {
+                children.addAll(
+                    FxLabel("Vocal Performance Capture (.WAV)").apply {
+                        style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
+                    },
+                    recStatusLabel
+                )
+            }
+            val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+            children.addAll(labelCol, spacer, btnRecToggle, btnOpenRecFolder)
+        }
+
+        val recordingsListBox = VBox(6.0)
+        var refreshRecorderSection: () -> Unit = {}
+
+        refreshRecorderSection = {
+            val rec = midiPlayer.performanceRecorder
+            val recording = rec.isRecording.get()
+            if (recording) {
+                btnRecToggle.text = "Stop Recording"
+                btnRecToggle.graphic = DesktopIcons.createStopIcon(12.0, FxColor.web("#FF8A80"))
+                btnRecToggle.style = "-fx-background-color: #4A141A; -fx-text-fill: #FF8A80; -fx-font-weight: bold; -fx-border-color: #FF5252; -fx-border-radius: 6; -fx-background-radius: 6;"
+                recStatusLabel.text = "RECORDING LIVE: ${rec.currentRecordingFile?.name ?: "track.wav"}"
+                recStatusLabel.style = "-fx-text-fill: #FF8A80; -fx-font-size: 11px; -fx-font-weight: bold;"
+            } else {
+                btnRecToggle.text = "Start Recording"
+                btnRecToggle.graphic = DesktopIcons.createRecordIcon(12.0, FxColor.web("#00F5A0"))
+                btnRecToggle.style = "-fx-background-color: #143D29; -fx-text-fill: #00F5A0; -fx-font-weight: bold; -fx-border-color: #00F5A0; -fx-border-radius: 6; -fx-background-radius: 6;"
+                recStatusLabel.text = "Folder: ${rec.getRecordingsDir().absolutePath}"
+                recStatusLabel.style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+            }
+
+            val entries = rec.listRecordings()
+            recordingsListBox.children.clear()
+            if (entries.isEmpty()) {
+                recordingsListBox.children.add(
+                    FxLabel("No saved recordings yet. Click 'Start Recording' while singing.").apply {
+                        padding = Insets(8.0, 12.0, 8.0, 12.0)
+                        style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px; -fx-background-color: #121A2B; -fx-background-radius: 8;"
+                    }
+                )
+            } else {
+                for (entry in entries.take(12)) {
+                    val isPlayingThis = rec.isPlayingBack.get() && rec.playingFilePath == entry.file.absolutePath
+                    val sizeKb = (entry.sizeBytes / 1024L).coerceAtLeast(1L)
+                    val durText = formatMmSs((entry.durationSeconds * 1000.0).toLong())
+                    val infoCol = VBox(2.0).apply {
+                        children.addAll(
+                            FxLabel(entry.name).apply {
+                                style = if (isPlayingThis) {
+                                    "-fx-text-fill: #00F5A0; -fx-font-size: 12px; -fx-font-weight: bold;"
+                                } else {
+                                    "-fx-text-fill: #E8EDF5; -fx-font-size: 12px; -fx-font-weight: bold;"
+                                }
+                            },
+                            FxLabel("$durText  |  $sizeKb KB").apply {
+                                style = "-fx-text-fill: #8F9CAE; -fx-font-size: 11px;"
+                            }
+                        )
+                    }
+                    val btnPlayRec = FxButton(if (isPlayingThis) "Stop" else "Play").apply {
+                        graphic = if (isPlayingThis) {
+                            DesktopIcons.createStopIcon(11.0, FxColor.web("#FF8A80"))
+                        } else {
+                            DesktopIcons.createPlayIcon(11.0, FxColor.web("#00F5A0"))
+                        }
+                        style = if (isPlayingThis) {
+                            "-fx-background-color: #3A151B; -fx-text-fill: #FF8A80; -fx-font-size: 11px; -fx-font-weight: bold; -fx-border-color: #FF5252; -fx-border-radius: 6; -fx-background-radius: 6;"
+                        } else {
+                            "-fx-background-color: #143D29; -fx-text-fill: #00F5A0; -fx-font-size: 11px; -fx-font-weight: bold; -fx-border-color: #00F5A0; -fx-border-radius: 6; -fx-background-radius: 6;"
+                        }
+                        setOnAction {
+                            if (isPlayingThis) {
+                                rec.stopPlayback()
+                            } else {
+                                rec.playRecording(entry.file)
+                            }
+                            refreshRecorderSection()
+                        }
+                    }
+                    val btnDeleteRec = FxButton("Delete").apply {
+                        graphic = DesktopIcons.createTrashIcon(11.0, FxColor.web("#FF8A80"))
+                        style = "-fx-background-color: #2B1418; -fx-text-fill: #FF8A80; -fx-font-size: 11px; -fx-font-weight: bold; -fx-border-color: #6E2B35; -fx-border-radius: 6; -fx-background-radius: 6;"
+                        setOnAction {
+                            rec.deleteRecording(entry.file)
+                            refreshRecorderSection()
+                        }
+                    }
+                    val spacer = Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }
+                    val row = HBox(8.0).apply {
+                        alignment = Pos.CENTER_LEFT
+                        padding = Insets(6.0, 12.0, 6.0, 12.0)
+                        val borderHex = if (isPlayingThis) "#00F5A0" else "#25344E"
+                        style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: $borderHex; -fx-border-radius: 8;"
+                        children.addAll(infoCol, spacer, btnPlayRec, btnDeleteRec)
+                    }
+                    recordingsListBox.children.add(row)
+                }
+            }
+        }
+
+        btnRecToggle.setOnAction {
+            midiPlayer.toggleRecording()
+            refreshRecorderSection()
+        }
+        val prevRecCallback = midiPlayer.performanceRecorder.onStateChanged
+        midiPlayer.performanceRecorder.onStateChanged = {
+            prevRecCallback?.invoke()
+            Platform.runLater { refreshRecorderSection() }
+        }
+        refreshRecorderSection()
+
+        recorderCard.children.addAll(recControlBar, recordingsListBox)
+
         // Section Card 2: SOUNDFONT BANK MANAGER
         val soundFontCard = createSettingsSectionCard(
             title = "SOUNDFONT BANK MANAGER",
@@ -2100,7 +2432,7 @@ class DesktopKaraokeWindow(
             style = "-fx-background-color: #121A2B; -fx-background-radius: 8; -fx-border-color: #25344E; -fx-border-radius: 8;"
             val labelCol = VBox(2.0).apply {
                 children.addAll(
-                    FxLabel("Microphone Live Monitor").apply {
+                    FxLabel("Microphone Input Capture").apply {
                         style = "-fx-text-fill: #E8EDF5; -fx-font-size: 13px; -fx-font-weight: bold;"
                     },
                     FxLabel("Captures live vocal input for pitch scoring and vocal auto-ducking").apply {
@@ -2119,6 +2451,8 @@ class DesktopKaraokeWindow(
             displayBgvCard,
             mixerCard,
             vocalScoringCard,
+            vocalFxCard,
+            recorderCard,
             soundFontCard,
             synthEngineCard,
             stageLyricsCard,
@@ -2154,6 +2488,14 @@ class DesktopKaraokeWindow(
                     styleSyncToggle(pitchRibbonToggle, updated.isPitchGuideEnabled)
                     val micActive = midiPlayer.pitchScorer.micCapture.isActive || updated.isMicEnabled
                     styleSyncToggle(micMonitorToggle, micActive, onLabel = "LIVE", offLabel = "OFF")
+
+                    styleSyncToggle(micMonitorPlaybackToggle, updated.isMicMonitorEnabled, activeBgHex = "#12263A", activeFgHex = "#00F5FF")
+                    micVolSlider.value = (updated.micVolume.coerceIn(0f, 1.5f) * 100.0)
+                    echoSlider.value = (updated.echoLevel.coerceIn(0f, 1.0f) * 100.0)
+                    updateVocalPresetButtons(updated.resolvedVocalPreset)
+                    styleSyncToggle(noiseGateToggle, updated.isNoiseGateEnabled)
+                    styleSyncToggle(keypadVoiceToggle, updated.isKeypadVoiceEnabled, activeBgHex = "#2A2012", activeFgHex = "#FFD700")
+                    refreshRecorderSection()
 
                     refreshSoundFontSection()
                     updatePolyButtons(updated.maxPolyphony.coerceIn(32, 256))
@@ -2442,6 +2784,7 @@ class DesktopKaraokeWindow(
     private fun appendDialDigit(ch: Char) {
         if (dialBuffer.length < 6) {
             dialBuffer += ch
+            midiPlayer.playDigitVoice(ch)
             updateDialDisplay()
         }
     }

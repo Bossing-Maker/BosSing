@@ -108,6 +108,9 @@ class DesktopScoreEngine(
     }
 ) {
 
+    @Volatile
+    var isDigitVoiceEnabled: Boolean = true
+
     private var activeAudioThread: Thread? = null
     private val duetLock = Any()
     private val _duetBattleState = MutableStateFlow(DuetBattleState())
@@ -296,7 +299,7 @@ class DesktopScoreEngine(
      * Plays spoken voice number announcement (n0.mp3 through n9.mp3).
      */
     fun playDigitVoice(digit: Char) {
-        if (digit !in '0'..'9') return
+        if (!isDigitVoiceEnabled || digit !in '0'..'9') return
 
         val fileName = "n$digit.mp3"
         val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()

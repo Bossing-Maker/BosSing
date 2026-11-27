@@ -6,7 +6,8 @@ import kotlin.math.sqrt
 
 /**
  * Low-latency USB / 3.5mm microphone audio capture engine using javax.sound.sampled.
- * Streams 16-bit PCM Mono audio at 44.1 kHz into normalized float buffers for real-time YIN pitch analysis.
+ * Streams 16-bit PCM Mono audio at 44.1 kHz into normalized float buffers for real-time YIN pitch analysis,
+ * as well as raw 16-bit PCM frames for live monitor FX and performance recording.
  */
 class DesktopMicrophoneCapture(
     val sampleRate: Float = 44100f,
@@ -29,6 +30,7 @@ class DesktopMicrophoneCapture(
     // Listeners
     var onAudioBuffer: ((FloatArray, Float) -> Unit)? = null // buffer, rmsLevel
     var onLevelChanged: ((Float) -> Unit)? = null // 0.0f..1.0f for VU meter
+    var onRawPcmBuffer: ((ShortArray, Int) -> Unit)? = null // raw 16-bit mono PCM samples, sampleCount
 
     /**
      * Lists all audio input devices (microphones) capable of capturing audio.
@@ -113,18 +115,20 @@ class DesktopMicrophoneCapture(
     private fun runCaptureLoop(line: TargetDataLine) {
         val byteBuf = ByteArray(bufferSize * 2)
         val floatBuf = FloatArray(bufferSize)
+        val shortBuf = ShortArray(bufferSize)
 
         while (isRunning.get() && !Thread.currentThread().isInterrupted) {
             val bytesRead = line.read(byteBuf, 0, byteBuf.size)
             if (bytesRead <= 0) continue
 
-            val sampleCount = bytesRead / 2
+            val sampleCount = (bytesRead / 2).coerceAtMost(bufferSize)
             var sumSquares = 0f
 
             for (i in 0 until sampleCount) {
                 val low = byteBuf[i * 2].toInt() and 0xFF
                 val high = byteBuf[i * 2 + 1].toInt() // sign-extended
                 val sample16 = (high shl 8) or low
+                shortBuf[i] = sample16.toShort()
                 val normalized = ((sample16 / 32768.0f) * gain).coerceIn(-1.0f, 1.0f)
                 floatBuf[i] = normalized
                 sumSquares += normalized * normalized
@@ -133,6 +137,7 @@ class DesktopMicrophoneCapture(
             val rms = sqrt(sumSquares / sampleCount.coerceAtLeast(1))
             val vuLevel = (rms * 3.5f).coerceIn(0f, 1f) // Scaled for visible VU meter response
 
+            onRawPcmBuffer?.invoke(shortBuf, sampleCount)
             onLevelChanged?.invoke(vuLevel)
             onAudioBuffer?.invoke(floatBuf, rms)
         }
