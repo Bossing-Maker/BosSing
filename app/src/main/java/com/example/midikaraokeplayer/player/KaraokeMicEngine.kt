@@ -10,14 +10,22 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * Vocal Reverb & Echo presets matching popular Pinoy videoke and professional stage settings.
@@ -67,14 +75,87 @@ data class DspProcessResult(
 class KaraokeMicEngine {
 
     companion object {
+        private const val TAG = "KaraokeMicEngine"
+        private const val DIAG_TAG = "PitchDiag"
+        private const val DIAG_LOG_INTERVAL_MS = 500L
+
         const val SAMPLE_RATE = 16000
+        const val FALLBACK_SAMPLE_RATE_44K = 44100
+        const val FALLBACK_SAMPLE_RATE_48K = 48000
         const val CHANNEL_IN = AudioFormat.CHANNEL_IN_MONO
         const val CHANNEL_OUT = AudioFormat.CHANNEL_OUT_MONO
         const val ENCODING = AudioFormat.ENCODING_PCM_16BIT
         const val CHUNK_SIZE = 512
-        const val PITCH_BUFFER_SIZE = 512
+        const val PITCH_BUFFER_SIZE = 1024
         const val MAX_DELAY_MS = 500
         const val DEFAULT_DELAY_MS = 160 // Classic videoke echo timing
+
+        internal fun audioSourceName(source: Int): String = when (source) {
+            MediaRecorder.AudioSource.DEFAULT -> "DEFAULT(0)"
+            MediaRecorder.AudioSource.MIC -> "MIC(1)"
+            MediaRecorder.AudioSource.CAMCORDER -> "CAMCORDER(5)"
+            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION(6)"
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION(7)"
+            MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED(9)"
+            else -> "SOURCE($source)"
+        }
+
+        /**
+         * Anti-aliased box-integrating downsampler from [sourceSampleRate] to [targetSampleRate] (16 kHz).
+         * Integrates all source samples spanning each output sample window so high-frequency energy
+         * is low-pass filtered instead of aliasing into the vocal fundamental band (60 Hz - 1100 Hz).
+         */
+        internal fun downsampleToTargetRate(
+            sourceBuffer: ShortArray,
+            sourceLength: Int,
+            sourceSampleRate: Int,
+            targetBuffer: ShortArray,
+            maxTargetLength: Int = targetBuffer.size,
+            targetSampleRate: Int = SAMPLE_RATE
+        ): Int {
+            if (sourceLength <= 0 || maxTargetLength <= 0) return 0
+            if (sourceSampleRate <= 0 || sourceSampleRate == targetSampleRate) {
+                val count = minOf(sourceLength, maxTargetLength, targetBuffer.size)
+                System.arraycopy(sourceBuffer, 0, targetBuffer, 0, count)
+                return count
+            }
+
+            val ratio = sourceSampleRate.toDouble() / targetSampleRate.toDouble()
+            val outCount = minOf((sourceLength / ratio).toInt(), maxTargetLength, targetBuffer.size)
+            for (i in 0 until outCount) {
+                val startPos = i * ratio
+                val endPos = (i + 1) * ratio
+                val startIdx = startPos.toInt().coerceIn(0, sourceLength - 1)
+                val endIdx = endPos.toInt().coerceIn(startIdx, sourceLength - 1)
+
+                var weightedSum = 0.0
+                var weightTotal = 0.0
+                for (srcIdx in startIdx..endIdx) {
+                    val segStart = maxOf(startPos, srcIdx.toDouble())
+                    val segEnd = minOf(endPos, (srcIdx + 1).toDouble())
+                    val weight = (segEnd - segStart).coerceAtLeast(1e-4)
+                    weightedSum += sourceBuffer[srcIdx].toDouble() * weight
+                    weightTotal += weight
+                }
+                val avg = if (weightTotal > 0.0) (weightedSum / weightTotal) else sourceBuffer[startIdx].toDouble()
+                targetBuffer[i] = avg.toInt().coerceIn(-32768, 32767).toShort()
+            }
+            return outCount
+        }
+
+        /**
+         * Computes normalized RMS energy (0.0 .. 1.0) of a 16-bit PCM buffer segment.
+         */
+        internal fun calculateNormalizedRms(buffer: ShortArray, length: Int = buffer.size): Float {
+            val n = minOf(length, buffer.size)
+            if (n <= 0) return 0f
+            var sumSq = 0.0
+            for (i in 0 until n) {
+                val norm = buffer[i] / 32768.0
+                sumSq += norm * norm
+            }
+            return sqrt(sumSq / n).toFloat()
+        }
 
         /**
          * Pure DSP processing function separated for unit testing and deterministic math.
@@ -140,7 +221,7 @@ class KaraokeMicEngine {
 
             // 1. Calculate peak signal for noise gate & VU meter
             for (i in 0 until length) {
-                val absVal = kotlin.math.abs(input[i].toInt())
+                val absVal = abs(input[i].toInt())
                 if (absVal > peakShort) peakShort = absVal
             }
             val normalizedPeak = (peakShort / 32767f).coerceIn(0f, 1f)
@@ -205,6 +286,7 @@ class KaraokeMicEngine {
         }
     }
 
+    private val lifecycleLock = Any()
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var processingThread: Thread? = null
@@ -254,14 +336,21 @@ class KaraokeMicEngine {
     private val _micLevelFlow = MutableStateFlow(0f)
     val micLevelFlow: StateFlow<Float> = _micLevelFlow.asStateFlow()
 
+    // Real-time Mic RMS Level flow for diagnostic monitor
+    private val _micRmsFlow = MutableStateFlow(0f)
+    val micRmsFlow: StateFlow<Float> = _micRmsFlow.asStateFlow()
+
     @Volatile
     var isPitchDetectionEnabled: Boolean = true
+
+    @Volatile
+    var targetGuideFrequencyHz: Float = 0.0f
 
     // Real-time Pitch Detection flow
     private val _pitchFlow = MutableStateFlow<PitchResult?>(null)
     val pitchFlow: StateFlow<PitchResult?> = _pitchFlow.asStateFlow()
 
-    private val pitchDetector = PitchDetector(sampleRate = SAMPLE_RATE)
+    private val pitchDetector = PitchDetector(sampleRate = SAMPLE_RATE, minRmsThreshold = 0.0002f)
     private var pitchExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "KaraokePitchWorker").apply {
             priority = Thread.MIN_PRIORITY
@@ -352,14 +441,94 @@ class KaraokeMicEngine {
     }
 
     /**
+     * Inspects and logs hardware audio pre-processing effects (NS, AEC, AGC) attached to [audioSessionId].
+     * On Samsung Galaxy S9 and similar OEM devices, hardware NoiseSuppressor or AcousticEchoCanceler
+     * on default MIC paths can attenuate sustained vocal pitch during concurrent music playback.
+     */
+    private fun inspectAndConfigureAudioEffects(audioSessionId: Int, selectedSource: Int) {
+        val nsAvailable = try { NoiseSuppressor.isAvailable() } catch (_: Throwable) { false }
+        val aecAvailable = try { AcousticEchoCanceler.isAvailable() } catch (_: Throwable) { false }
+        val agcAvailable = try { AutomaticGainControl.isAvailable() } catch (_: Throwable) { false }
+
+        var nsEnabledStatus = "N/A"
+        var aecEnabledStatus = "N/A"
+        var agcEnabledStatus = "N/A"
+
+        if (audioSessionId > 0) {
+            if (nsAvailable) {
+                var ns: NoiseSuppressor? = null
+                try {
+                    ns = NoiseSuppressor.create(audioSessionId)
+                    if (ns != null) {
+                        val before = ns.enabled
+                        if (before) ns.enabled = false
+                        nsEnabledStatus = "was=$before,now=${ns.enabled}"
+                    }
+                } catch (t: Throwable) {
+                    nsEnabledStatus = "err=${t.javaClass.simpleName}"
+                } finally {
+                    try { ns?.release() } catch (_: Throwable) {}
+                }
+            }
+            if (aecAvailable) {
+                var aec: AcousticEchoCanceler? = null
+                try {
+                    aec = AcousticEchoCanceler.create(audioSessionId)
+                    if (aec != null) {
+                        val before = aec.enabled
+                        if (before) aec.enabled = false
+                        aecEnabledStatus = "was=$before,now=${aec.enabled}"
+                    }
+                } catch (t: Throwable) {
+                    aecEnabledStatus = "err=${t.javaClass.simpleName}"
+                } finally {
+                    try { aec?.release() } catch (_: Throwable) {}
+                }
+            }
+            if (agcAvailable) {
+                var agc: AutomaticGainControl? = null
+                try {
+                    agc = AutomaticGainControl.create(audioSessionId)
+                    if (agc != null) {
+                        val before = agc.enabled
+                        if (before) agc.enabled = false
+                        agcEnabledStatus = "was=$before,now=${agc.enabled}"
+                    }
+                } catch (t: Throwable) {
+                    agcEnabledStatus = "err=${t.javaClass.simpleName}"
+                } finally {
+                    try { agc?.release() } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        Log.i(
+            DIAG_TAG,
+            "AudioEffects session=$audioSessionId source=${audioSourceName(selectedSource)} | " +
+                "NS(avail=$nsAvailable, $nsEnabledStatus) " +
+                "AEC(avail=$aecAvailable, $aecEnabledStatus) " +
+                "AGC(avail=$agcAvailable, $agcEnabledStatus)"
+        )
+    }
+
+    /**
      * Starts the live microphone capture, echo DSP, and pitch detection loop.
      * Automatically configures Bluetooth SCO and USB microphone routing when connected.
      */
     @SuppressLint("MissingPermission")
-    fun start(context: Context): Result<Unit> {
+    fun start(context: Context): Result<Unit> = synchronized(lifecycleLock) {
         if (isRunning.get()) return Result.success(Unit)
 
-        if (!hasPermission(context)) {
+        val permissionGranted = hasPermission(context)
+        Log.i(
+            DIAG_TAG,
+            "Device=${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE}) | " +
+                "Android=${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) | " +
+                "RECORD_AUDIO=$permissionGranted"
+        )
+
+        if (!permissionGranted) {
+            Log.w(TAG, "start() failed: RECORD_AUDIO permission not granted")
             return Result.failure(SecurityException("Microphone permission (RECORD_AUDIO) not granted."))
         }
 
@@ -367,120 +536,127 @@ class KaraokeMicEngine {
             val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             audioManager = audioMgr
 
-            var hasBtMic = false
-            if (audioMgr != null) {
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val commDevices = audioMgr.availableCommunicationDevices
-                        val btCommDevice = commDevices.firstOrNull {
-                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                        }
-                        if (btCommDevice != null) {
-                            audioMgr.setCommunicationDevice(btCommDevice)
-                            hasBtMic = true
-                            isBluetoothScoActive = true
-                        }
-                    }
-                    if (!hasBtMic) {
-                        val devices = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                        val hasBt = devices.any {
-                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                        }
-                        if (hasBt) {
-                            @Suppress("DEPRECATION")
-                            audioMgr.startBluetoothSco()
-                            @Suppress("DEPRECATION")
-                            audioMgr.isBluetoothScoOn = true
-                            isBluetoothScoActive = true
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
+            val nativeRate = audioMgr?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+                ?: FALLBACK_SAMPLE_RATE_48K
+            val nativeFramesPerBuf = audioMgr?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER) ?: "unknown"
+            Log.i(
+                DIAG_TAG,
+                "AudioManager properties: nativeOutputSampleRate=$nativeRate, framesPerBuffer=$nativeFramesPerBuf, mode=${audioMgr?.mode}"
+            )
 
-            val minRecordBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_IN, ENCODING)
-            val recordBufSize = (minRecordBuf * 2).coerceAtLeast(CHUNK_SIZE * 4)
+            // Prioritize VOICE_RECOGNITION and UNPROCESSED before MIC/VOICE_COMMUNICATION.
+            // On Samsung Galaxy S9 (SM-G960/SM-G965) and similar phones, AudioSource.MIC and VOICE_COMMUNICATION
+            // engage aggressive stereo speaker barge-in noise suppression that strips vocal pitch during music playback.
+            // Android CDD 5.4.2 guarantees VOICE_RECOGNITION disables noise suppression/AGC DSP for voice analysis.
+            val sourcesToTry = buildList {
+                add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val unprocessedSupported = audioMgr?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+                    if (unprocessedSupported.equals("true", ignoreCase = true)) {
+                        add(MediaRecorder.AudioSource.UNPROCESSED)
+                    }
+                }
+                add(MediaRecorder.AudioSource.MIC)
+                add(MediaRecorder.AudioSource.DEFAULT)
+                add(MediaRecorder.AudioSource.CAMCORDER)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    add(MediaRecorder.AudioSource.UNPROCESSED)
+                }
+                add(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            }.distinct()
 
-            val sourcesToTry = if (isBluetoothScoActive) {
-                listOf(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC,
-                    MediaRecorder.AudioSource.DEFAULT
-                )
-            } else {
-                listOf(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC,
-                    MediaRecorder.AudioSource.CAMCORDER,
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MediaRecorder.AudioSource.DEFAULT
-                )
-            }
+            // Try 44,100 Hz (Android CDD universal baseline), native sample rate, 48,000 Hz, and 16,000 Hz.
+            // Searching source-first across compatible sample rates ensures we obtain a clean VOICE_RECOGNITION
+            // capture path even on devices whose HAL only supports 44.1 kHz or 48 kHz for VOICE_RECOGNITION.
+            val ratesToTry = listOf(
+                FALLBACK_SAMPLE_RATE_44K,
+                nativeRate,
+                FALLBACK_SAMPLE_RATE_48K,
+                SAMPLE_RATE
+            ).filter { it > 0 }.distinct()
 
             var record: AudioRecord? = null
-            for (source in sourcesToTry) {
-                try {
-                    val candidate = AudioRecord.Builder()
-                        .setAudioSource(source)
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(ENCODING)
-                                .setSampleRate(SAMPLE_RATE)
-                                .setChannelMask(CHANNEL_IN)
-                                .build()
+            var requestedSampleRate = SAMPLE_RATE
+            var actualSampleRate = SAMPLE_RATE
+            var selectedSource = MediaRecorder.AudioSource.VOICE_RECOGNITION
+            var selectedBufferSize = 0
+            var initialWarmupRead = 0
+
+            val probeBuf = ShortArray(256)
+
+            sourceLoop@ for (source in sourcesToTry) {
+                for (rate in ratesToTry) {
+                    val minRecordBuf = AudioRecord.getMinBufferSize(rate, CHANNEL_IN, ENCODING)
+                    if (minRecordBuf <= 0) {
+                        Log.d(
+                            DIAG_TAG,
+                            "Skipping unsupported config: source=${audioSourceName(source)} requestedRate=$rate minBuf=$minRecordBuf"
                         )
-                        .setBufferSizeInBytes(recordBufSize)
-                        .build()
-                    if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                        record = candidate
-                        break
-                    } else {
-                        candidate.release()
+                        continue
                     }
-                } catch (_: Exception) {}
+                    val framesPerChunkAtRate = ((CHUNK_SIZE.toLong() * rate) / SAMPLE_RATE).toInt().coerceAtLeast(CHUNK_SIZE)
+                    val recordBufSize = (minRecordBuf * 2).coerceAtLeast(framesPerChunkAtRate * 4)
+
+                    val candidate = tryCreateAndVerifyRecord(
+                        source = source,
+                        requestedRate = rate,
+                        recordBufSize = recordBufSize,
+                        probeBuf = probeBuf
+                    )
+                    if (candidate != null) {
+                        record = candidate.first
+                        initialWarmupRead = candidate.second
+                        requestedSampleRate = rate
+                        actualSampleRate = candidate.first.sampleRate.takeIf { it > 0 } ?: rate
+                        selectedSource = source
+                        selectedBufferSize = recordBufSize
+                        break@sourceLoop
+                    }
+                }
             }
 
             if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
                 record?.release()
+                Log.e(TAG, "AudioRecord failed to initialize across all sources/rates.")
                 throw IllegalStateException("AudioRecord failed to initialize.")
             }
 
-            // Route to preferred input device:
-            // Priority 1: Bluetooth microphone (SCO, BLE Headset)
-            // Priority 2: USB microphone / sound card (USB Headset, USB Device)
-            // Priority 3: Built-in TV / Remote microphone (TYPE_BUILTIN_MIC)
-            // Priority 4: Any input device that is NOT TYPE_WIRED_HEADSET
-            //
-            // CRITICAL FIX FOR 3.5mm-to-RCA TV AUDIO CABLE (TRRS 4-pole plug):
-            // When connecting the TV's headphone jack to a speaker using a 4-pole TRRS 3.5mm plug,
-            // Android OS falsely detects a wired headset with a microphone (TYPE_WIRED_HEADSET).
-            // Because the RCA cable only carries L/R audio to the speaker, the mic pin is an open circuit (silence)!
-            // If we don't explicitly override the device, Android routes AudioRecord to the silent 3.5mm jack.
-            // By actively preferring TYPE_BUILTIN_MIC / Bluetooth / USB, we ensure singing is captured!
+            // Route to preferred input device if a dedicated external USB microphone is attached
+            var preferredDeviceDesc = "default"
             if (audioMgr != null) {
                 try {
                     val inputDevices = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                    val targetDevice = inputDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-                    } ?: inputDevices.firstOrNull {
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && it.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
-                        it.type == AudioDeviceInfo.TYPE_USB_DEVICE
-                    } ?: inputDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
-                    } ?: inputDevices.firstOrNull {
-                        it.type != AudioDeviceInfo.TYPE_WIRED_HEADSET
+                    val inputSummary = inputDevices.joinToString { dev ->
+                        "type=${dev.type}(${dev.productName})"
                     }
-                    if (targetDevice != null) {
-                        record.preferredDevice = targetDevice
+                    Log.i(DIAG_TAG, "Available input devices: [$inputSummary]")
+                    val usbMic = inputDevices.firstOrNull {
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && it.type == AudioDeviceInfo.TYPE_USB_HEADSET) ||
+                            it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+                    }
+                    if (usbMic != null) {
+                        record.preferredDevice = usbMic
+                        preferredDeviceDesc = "USB(${usbMic.productName},type=${usbMic.type})"
                     }
                 } catch (_: Exception) {}
             }
 
+            inspectAndConfigureAudioEffects(record.audioSessionId, selectedSource)
+
+            Log.i(
+                DIAG_TAG,
+                "AudioRecord READY | source=${audioSourceName(selectedSource)} | " +
+                    "requestedRate=$requestedSampleRate Hz | actualRate=$actualSampleRate Hz | " +
+                    "channelMask=$CHANNEL_IN (MONO) | encoding=$ENCODING (PCM_16BIT) | " +
+                    "bufferSizeBytes=$selectedBufferSize | state=${record.state} | " +
+                    "recordingState=${record.recordingState} | warmupRead=$initialWarmupRead samples | " +
+                    "routing=$preferredDeviceDesc"
+            )
+
             audioRecord = record
-            audioRecord?.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                record.startRecording()
+            }
             if (isMicEnabled) {
                 startAudioTrackIfNeeded()
             }
@@ -495,31 +671,98 @@ class KaraokeMicEngine {
                 }
             }
 
+            val captureRate = actualSampleRate
+            val activeSource = selectedSource
+            val activeBufBytes = selectedBufferSize
+
             processingThread = Thread {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val inChunk = ShortArray(CHUNK_SIZE)
                 val outChunk = ShortArray(CHUNK_SIZE)
 
-                // Accumulator buffer for pitch analysis
+                // Allocate capture buffer sized to match ~32ms (CHUNK_SIZE @ 16kHz) at the actual AudioRecord sample rate
+                val rawChunkSamples = if (captureRate != SAMPLE_RATE) {
+                    kotlin.math.ceil(CHUNK_SIZE.toDouble() * captureRate.toDouble() / SAMPLE_RATE.toDouble())
+                        .toInt()
+                        .coerceAtLeast(CHUNK_SIZE)
+                } else {
+                    CHUNK_SIZE
+                }
+                val rawCaptureBuffer = if (captureRate != SAMPLE_RATE) ShortArray(rawChunkSamples) else null
+
+                // Accumulator buffer for pitch analysis (1024 samples @ 16kHz = 64ms window)
                 val pitchAccumulator = ShortArray(PITCH_BUFFER_SIZE)
-                var pitchAccumPos = 0
                 val pitchWorkerBuffer = ShortArray(PITCH_BUFFER_SIZE)
 
                 var gateGain = 1.0f
                 var prevSample = 0.0f
+                var lastDiagLogElapsedMs = 0L
+                var totalChunksRead = 0L
+                var nonPositiveReadCount = 0L
 
                 while (isRunning.get()) {
-                    val record = audioRecord ?: break
+                    val activeRecord = audioRecord ?: break
 
-                    val read = record.read(inChunk, 0, CHUNK_SIZE)
-                    if (read <= 0) {
-                        try {
-                            Thread.sleep(15)
-                        } catch (_: InterruptedException) {
-                            break
+                    val rawReadCount: Int
+                    val read: Int
+                    if (captureRate != SAMPLE_RATE && rawCaptureBuffer != null) {
+                        val rawRead = activeRecord.read(rawCaptureBuffer, 0, rawCaptureBuffer.size)
+                        rawReadCount = rawRead
+                        if (rawRead <= 0) {
+                            nonPositiveReadCount++
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastDiagLogElapsedMs >= DIAG_LOG_INTERVAL_MS) {
+                                lastDiagLogElapsedMs = now
+                                Log.w(
+                                    DIAG_TAG,
+                                    "AudioRecord.read returned $rawRead (nonPositiveCount=$nonPositiveReadCount) | " +
+                                        "source=${audioSourceName(activeSource)} actualRate=$captureRate " +
+                                        "state=${activeRecord.state} recState=${activeRecord.recordingState}"
+                                )
+                            }
+                            try { Thread.sleep(15) } catch (_: InterruptedException) { break }
+                            continue
                         }
-                        continue
+                        read = downsampleToTargetRate(
+                            sourceBuffer = rawCaptureBuffer,
+                            sourceLength = rawRead,
+                            sourceSampleRate = captureRate,
+                            targetBuffer = inChunk,
+                            maxTargetLength = CHUNK_SIZE,
+                            targetSampleRate = SAMPLE_RATE
+                        )
+                    } else {
+                        val directRead = activeRecord.read(inChunk, 0, CHUNK_SIZE)
+                        rawReadCount = directRead
+                        if (directRead <= 0) {
+                            nonPositiveReadCount++
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastDiagLogElapsedMs >= DIAG_LOG_INTERVAL_MS) {
+                                lastDiagLogElapsedMs = now
+                                Log.w(
+                                    DIAG_TAG,
+                                    "AudioRecord.read returned $directRead (nonPositiveCount=$nonPositiveReadCount) | " +
+                                        "source=${audioSourceName(activeSource)} actualRate=$captureRate " +
+                                        "state=${activeRecord.state} recState=${activeRecord.recordingState}"
+                                )
+                            }
+                            try { Thread.sleep(15) } catch (_: InterruptedException) { break }
+                            continue
+                        }
+                        read = directRead
                     }
+
+                    if (read <= 0) continue
+                    totalChunksRead++
+
+                    // Compute peakShort and RMS from live mic input for VU metering, vocal scoring, and diagnostics
+                    var peakShort = 0
+                    for (i in 0 until read) {
+                        val absVal = abs(inChunk[i].toInt())
+                        if (absVal > peakShort) peakShort = absVal
+                    }
+                    val currentPeak = (peakShort / 3200f).coerceIn(0f, 1f)
+                    _micLevelFlow.value = currentPeak
 
                     if (isMicEnabled) {
                         val track = audioTrack
@@ -552,19 +795,12 @@ class KaraokeMicEngine {
                             writePosition = dspResult.writeIndex
                             gateGain = dspResult.lastGateGain
                             prevSample = dspResult.lastPrevSample
-                            _micLevelFlow.value = dspResult.peakLevel
 
                             track.write(outChunk, 0, read)
                         }
                     } else {
                         // Speaker monitor muted: do NOT write silence to AudioTrack.
                         delayBuffer.fill(0f)
-                        var peakShort = 0
-                        for (i in 0 until read) {
-                            val absVal = kotlin.math.abs(inChunk[i].toInt())
-                            if (absVal > peakShort) peakShort = absVal
-                        }
-                        _micLevelFlow.value = (peakShort / 32767f).coerceIn(0f, 1f)
                     }
 
                     // Phase 27 Performance Audio Recording: pass live PCM to recorder
@@ -573,33 +809,62 @@ class KaraokeMicEngine {
                         rec.writePcmData(if (isMicEnabled) outChunk else inChunk, read)
                     }
 
-                    // Real-Time Vocal Pitch Detection: runs continuously from raw microphone input
-                    // regardless of whether speaker monitoring/echo is muted or unmuted.
+                    // Real-Time Vocal Pitch Detection: runs continuously from raw 16kHz-normalized microphone input
+                    // with 50% sliding-window overlap on every audio chunk (~32ms)
                     if (isPitchDetectionEnabled && !pitchExecutor.isShutdown) {
-                        val toCopy = minOf(read, PITCH_BUFFER_SIZE - pitchAccumPos)
-                        System.arraycopy(inChunk, 0, pitchAccumulator, pitchAccumPos, toCopy)
-                        pitchAccumPos += toCopy
+                        val slideSize = minOf(read, PITCH_BUFFER_SIZE)
+                        System.arraycopy(pitchAccumulator, slideSize, pitchAccumulator, 0, PITCH_BUFFER_SIZE - slideSize)
+                        System.arraycopy(inChunk, 0, pitchAccumulator, PITCH_BUFFER_SIZE - slideSize, slideSize)
 
-                        if (pitchAccumPos >= PITCH_BUFFER_SIZE) {
-                            pitchAccumPos = 0
+                        // Concurrency gate: if worker thread is still computing pitch for previous frame,
+                        // drop this frame instead of queueing unbounded tasks.
+                        if (isPitchAnalyzing.compareAndSet(false, true)) {
+                            System.arraycopy(pitchAccumulator, 0, pitchWorkerBuffer, 0, PITCH_BUFFER_SIZE)
+                            val chunkPeakShortSnap = peakShort
+                            val chunkPeakNormSnap = currentPeak
+                            val rawReadSnap = rawReadCount
+                            val downsampledReadSnap = read
+                            val chunkIndexSnap = totalChunksRead
+                            try {
+                                pitchExecutor.execute {
+                                    try {
+                                        // YIN CMNDF is scale-invariant; pass unclipped 16-bit PCM directly
+                                        // so mixed-amplitude sliding windows are never hard-clipped.
+                                        val windowRms = calculateNormalizedRms(pitchWorkerBuffer, PITCH_BUFFER_SIZE)
+                                        _micRmsFlow.value = windowRms
+                                        val result = pitchDetector.detectPitch(pitchWorkerBuffer, targetGuideFreqHz = targetGuideFrequencyHz)
+                                        _pitchFlow.value = result
 
-                            // Concurrency gate: if worker thread is still computing pitch for previous frame,
-                            // drop this frame instead of queueing unbounded tasks.
-                            // This prevents 100% CPU starvation, input lag, and Bluetooth packet drops on Android TV.
-                            if (isPitchAnalyzing.compareAndSet(false, true)) {
-                                System.arraycopy(pitchAccumulator, 0, pitchWorkerBuffer, 0, PITCH_BUFFER_SIZE)
-                                try {
-                                    pitchExecutor.execute {
-                                        try {
-                                            val result = pitchDetector.detectPitch(pitchWorkerBuffer)
-                                            _pitchFlow.value = result
-                                        } finally {
-                                            isPitchAnalyzing.set(false)
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (now - lastDiagLogElapsedMs >= DIAG_LOG_INTERVAL_MS) {
+                                            lastDiagLogElapsedMs = now
+                                            val classification = when {
+                                                windowRms < 0.0002f -> "SILENCE"
+                                                result == null -> "UNVOICED_OR_LOW_CLARITY"
+                                                else -> "VALID_PITCH"
+                                            }
+                                            val freqStr = result?.let { String.format(Locale.US, "%.1fHz", it.frequencyHz) } ?: "none"
+                                            val noteStr = result?.noteName ?: "-"
+                                            val confStr = result?.let { String.format(Locale.US, "%.2f", it.clarity) } ?: "0.00"
+                                            val rmsStr = String.format(Locale.US, "%.5f", windowRms)
+                                            val peakStr = String.format(Locale.US, "%.4f", chunkPeakNormSnap)
+
+                                            Log.d(
+                                                DIAG_TAG,
+                                                "Frame#$chunkIndexSnap | src=${audioSourceName(activeSource)} " +
+                                                    "rate=${captureRate}->${SAMPLE_RATE}Hz buf=${activeBufBytes}B | " +
+                                                    "read=$rawReadSnap(${downsampledReadSnap}@16k) " +
+                                                    "state=${activeRecord.state}/${activeRecord.recordingState} | " +
+                                                    "rms=$rmsStr peakShort=$chunkPeakShortSnap peakLvl=$peakStr | " +
+                                                    "pitch=$freqStr ($noteStr) conf=$confStr status=$classification"
+                                            )
                                         }
+                                    } finally {
+                                        isPitchAnalyzing.set(false)
                                     }
-                                } catch (_: Exception) {
-                                    isPitchAnalyzing.set(false)
                                 }
+                            } catch (_: Exception) {
+                                isPitchAnalyzing.set(false)
                             }
                         }
                     }
@@ -612,11 +877,122 @@ class KaraokeMicEngine {
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun tryCreateAndVerifyRecord(
+        source: Int,
+        requestedRate: Int,
+        recordBufSize: Int,
+        probeBuf: ShortArray
+    ): Pair<AudioRecord, Int>? {
+        // 1. Try modern AudioRecord.Builder
+        try {
+            val candidate = AudioRecord.Builder()
+                .setAudioSource(source)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(ENCODING)
+                        .setSampleRate(requestedRate)
+                        .setChannelMask(CHANNEL_IN)
+                        .build()
+                )
+                .setBufferSizeInBytes(recordBufSize)
+                .build()
+            val verified = verifyCandidateRecord(candidate, source, requestedRate, recordBufSize, probeBuf, isLegacy = false)
+            if (verified != null) return verified
+        } catch (t: Throwable) {
+            Log.d(DIAG_TAG, "Builder failed for source=${audioSourceName(source)} rate=$requestedRate: ${t.message}")
+        }
+
+        // 2. Fallback to legacy constructor
+        try {
+            @Suppress("DEPRECATION")
+            val candidate = AudioRecord(source, requestedRate, CHANNEL_IN, ENCODING, recordBufSize)
+            val verified = verifyCandidateRecord(candidate, source, requestedRate, recordBufSize, probeBuf, isLegacy = true)
+            if (verified != null) return verified
+        } catch (t: Throwable) {
+            Log.d(DIAG_TAG, "Legacy ctor failed for source=${audioSourceName(source)} rate=$requestedRate: ${t.message}")
+        }
+
+        return null
+    }
+
+    private fun verifyCandidateRecord(
+        candidate: AudioRecord,
+        source: Int,
+        requestedRate: Int,
+        recordBufSize: Int,
+        probeBuf: ShortArray,
+        isLegacy: Boolean
+    ): Pair<AudioRecord, Int>? {
+        try {
+            if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                Log.d(
+                    DIAG_TAG,
+                    "Candidate uninitialized (${if (isLegacy) "legacy" else "builder"}): " +
+                        "source=${audioSourceName(source)} reqRate=$requestedRate state=${candidate.state}"
+                )
+                candidate.release()
+                return null
+            }
+
+            candidate.startRecording()
+            if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                Log.d(
+                    DIAG_TAG,
+                    "Candidate failed to enter RECORDSTATE_RECORDING: " +
+                        "source=${audioSourceName(source)} reqRate=$requestedRate recState=${candidate.recordingState}"
+                )
+                try { candidate.stop() } catch (_: Exception) {}
+                candidate.release()
+                return null
+            }
+
+            // Perform a quick synchronous probe read to confirm the Samsung/OEM AudioHAL
+            // actually delivers PCM samples for this (source, rate) pair.
+            val probeSamples = minOf(probeBuf.size, recordBufSize / 2).coerceAtLeast(64)
+            val probeRead = candidate.read(probeBuf, 0, probeSamples)
+            val actualRate = candidate.sampleRate
+            if (probeRead > 0 && actualRate > 0) {
+                Log.i(
+                    TAG,
+                    "AudioRecord acquired (${if (isLegacy) "legacy" else "builder"})! " +
+                        "source=${audioSourceName(source)}, requestedRate=$requestedRate, actualRate=$actualRate, " +
+                        "bufferSize=$recordBufSize, probeRead=$probeRead"
+                )
+                return candidate to probeRead
+            } else {
+                Log.w(
+                    DIAG_TAG,
+                    "Candidate probe read failed (probeRead=$probeRead, actualRate=$actualRate) for " +
+                        "source=${audioSourceName(source)} reqRate=$requestedRate; releasing and trying next."
+                )
+                try { candidate.stop() } catch (_: Exception) {}
+                candidate.release()
+                return null
+            }
+        } catch (t: Throwable) {
+            Log.w(
+                DIAG_TAG,
+                "Candidate verification exception for source=${audioSourceName(source)} reqRate=$requestedRate: ${t.message}"
+            )
+            try { candidate.stop() } catch (_: Exception) {}
+            try { candidate.release() } catch (_: Exception) {}
+            return null
+        }
+    }
+
     /**
      * Stops the audio capture and playback loop.
      */
-    fun stop() {
-        isRunning.set(false)
+    fun stop() = synchronized(lifecycleLock) {
+        val wasRunning = isRunning.getAndSet(false)
+        val recordToStop = audioRecord
+        val threadToStop = processingThread
+        if (!wasRunning && recordToStop == null && threadToStop == null) {
+            return
+        }
+
+        Log.i(TAG, "stop() called (wasRunning=$wasRunning).")
         _pitchFlow.value = null
         _micLevelFlow.value = 0f
         isPitchAnalyzing.set(false)
@@ -634,16 +1010,21 @@ class KaraokeMicEngine {
             isBluetoothScoActive = false
         }
 
+        // Stop AudioRecord BEFORE joining processingThread so any blocking AudioRecord.read()
+        // inside Samsung/OEM AudioHAL unblocks immediately.
         try {
-            processingThread?.interrupt()
-            processingThread?.join(500)
+            recordToStop?.stop()
+        } catch (_: Exception) {}
+
+        try {
+            threadToStop?.interrupt()
+            threadToStop?.join(500)
         } catch (_: Exception) {}
         processingThread = null
 
         try {
-            audioRecord?.stop()
+            recordToStop?.release()
         } catch (_: Exception) {}
-        audioRecord?.release()
         audioRecord = null
 
         stopAudioTrack()
@@ -652,7 +1033,7 @@ class KaraokeMicEngine {
     /**
      * Releases all audio resources and clears delay memory.
      */
-    fun release() {
+    fun release() = synchronized(lifecycleLock) {
         stop()
         try {
             pitchExecutor.shutdownNow()

@@ -18,6 +18,8 @@ pub struct RustAudioSynth {
     target_gain: f32,
     fade_step: f32,
     pending_all_sound_off_at_zero: bool,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
 }
 
 impl RustAudioSynth {
@@ -35,6 +37,8 @@ impl RustAudioSynth {
             target_gain: 1.0,
             fade_step: 0.0,
             pending_all_sound_off_at_zero: false,
+            scratch_left: vec![0.0f32; 2048],
+            scratch_right: vec![0.0f32; 2048],
         }
     }
 
@@ -122,9 +126,15 @@ impl RustAudioSynth {
         }
         let frame_count = out.len() / 2;
         let has_synth = if let Some(ref mut synth) = self.synth {
-            let mut left = vec![0.0f32; frame_count];
-            let mut right = vec![0.0f32; frame_count];
-            synth.render(&mut left, &mut right);
+            if self.scratch_left.len() < frame_count {
+                self.scratch_left.resize(frame_count, 0.0);
+                self.scratch_right.resize(frame_count, 0.0);
+            }
+            let left = &mut self.scratch_left[..frame_count];
+            let right = &mut self.scratch_right[..frame_count];
+            left.fill(0.0);
+            right.fill(0.0);
+            synth.render(left, right);
 
             for i in 0..frame_count {
                 if (self.master_gain - self.target_gain).abs() > 0.0001 {
@@ -141,7 +151,7 @@ impl RustAudioSynth {
                 right[i] *= g;
             }
 
-            crate::dsp::process_global_dsp_stereo(&mut left, &mut right, self.sample_rate);
+            crate::dsp::process_global_dsp_stereo(left, right, self.sample_rate);
 
             for i in 0..frame_count {
                 out[i * 2] = left[i];
@@ -290,6 +300,21 @@ pub fn ensure_global_synth_sample_rate(sample_rate: i32) -> bool {
     } else {
         false
     }
+}
+
+/// Initializes `GLOBAL_SYNTH` at `sample_rate` (44100/48000) and mounts `sf_path` if provided and not already loaded.
+pub fn init_or_update_android_synth(sf_path: &str, sample_rate: i32) -> bool {
+    if !ensure_global_synth_sample_rate(sample_rate) {
+        return false;
+    }
+    let clean_path = sf_path.trim();
+    if clean_path.is_empty() {
+        return true;
+    }
+    if get_global_soundfont_path() == clean_path && get_global_instrument_count() > 0 {
+        return true;
+    }
+    load_global_soundfont(clean_path)
 }
 
 /// Zero-Freeze Async SoundFont Loading: performs disk I/O, parsing, and synthesizer creation

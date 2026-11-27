@@ -58,24 +58,50 @@ data class AlternatingLyricsState(
 )
 
 /**
+ * Distinct singer turn identifiers in Duet Battle Mode.
+ */
+enum class DuetSingerTurn {
+    SINGER_1,
+    SINGER_2,
+    BOTH
+}
+
+/**
  * Professional Duet Stanza Resolver for Duet Battle Mode.
  *
  * 1. Explicit Tag Parsing: Detects P1:, P2:, Both: tags in lyric lines.
  * 2. Relaxed 4-Line Stanzas (~25s per Singer): For standard songs without tags.
  *
- * Stanzas 0, 3, 6... (Verse 1, 3...): Singer 1 (Neon Cyan #00F5FF)
- * Stanzas 1, 4, 7... (Verse 2, 4...): Singer 2 (Bright Neon Red #FF1744)
- * Stanzas 2, 5, 8... (Chorus / Hook): BOTH SINGERS TOGETHER! (Glow Gold #FFD700)
+ * Singer 1 Turn: Cyan Blue (#00F5FF)
+ * Singer 2 Turn: Neon Red (#FF1744)
+ * Both / Chorus: Neon Gold (#FFD700)
  */
 object DuetStanzaResolver {
+    fun resolveTurn(lines: List<LyricLine>, currentLineIndex: Int, currentPositionMs: Long = 0L): DuetSingerTurn {
+        if (lines.isEmpty() || currentLineIndex !in lines.indices) {
+            val timeStanza = (currentPositionMs / 15000L).toInt()
+            return if (timeStanza % 2 == 0) DuetSingerTurn.SINGER_1 else DuetSingerTurn.SINGER_2
+        }
+
+        val currentLineText = lines[currentLineIndex].text.trim().lowercase(java.util.Locale.ROOT)
+        when {
+            currentLineText.startsWith("both:") || currentLineText.startsWith("duet:") || currentLineText.startsWith("together:") || currentLineText.startsWith("all:") -> return DuetSingerTurn.BOTH
+            currentLineText.startsWith("p1:") || currentLineText.startsWith("s1:") || currentLineText.startsWith("1:") || currentLineText.startsWith("male:") || currentLineText.startsWith("🩵") || currentLineText.startsWith("🔵") -> return DuetSingerTurn.SINGER_1
+            currentLineText.startsWith("p2:") || currentLineText.startsWith("s2:") || currentLineText.startsWith("2:") || currentLineText.startsWith("female:") || currentLineText.startsWith("🔴") || currentLineText.startsWith("🟡") -> return DuetSingerTurn.SINGER_2
+        }
+
+        val stanzaCount = getStanzaIndex(lines, currentLineIndex)
+        return if (stanzaCount % 2 == 0) DuetSingerTurn.SINGER_1 else DuetSingerTurn.SINGER_2
+    }
+
     fun getStanzaIndex(lines: List<LyricLine>, currentLineIndex: Int): Int {
         if (lines.isEmpty() || currentLineIndex !in lines.indices) return 0
 
         // 1. Explicit Tag Detection (P1:, P2:, Both:)
         val currentLineText = lines[currentLineIndex].text.trim().lowercase(java.util.Locale.ROOT)
         when {
-            currentLineText.startsWith("p1:") || currentLineText.startsWith("s1:") || currentLineText.startsWith("1:") || currentLineText.startsWith("male:") -> return 0
-            currentLineText.startsWith("p2:") || currentLineText.startsWith("s2:") || currentLineText.startsWith("2:") || currentLineText.startsWith("female:") -> return 1
+            currentLineText.startsWith("p1:") || currentLineText.startsWith("s1:") || currentLineText.startsWith("1:") || currentLineText.startsWith("male:") || currentLineText.startsWith("🩵") || currentLineText.startsWith("🔵") -> return 0
+            currentLineText.startsWith("p2:") || currentLineText.startsWith("s2:") || currentLineText.startsWith("2:") || currentLineText.startsWith("female:") || currentLineText.startsWith("🔴") || currentLineText.startsWith("🟡") -> return 1
             currentLineText.startsWith("both:") || currentLineText.startsWith("duet:") || currentLineText.startsWith("together:") || currentLineText.startsWith("all:") -> return 2
         }
 
@@ -88,8 +114,8 @@ object DuetStanzaResolver {
             val gapMs = currLine.timestampMs - prevLine.endTimestampMs
             linesInStanza++
 
-            // Switch stanza every 4 lines OR on a major instrumental pause >= 4500ms
-            if (linesInStanza >= 4 || gapMs >= 4500L) {
+            // Switch stanza every 4 lines OR on a major instrumental pause >= 2800ms
+            if (linesInStanza >= 4 || gapMs >= 2800L) {
                 stanzaCount++
                 linesInStanza = 0
             }
@@ -343,9 +369,12 @@ fun KaraokeRollingLyricsView(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
+        val displayLines = remember(lines) {
+            com.example.midikaraokeplayer.lyrics.LyricSentenceCaseFormatter.formatLines(lines)
+        }
         if (isLandscape) {
             LandscapeTwoLineLyrics(
-                lines = lines,
+                lines = displayLines,
                 activeLyricIndex = activeLyricIndex,
                 currentPositionMs = currentPositionMs,
                 onSeekToLine = onSeekToLine,
@@ -365,7 +394,7 @@ fun KaraokeRollingLyricsView(
             )
         } else {
             PortraitAdaptiveLyrics(
-                lines = lines,
+                lines = displayLines,
                 activeLyricIndex = activeLyricIndex,
                 currentPositionMs = currentPositionMs,
                 onSeekToLine = onSeekToLine,

@@ -113,97 +113,51 @@ class BgvManager(private val context: Context) {
     var lastSelectedSongBgv: VideoBackgroundInfo? = null
         private set
 
-    private val cachedDefaultBgvs = mutableMapOf<String, VideoBackgroundInfo>()
+    private val defaultBundledBgvInfo = VideoBackgroundInfo(
+        uri = Uri.parse("asset:///defaultbgv/cyber_punk.mp4"),
+        fileName = "cyber_punk.mp4",
+        fileSizeFormatted = "Bundled",
+        isMuted = true,
+        isMp4KaraokeMode = false
+    )
+
+    init {
+        purgeStaleExtractedBgvs()
+    }
 
     /**
-     * Retrieves or extracts the official original default idle BGV.
-     * When isLandscape is true (Android TV / landscape phone), uses BossingKaraokeBGVLandscape.mp4.
-     * When isLandscape is false (portrait phone), uses BosSingKaraoke.mp4.
-     * Used when the karaoke player is idle (no active song playing) or after a song ends.
+     * Purges any legacy video files copied to internal filesDir in prior versions to save flash storage.
      */
-    fun getDefaultIdleBgv(isLandscape: Boolean = false): VideoBackgroundInfo? {
-        val targetName = if (isLandscape) "BossingKaraokeBGVLandscape.mp4" else "BosSingKaraoke.mp4"
-        cachedDefaultBgvs[targetName]?.let { return it }
-        val bgvInfo = extractDefaultBgv("bossingBGVbundled.mp4")
-            ?: extractDefaultBgv("bossingBGVbundled_optimized.mp4")
-            ?: extractDefaultBgv("bossingBGV.mp4")
-            ?: extractDefaultBgv("bossingBGV1.mp4")
-            ?: extractDefaultBgv("ColorfulMusicNotes.mp4")
-            ?: extractDefaultBgv("Colorful Music Notes.mp4")
-            ?: extractDefaultBgv(targetName)
-            ?: extractDefaultBgv("BosSingKaraoke.mp4")
-        if (bgvInfo != null) {
-            cachedDefaultBgvs[targetName] = bgvInfo
-            return bgvInfo
-        }
-        return null
-    }
-
-    fun getDefaultLandscapeBgv(): VideoBackgroundInfo? = getDefaultIdleBgv(isLandscape = true)
-    fun getDefaultPortraitBgv(): VideoBackgroundInfo? = getDefaultIdleBgv(isLandscape = false)
-
-    private fun extractDefaultBgv(fileName: String): VideoBackgroundInfo? {
-        try {
-            val assetManager = context.assets
-            val assetList = try { assetManager.list("defaultbgv") } catch (_: Exception) { null }
-            if (assetList == null || !assetList.contains(fileName)) {
-                // If asset is not bundled, remove any old extracted file in filesDir
-                try {
-                    val destDir = File(context.filesDir, "defaultbgv")
-                    val oldFile = File(destDir, fileName)
-                    if (oldFile.exists()) {
-                        oldFile.delete()
-                    }
-                } catch (_: Exception) {}
-                return null
-            }
-
+    fun purgeStaleExtractedBgvs() {
+        runCatching {
             val destDir = File(context.filesDir, "defaultbgv")
-            if (!destDir.exists()) {
-                destDir.mkdirs()
+            if (destDir.exists()) {
+                destDir.deleteRecursively()
             }
-            val targetFile = File(destDir, fileName)
-            val assetPath = "defaultbgv/$fileName"
-            var needsExtract = !targetFile.exists() || targetFile.length() == 0L
-
-            if (!needsExtract) {
-                try {
-                    val fd = assetManager.openFd(assetPath)
-                    if (targetFile.length() != fd.length) {
-                        needsExtract = true
-                    }
-                    fd.close()
-                } catch (_: Exception) {
-                    // For asset files where openFd is not available (compressed assets),
-                    // if targetFile already exists with a valid size (>= 1MB), do NOT re-extract
-                    if (targetFile.length() < 1024L * 1024L) {
-                        needsExtract = true
-                    }
-                }
-            }
-
-            if (needsExtract) {
-                assetManager.open(assetPath).use { input ->
-                    targetFile.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 65536)
-                    }
-                }
-            }
-
-            if (targetFile.exists() && targetFile.length() > 0) {
-                return VideoBackgroundInfo(
-                    uri = Uri.fromFile(targetFile),
-                    fileName = fileName,
-                    fileSizeFormatted = formatFileSize(targetFile.length()),
-                    isMuted = true,
-                    isMp4KaraokeMode = false
-                )
-            }
-        } catch (_: Exception) {
-            return null
         }
-        return null
     }
+
+    /**
+     * Retrieves the official default background video ("cyber_punk.mp4").
+     * Streams directly from uncompressed APK assets via "asset:///defaultbgv/cyber_punk.mp4" with zero disk copying.
+     */
+    fun getDefaultIdleBgv(isLandscape: Boolean = false): VideoBackgroundInfo {
+        return defaultBundledBgvInfo
+    }
+
+    /**
+     * Retrieves the official default active song BGV ("cyber_punk.mp4").
+     * Used as the dynamic background video during songs when no user video exists in BosSing/BGV/.
+     */
+    fun getDefaultSongBgv(): VideoBackgroundInfo = defaultBundledBgvInfo
+
+    /**
+     * Retrieves the official animated "Select A Song" stage banner video URI directly from uncompressed assets.
+     */
+    fun getSelectASongBannerUri(): Uri = Uri.parse("asset:///defaultbgv/select_a_song.mp4")
+
+    fun getDefaultLandscapeBgv(): VideoBackgroundInfo = defaultBundledBgvInfo
+    fun getDefaultPortraitBgv(): VideoBackgroundInfo = defaultBundledBgvInfo
 
     /**
      * Retrieves the initial BGV video (e.g. at app launch).
@@ -228,7 +182,11 @@ class BgvManager(private val context: Context) {
         if (videoFiles.isEmpty()) {
             refreshVideoList()
         }
-        if (videoFiles.isEmpty()) return null
+        if (videoFiles.isEmpty()) {
+            val defaultSong = getDefaultSongBgv()
+            lastSelectedSongBgv = defaultSong
+            return defaultSong
+        }
         if (isAutoMode) {
             if (currentIndex < 0 || currentIndex >= videoFiles.size) {
                 currentIndex = kotlin.random.Random.nextInt(videoFiles.size)
@@ -250,7 +208,11 @@ class BgvManager(private val context: Context) {
      */
     fun cycleNextBgvMode(): VideoBackgroundInfo? {
         refreshVideoList()
-        if (videoFiles.isEmpty()) return null
+        if (videoFiles.isEmpty()) {
+            val defaultSong = getDefaultSongBgv()
+            lastSelectedSongBgv = defaultSong
+            return defaultSong
+        }
 
         if (isAutoMode) {
             // From Auto -> Switch to manual BGV 1
@@ -283,7 +245,11 @@ class BgvManager(private val context: Context) {
      */
     fun pickBgvForNewSong(): VideoBackgroundInfo? {
         refreshVideoList()
-        if (videoFiles.isEmpty()) return null
+        if (videoFiles.isEmpty()) {
+            val defaultSong = getDefaultSongBgv()
+            lastSelectedSongBgv = defaultSong
+            return defaultSong
+        }
 
         if (isAutoMode) {
             val nextIdx = if (videoFiles.size > 1) {

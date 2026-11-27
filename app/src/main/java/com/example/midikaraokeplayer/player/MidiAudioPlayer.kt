@@ -21,11 +21,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
+import com.example.midikaraokeplayer.model.MelodyGuideMode
 import com.example.midikaraokeplayer.model.SynthesizerEngineType
 
 /**
@@ -41,7 +43,54 @@ data class PlaybackState(
     val durationFormatted: String = "00:00",
     val progress: Float = 0f,
     val error: String? = null
-)
+) {
+    /**
+     * Synchronizes [PlaybackState] on a tracking tick when the native playback engine is actively playing.
+     */
+    fun onEngineTrackingTick(currentMs: Long, isFadingOut: Boolean = false): PlaybackState {
+        val safePosition = currentMs.coerceAtLeast(0L)
+        val computedProgress = if (durationMs > 0) (safePosition.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+        return copy(
+            isPlaying = !isFadingOut,
+            currentPositionMs = safePosition,
+            currentPositionFormatted = formatDurationTime(safePosition),
+            progress = computedProgress
+        )
+    }
+
+    /**
+     * Transitions [PlaybackState] when playback reaches natural completion.
+     */
+    fun onPlaybackCompleted(): PlaybackState {
+        return copy(
+            isPlaying = false,
+            currentPositionMs = durationMs,
+            currentPositionFormatted = formatDurationTime(durationMs),
+            progress = 1f
+        )
+    }
+
+    /**
+     * Transitions [PlaybackState] when playback is stopped and rewound to 00:00.
+     */
+    fun onPlaybackStopped(): PlaybackState {
+        return copy(
+            isPlaying = false,
+            currentPositionMs = 0L,
+            currentPositionFormatted = "00:00",
+            progress = 0f
+        )
+    }
+
+    companion object {
+        fun formatDurationTime(millis: Long): String {
+            val totalSeconds = millis.coerceAtLeast(0L) / 1000
+            val minutes = totalSeconds / 60
+            val seconds = totalSeconds % 60
+            return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds)
+        }
+    }
+}
 
 /**
  * Phase 11: Production-grade Native Android MIDI Playback Synthesizer Engine.
@@ -59,11 +108,19 @@ class MidiAudioPlayer(
     private val context: Context,
     private val coroutineScope: CoroutineScope
 ) {
-    var synthEngineType: SynthesizerEngineType = SynthesizerEngineType.SONIVOX_NATIVE
+    var synthEngineType: SynthesizerEngineType = SynthesizerEngineType.BASSMIDI_HD
     var soundFontManager: SoundFontManager? = null
+        set(value) {
+            field = value
+            value?.onSoundFontChangedListener = {
+                refreshSoundFonts()
+            }
+        }
 
     private val bassSynthesizer = BassMidiSynthesizer(context)
+    private val rustSynthesizer = RustAndroidMidiEngine(context)
     private var isUsingBassMidi = false
+    private var isUsingRustSynth = false
 
     private var mediaPlayer: MediaPlayer? = null
     private var progressTrackingJob: Job? = null
@@ -75,6 +132,16 @@ class MidiAudioPlayer(
     // Spatial MIDI Instrument Reverb Effect Engine
     private var presetReverb: PresetReverb? = null
 
+    /**
+     * Dedicated BASSMIDI Output Gain Multiplier (0.5f to 2.5f).
+     * 1.0f = Standard, 1.5f = +3.5 dB (Sonivox Match), 2.0f = Maximum Loudness (+6 dB).
+     */
+    var bassMidiGainMultiplier: Float = 1.45f
+        set(value) {
+            field = value.coerceIn(0.5f, 2.5f)
+            applyVolume()
+        }
+
     var midiReverbLevel: Float = 0.35f
         set(value) {
             field = value.coerceIn(0.0f, 1.0f)
@@ -82,6 +149,10 @@ class MidiAudioPlayer(
         }
 
     fun applyReverbEffect() {
+        if (isUsingRustSynth) {
+            rustSynthesizer.setReverbLevel(midiReverbLevel)
+            return
+        }
         if (isUsingBassMidi) {
             bassSynthesizer.setReverbLevel(midiReverbLevel)
             return
@@ -108,29 +179,39 @@ class MidiAudioPlayer(
 
     /**
      * Dynamically refreshes the mounted Primary GM and Secondary HD SoundFont banks
-     * on the active BASSMIDI stream without interrupting playback.
+     * on the active synthesizer without interrupting playback.
      */
     fun refreshSoundFonts() {
         val sfMgr = soundFontManager ?: return
         val primaryFile = sfMgr.getSoundFontFile(sfMgr.getActiveSoundFont())
         val secInfo = secondarySoundFont ?: sfMgr.getSecondarySoundFont()
         val secondaryFile = secInfo?.let { sfMgr.getSoundFontFile(it) }
-        bassSynthesizer.loadSoundFonts(primaryFile, secondaryFile)
+        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+            rustSynthesizer.loadSoundFont(primaryFile)
+        }
+        if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD || bassSynthesizer.hasLoadedSoundFonts()) {
+            bassSynthesizer.loadSoundFonts(primaryFile, secondaryFile)
+        }
     }
 
     /**
-     * Hot-swaps the active synthesizer engine (Native Sonivox <-> BASSMIDI HD)
+     * Hot-swaps the active synthesizer engine (BASSMIDI HD <-> RustySynth Beta <-> Native Sonivox)
      * in real time while preserving exact playback state and millisecond position.
      */
     fun switchSynthesizerEngine(newEngine: SynthesizerEngineType, currentSpeedMultiplier: Float = 1.0f) {
-        if (synthEngineType == newEngine && ((newEngine == SynthesizerEngineType.BASSMIDI_HD) == isUsingBassMidi)) {
+        val alreadyOnRequested = synthEngineType == newEngine && when (newEngine) {
+            SynthesizerEngineType.BASSMIDI_HD -> isUsingBassMidi && !isUsingRustSynth
+            SynthesizerEngineType.RUSTYSYNTH_BETA -> isUsingRustSynth && !isUsingBassMidi
+            SynthesizerEngineType.SONIVOX_NATIVE -> !isUsingBassMidi && !isUsingRustSynth
+        }
+        if (alreadyOnRequested) {
             return
         }
         synthEngineType = newEngine
         val uri = currentUri
         if (uri == null || uri == Uri.EMPTY) return
 
-        val wasPlaying = _state.value.isPlaying
+        val wasPlaying = isEngineActivelyPlaying() || _state.value.isPlaying
         val currentProgress = _state.value.progress
 
         loadMidi(uri, autoPlay = wasPlaying).onSuccess {
@@ -143,12 +224,48 @@ class MidiAudioPlayer(
         }
     }
 
+    fun isUsingRustAudioEngine(): Boolean = isUsingRustSynth
+
+    fun setKeyTranspose(semitones: Int) {
+        rustSynthesizer.setKeyTranspose(semitones)
+    }
+
+    fun setMelodyGuideMode(mode: MelodyGuideMode, customVolume: Float) {
+        val modeInt = when (mode) {
+            MelodyGuideMode.OFF -> 0
+            MelodyGuideMode.SOFT -> 1
+            MelodyGuideMode.FULL -> 2
+            MelodyGuideMode.AUTO -> 3
+        }
+        rustSynthesizer.setMelodyGuideMode(modeInt, customVolume)
+    }
+
+    fun triggerAudioPanic() {
+        if (isUsingRustSynth) {
+            rustSynthesizer.triggerAudioPanic()
+        }
+    }
+
     // Dual SoundFont HD Overlay Bank
     var secondarySoundFont: com.example.midikaraokeplayer.model.SoundFontInfo? = null
 
     // Smooth Musical Fade-Out Controller
     private var fadeJob: Job? = null
+    @Volatile
+    private var isFadingOut: Boolean = false
     private var fadeMultiplier: Float = 1.0f
+
+    /**
+     * Returns true when the underlying native playback engine (BASSMIDI, RustySynth, or MediaPlayer)
+     * is actively playing audio.
+     */
+    fun isEngineActivelyPlaying(): Boolean {
+        return when {
+            isUsingRustSynth -> runCatching { rustSynthesizer.isPlaying() }.getOrDefault(false)
+            isUsingBassMidi -> runCatching { bassSynthesizer.isPlaying() }.getOrDefault(false)
+            else -> runCatching { mediaPlayer?.isPlaying == true }.getOrDefault(false)
+        }
+    }
 
     /**
      * Intelligent volume normalization gain multiplier (0.5f to 1.5f).
@@ -253,6 +370,27 @@ class MidiAudioPlayer(
         }.getOrNull()
     }
 
+    private fun resolveMidiBytesForRust(uri: Uri): ByteArray? {
+        val scheme = uri.scheme
+        if (scheme == ContentResolver.SCHEME_FILE || scheme == null || scheme.isEmpty()) {
+            val candidatePaths = listOfNotNull(
+                uri.path,
+                uri.path?.let { Uri.decode(it) },
+                uri.encodedPath,
+                uri.toString().removePrefix("file://")
+            ).distinct()
+            for (p in candidatePaths) {
+                val file = File(p)
+                if (file.exists() && file.canRead() && file.length() >= 14L) {
+                    return runCatching { file.readBytes() }.getOrNull()
+                }
+            }
+        }
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()?.takeIf { it.size >= 14 }
+    }
+
     /**
      * Loads a validated MIDI file URI into the player engine.
      */
@@ -261,149 +399,241 @@ class MidiAudioPlayer(
             return Result.failure(IllegalArgumentException("Invalid empty MIDI URI"))
         }
         return runCatching {
-            release()
+            // Keep SoundFonts cached in memory between songs to eliminate multi-second reloading delays
+            releasePlayback(keepSoundFonts = true)
             currentUri = uri
 
             fadeJob?.cancel()
             fadeJob = null
+            isFadingOut = false
             fadeMultiplier = 1.0f
 
             isUsingBassMidi = false
+            isUsingRustSynth = false
 
-            // High-Definition BASSMIDI Engine Attempt (if selected by user)
-            if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD) {
+            // Experimental RustySynth (rust_core + AudioTrack PCM Bridge)
+            if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
                 runCatching {
-                    refreshSoundFonts()
+                    if (!rustSynthesizer.hasLoadedSoundFont()) {
+                        refreshSoundFonts()
+                    }
+                    val midiBytes = resolveMidiBytesForRust(uri)
+                    if (midiBytes != null && rustSynthesizer.loadMidiBytes(midiBytes)) {
+                        isUsingRustSynth = true
+                        rustSynthesizer.setReverbLevel(midiReverbLevel)
+                        rustSynthesizer.setVocalDuckingEnabled(isVocalDuckingEnabled)
+                        val duration = rustSynthesizer.getDurationMs()
+                        _state.update { current ->
+                            PlaybackState(
+                                isPlaying = false,
+                                currentPositionMs = 0L,
+                                durationMs = duration,
+                                isMuted = current.isMuted,
+                                volume = current.volume,
+                                currentPositionFormatted = "00:00",
+                                durationFormatted = formatTime(duration),
+                                progress = 0f,
+                                error = null
+                            )
+                        }
+                        applyVolume()
+                        if (autoPlay) {
+                            play()
+                        }
+                    }
+                }.onFailure { e ->
+                    isUsingRustSynth = false
+                    Log.w("MidiAudioPlayer", "RustySynth initialization failed: ${e.message}, falling back")
+                }
+            }
+
+            // High-Definition BASSMIDI Engine Attempt (Default)
+            if (!isUsingRustSynth && synthEngineType == SynthesizerEngineType.BASSMIDI_HD) {
+                runCatching {
+                    if (!bassSynthesizer.hasLoadedSoundFonts()) {
+                        refreshSoundFonts()
+                    }
                     val bassFile = resolveMidiFileForBass(uri)
                     if (bassFile != null && bassSynthesizer.loadMidi(bassFile)) {
                         isUsingBassMidi = true
                         bassSynthesizer.setReverbLevel(midiReverbLevel)
                         val duration = bassSynthesizer.getDurationMs()
-                        _state.value = PlaybackState(
-                            isPlaying = false,
-                            currentPositionMs = 0L,
-                            durationMs = duration,
-                            isMuted = _state.value.isMuted,
-                            volume = _state.value.volume,
-                            currentPositionFormatted = "00:00",
-                            durationFormatted = formatTime(duration),
-                            progress = 0f,
-                            error = null
-                        )
+                        _state.update { current ->
+                            PlaybackState(
+                                isPlaying = false,
+                                currentPositionMs = 0L,
+                                durationMs = duration,
+                                isMuted = current.isMuted,
+                                volume = current.volume,
+                                currentPositionFormatted = "00:00",
+                                durationFormatted = formatTime(duration),
+                                progress = 0f,
+                                error = null
+                            )
+                        }
                         applyVolume()
                         if (autoPlay) {
                             play()
                         }
-                        return@runCatching
                     }
                 }.onFailure { e ->
+                    isUsingBassMidi = false
                     Log.w("MidiAudioPlayer", "BASSMIDI initialization failed: ${e.message}, falling back to Android Native Sonivox")
                 }
             }
 
-            // Android Native Sonivox EAS Synthesizer (Default / Fail-Safe Fallback)
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setMediaPlayerDataSource(this, uri)
-                prepare()
-            }
-            mediaPlayer = player
-
-            // Attach Android LoudnessEnhancer to level out dynamics and boost quiet songs
-            try {
-                loudnessEnhancer?.release()
-                loudnessEnhancer = null
-                val sessionId = player.audioSessionId
-                if (sessionId != 0 && sessionId != AudioManager.ERROR) {
-                    loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
-                        setTargetGain(350) // +3.5 dB subtle loudness leveling without clipping
-                        enabled = true
-                    }
+            if (!isUsingBassMidi && !isUsingRustSynth) {
+                // Android Native Sonivox EAS Synthesizer (Default / Fail-Safe Fallback)
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    setMediaPlayerDataSource(this, uri)
+                    prepare()
                 }
-            } catch (_: Throwable) {
-            }
+                mediaPlayer = player
 
-            val duration = player.duration.toLong().coerceAtLeast(0L)
-            _state.value = PlaybackState(
-                isPlaying = false,
-                currentPositionMs = 0L,
-                durationMs = duration,
-                isMuted = _state.value.isMuted,
-                volume = _state.value.volume,
-                currentPositionFormatted = "00:00",
-                durationFormatted = formatTime(duration),
-                progress = 0f,
-                error = null
-            )
+                // Attach Android LoudnessEnhancer to level out dynamics and boost quiet songs
+                try {
+                    loudnessEnhancer?.release()
+                    loudnessEnhancer = null
+                    val sessionId = player.audioSessionId
+                    if (sessionId != 0 && sessionId != AudioManager.ERROR) {
+                        loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
+                            setTargetGain(350) // +3.5 dB subtle loudness leveling without clipping
+                            enabled = true
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
 
-            applyVolume()
+                val duration = player.duration.toLong().coerceAtLeast(0L)
+                _state.update { current ->
+                    PlaybackState(
+                        isPlaying = false,
+                        currentPositionMs = 0L,
+                        durationMs = duration,
+                        isMuted = current.isMuted,
+                        volume = current.volume,
+                        currentPositionFormatted = "00:00",
+                        durationFormatted = formatTime(duration),
+                        progress = 0f,
+                        error = null
+                    )
+                }
 
-            player.setOnCompletionListener {
-                stopTracking()
-                unregisterBecomingNoisyReceiver()
-                abandonAudioFocus()
-                _state.value = _state.value.copy(
-                    isPlaying = false,
-                    currentPositionMs = _state.value.durationMs,
-                    currentPositionFormatted = formatTime(_state.value.durationMs),
-                    progress = 1f
-                )
-                onCompletionListener?.invoke()
-            }
+                applyVolume()
 
-            player.setOnErrorListener { _, what, extra ->
-                // Filter non-fatal Sonivox native MIDI warnings (what == 1 or extra == -1004 / -2147483648)
-                // Return true to consume non-fatal errors without terminating song playback!
-                if (what == 1 || extra == -1004 || extra == -2147483648) {
-                    true
-                } else {
+                player.setOnCompletionListener {
                     stopTracking()
                     unregisterBecomingNoisyReceiver()
                     abandonAudioFocus()
-                    val message = "Playback error occurred (code: $what, extra: $extra)."
-                    _state.value = _state.value.copy(isPlaying = false, error = message)
-                    true
+                    _state.update { it.onPlaybackCompleted() }
+                    onCompletionListener?.invoke()
+                }
+
+                player.setOnErrorListener { _, what, extra ->
+                    // Filter non-fatal Sonivox native MIDI warnings (what == 1 or extra == -1004 / -2147483648)
+                    // Return true to consume non-fatal errors without terminating song playback!
+                    if (what == 1 || extra == -1004 || extra == -2147483648) {
+                        true
+                    } else {
+                        stopTracking()
+                        unregisterBecomingNoisyReceiver()
+                        abandonAudioFocus()
+                        val message = "Playback error occurred (code: $what, extra: $extra)."
+                        _state.update { it.copy(isPlaying = false, error = message) }
+                        true
+                    }
+                }
+
+                if (autoPlay) {
+                    play()
                 }
             }
-
-            if (autoPlay) {
-                play()
-            }
         }.onFailure { error ->
-            _state.value = _state.value.copy(
-                isPlaying = false,
-                error = error.localizedMessage ?: "Failed to initialize MIDI playback."
-            )
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    error = error.localizedMessage ?: "Failed to initialize MIDI playback."
+                )
+            }
         }
     }
 
     fun play() {
         fadeJob?.cancel()
         fadeJob = null
+        isFadingOut = false
         fadeMultiplier = 1.0f
         applyVolume()
+
+        if (isUsingRustSynth) {
+            if (!rustSynthesizer.isPlaying()) {
+                val focusGranted = requestAudioFocus()
+                if (!focusGranted) {
+                    _state.update { it.copy(error = "Could not obtain audio playback focus.") }
+                    return
+                }
+                try {
+                    registerBecomingNoisyReceiver()
+                    val started = rustSynthesizer.play()
+                    val nowPlaying = started || rustSynthesizer.isPlaying()
+                    _state.update {
+                        it.copy(
+                            isPlaying = nowPlaying,
+                            error = if (nowPlaying) null else "Could not start playback."
+                        )
+                    }
+                    if (nowPlaying) {
+                        startTracking()
+                    }
+                } catch (e: Exception) {
+                    unregisterBecomingNoisyReceiver()
+                    abandonAudioFocus()
+                    _state.update { it.copy(isPlaying = false, error = "Could not start playback: ${e.localizedMessage}") }
+                }
+            } else {
+                _state.update { it.copy(isPlaying = true, error = null) }
+                if (progressTrackingJob?.isActive != true) {
+                    startTracking()
+                }
+            }
+            return
+        }
 
         if (isUsingBassMidi) {
             if (!bassSynthesizer.isPlaying()) {
                 val focusGranted = requestAudioFocus()
                 if (!focusGranted) {
-                    _state.value = _state.value.copy(error = "Could not obtain audio playback focus.")
+                    _state.update { it.copy(error = "Could not obtain audio playback focus.") }
                     return
                 }
                 try {
                     registerBecomingNoisyReceiver()
-                    bassSynthesizer.play()
-                    _state.value = _state.value.copy(isPlaying = true, error = null)
-                    startTracking()
+                    val started = bassSynthesizer.play()
+                    val nowPlaying = started || bassSynthesizer.isPlaying()
+                    _state.update {
+                        it.copy(
+                            isPlaying = nowPlaying,
+                            error = if (nowPlaying) null else "Could not start playback."
+                        )
+                    }
+                    if (nowPlaying) {
+                        startTracking()
+                    }
                 } catch (e: Exception) {
                     unregisterBecomingNoisyReceiver()
                     abandonAudioFocus()
-                    _state.value = _state.value.copy(isPlaying = false, error = "Could not start playback: ${e.localizedMessage}")
+                    _state.update { it.copy(isPlaying = false, error = "Could not start playback: ${e.localizedMessage}") }
+                }
+            } else {
+                _state.update { it.copy(isPlaying = true, error = null) }
+                if (progressTrackingJob?.isActive != true) {
+                    startTracking()
                 }
             }
             return
@@ -413,9 +643,9 @@ class MidiAudioPlayer(
         if (!player.isPlaying) {
             val focusGranted = requestAudioFocus()
             if (!focusGranted) {
-                _state.value = _state.value.copy(
-                    error = "Could not obtain audio playback focus."
-                )
+                _state.update {
+                    it.copy(error = "Could not obtain audio playback focus.")
+                }
                 return
             }
 
@@ -423,15 +653,22 @@ class MidiAudioPlayer(
                 registerBecomingNoisyReceiver()
                 applyReverbEffect()
                 player.start()
-                _state.value = _state.value.copy(isPlaying = true, error = null)
+                _state.update { it.copy(isPlaying = true, error = null) }
                 startTracking()
             } catch (e: Exception) {
                 unregisterBecomingNoisyReceiver()
                 abandonAudioFocus()
-                _state.value = _state.value.copy(
-                    isPlaying = false,
-                    error = "Could not start playback: ${e.localizedMessage}"
-                )
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        error = "Could not start playback: ${e.localizedMessage}"
+                    )
+                }
+            }
+        } else {
+            _state.update { it.copy(isPlaying = true, error = null) }
+            if (progressTrackingJob?.isActive != true) {
+                startTracking()
             }
         }
     }
@@ -439,8 +676,21 @@ class MidiAudioPlayer(
     fun pause() {
         fadeJob?.cancel()
         fadeJob = null
+        isFadingOut = false
         fadeMultiplier = 1.0f
         applyVolume()
+
+        if (isUsingRustSynth) {
+            try {
+                rustSynthesizer.pause()
+            } catch (_: Exception) {
+            } finally {
+                stopTracking()
+                unregisterBecomingNoisyReceiver()
+                _state.update { it.copy(isPlaying = false) }
+            }
+            return
+        }
 
         if (isUsingBassMidi) {
             try {
@@ -449,12 +699,18 @@ class MidiAudioPlayer(
             } finally {
                 stopTracking()
                 unregisterBecomingNoisyReceiver()
-                _state.value = _state.value.copy(isPlaying = false)
+                _state.update { it.copy(isPlaying = false) }
             }
             return
         }
 
-        val player = mediaPlayer ?: return
+        val player = mediaPlayer
+        if (player == null) {
+            stopTracking()
+            unregisterBecomingNoisyReceiver()
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
         try {
             if (player.isPlaying) {
                 player.pause()
@@ -463,25 +719,29 @@ class MidiAudioPlayer(
         } finally {
             stopTracking()
             unregisterBecomingNoisyReceiver()
-            _state.value = _state.value.copy(isPlaying = false)
+            _state.update { it.copy(isPlaying = false) }
         }
     }
 
     fun playWithFadeIn(durationMs: Long = 300L) {
+        val wasFadingOut = isFadingOut
         fadeJob?.cancel()
-        if (!isUsingBassMidi && mediaPlayer == null) return
-        val currentlyPlaying = if (isUsingBassMidi) bassSynthesizer.isPlaying() else mediaPlayer?.isPlaying == true
-        if (!currentlyPlaying) {
-            fadeMultiplier = 0.0f
-            applyVolume()
+        fadeJob = null
+        isFadingOut = false
+        if (!isUsingBassMidi && !isUsingRustSynth && mediaPlayer == null) return
+        val currentlyPlaying = isEngineActivelyPlaying()
+        if (!currentlyPlaying || wasFadingOut) {
+            val initialFade = if (wasFadingOut) fadeMultiplier.coerceIn(0f, 1f) else 0.0f
             play()
+            fadeMultiplier = initialFade
+            applyVolume()
             fadeJob = coroutineScope.launch(Dispatchers.Main) {
                 val startTime = System.currentTimeMillis()
                 val stepMs = 16L
                 while (isActive) {
                     val elapsed = System.currentTimeMillis() - startTime
                     val progress = (elapsed.toFloat() / durationMs.coerceAtLeast(50L)).coerceIn(0f, 1f)
-                    fadeMultiplier = progress.coerceIn(0f, 1f)
+                    fadeMultiplier = (initialFade + (1f - initialFade) * progress).coerceIn(0f, 1f)
                     applyVolume()
                     if (progress >= 1f) break
                     delay(stepMs)
@@ -489,18 +749,22 @@ class MidiAudioPlayer(
                 fadeMultiplier = 1.0f
                 applyVolume()
             }
+        } else {
+            play()
         }
     }
 
     fun pauseWithFadeOut(durationMs: Long = 300L, onComplete: (() -> Unit)? = null) {
-        val currentlyPlaying = if (isUsingBassMidi) bassSynthesizer.isPlaying() else mediaPlayer?.isPlaying == true
-        if (!currentlyPlaying || !_state.value.isPlaying) {
+        val currentlyPlaying = isEngineActivelyPlaying()
+        if (!currentlyPlaying || !_state.value.isPlaying || isFadingOut) {
             pause()
             onComplete?.invoke()
             return
         }
 
         fadeJob?.cancel()
+        isFadingOut = true
+        _state.update { it.copy(isPlaying = false) }
         fadeJob = coroutineScope.launch(Dispatchers.Main) {
             val startMultiplier = fadeMultiplier
             val startTime = System.currentTimeMillis()
@@ -521,7 +785,8 @@ class MidiAudioPlayer(
     }
 
     fun togglePlayPause() {
-        if (_state.value.isPlaying) {
+        val activelyPlaying = (isEngineActivelyPlaying() || _state.value.isPlaying) && !isFadingOut
+        if (activelyPlaying) {
             pauseWithFadeOut()
         } else {
             playWithFadeIn()
@@ -531,29 +796,40 @@ class MidiAudioPlayer(
     fun stop() {
         fadeJob?.cancel()
         fadeJob = null
+        isFadingOut = false
         fadeMultiplier = 1.0f
 
         stopTracking()
         unregisterBecomingNoisyReceiver()
         abandonAudioFocus()
 
-        if (isUsingBassMidi) {
+        if (isUsingRustSynth) {
             try {
-                bassSynthesizer.stop()
-                _state.value = _state.value.copy(
-                    isPlaying = false,
-                    currentPositionMs = 0L,
-                    currentPositionFormatted = "00:00",
-                    progress = 0f
-                )
+                rustSynthesizer.stop()
+                _state.update { it.onPlaybackStopped() }
                 applyVolume()
             } catch (_: Exception) {
-                _state.value = _state.value.copy(isPlaying = false)
+                _state.update { it.copy(isPlaying = false) }
             }
             return
         }
 
-        val player = mediaPlayer ?: return
+        if (isUsingBassMidi) {
+            try {
+                bassSynthesizer.stop()
+                _state.update { it.onPlaybackStopped() }
+                applyVolume()
+            } catch (_: Exception) {
+                _state.update { it.copy(isPlaying = false) }
+            }
+            return
+        }
+
+        val player = mediaPlayer
+        if (player == null) {
+            _state.update { it.onPlaybackStopped() }
+            return
+        }
         try {
             if (player.isPlaying) {
                 player.stop()
@@ -570,15 +846,10 @@ class MidiAudioPlayer(
                 setMediaPlayerDataSource(player, uri)
                 player.prepare()
             }
-            _state.value = _state.value.copy(
-                isPlaying = false,
-                currentPositionMs = 0L,
-                currentPositionFormatted = "00:00",
-                progress = 0f
-            )
+            _state.update { it.onPlaybackStopped() }
             applyVolume()
         } catch (_: Exception) {
-            _state.value = _state.value.copy(isPlaying = false)
+            _state.update { it.copy(isPlaying = false) }
         }
     }
 
@@ -588,10 +859,11 @@ class MidiAudioPlayer(
      * If called while a fade is already in progress, completes immediately (instant responsiveness).
      */
     fun fadeOutAndStop(durationMs: Long = 600L, onComplete: (() -> Unit)? = null) {
-        val currentlyPlaying = if (isUsingBassMidi) bassSynthesizer.isPlaying() else mediaPlayer?.isPlaying == true
+        val currentlyPlaying = isEngineActivelyPlaying()
         if (!currentlyPlaying || !_state.value.isPlaying) {
             fadeJob?.cancel()
             fadeJob = null
+            isFadingOut = false
             fadeMultiplier = 1.0f
             stop()
             onComplete?.invoke()
@@ -602,12 +874,15 @@ class MidiAudioPlayer(
         if (fadeJob?.isActive == true) {
             fadeJob?.cancel()
             fadeJob = null
+            isFadingOut = false
             fadeMultiplier = 1.0f
             stop()
             onComplete?.invoke()
             return
         }
 
+        isFadingOut = true
+        _state.update { it.copy(isPlaying = false) }
         fadeJob = coroutineScope.launch(Dispatchers.Main) {
             val startMultiplier = fadeMultiplier
             val startTime = System.currentTimeMillis()
@@ -620,6 +895,7 @@ class MidiAudioPlayer(
                 if (progress >= 1f) break
                 delay(stepMs)
             }
+            isFadingOut = false
             fadeMultiplier = 1.0f
             stop()
             onComplete?.invoke()
@@ -630,14 +906,30 @@ class MidiAudioPlayer(
         val duration = _state.value.durationMs
         if (duration > 0) {
             val targetMs = (progressFraction.coerceIn(0f, 1f) * duration).toLong()
+            if (isUsingRustSynth) {
+                try {
+                    rustSynthesizer.seekTo(targetMs)
+                    _state.update {
+                        it.copy(
+                            currentPositionMs = targetMs,
+                            currentPositionFormatted = formatTime(targetMs),
+                            progress = progressFraction
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+                return
+            }
             if (isUsingBassMidi) {
                 try {
                     bassSynthesizer.seekTo(targetMs)
-                    _state.value = _state.value.copy(
-                        currentPositionMs = targetMs,
-                        currentPositionFormatted = formatTime(targetMs),
-                        progress = progressFraction
-                    )
+                    _state.update {
+                        it.copy(
+                            currentPositionMs = targetMs,
+                            currentPositionFormatted = formatTime(targetMs),
+                            progress = progressFraction
+                        )
+                    }
                 } catch (_: Exception) {
                 }
                 return
@@ -645,11 +937,13 @@ class MidiAudioPlayer(
             val player = mediaPlayer ?: return
             try {
                 player.seekTo(targetMs.toInt())
-                _state.value = _state.value.copy(
-                    currentPositionMs = targetMs,
-                    currentPositionFormatted = formatTime(targetMs),
-                    progress = progressFraction
-                )
+                _state.update {
+                    it.copy(
+                        currentPositionMs = targetMs,
+                        currentPositionFormatted = formatTime(targetMs),
+                        progress = progressFraction
+                    )
+                }
             } catch (_: Exception) {
             }
         }
@@ -659,18 +953,17 @@ class MidiAudioPlayer(
      * Clears any active error banner/notice state.
      */
     fun clearError() {
-        _state.value = _state.value.copy(error = null)
+        _state.update { it.copy(error = null) }
     }
 
     fun toggleMute() {
-        val newMuted = !_state.value.isMuted
-        _state.value = _state.value.copy(isMuted = newMuted)
+        _state.update { it.copy(isMuted = !it.isMuted) }
         applyVolume()
     }
 
     fun setVolume(volumeFraction: Float) {
         val targetVolume = volumeFraction.coerceIn(0f, 1f)
-        _state.value = _state.value.copy(volume = targetVolume)
+        _state.update { it.copy(volume = targetVolume) }
         applyVolume()
     }
 
@@ -679,6 +972,13 @@ class MidiAudioPlayer(
      */
     fun setPlaybackSpeed(speedMultiplier: Float) {
         val clamped = speedMultiplier.coerceIn(0.5f, 2.0f)
+        if (isUsingRustSynth) {
+            try {
+                rustSynthesizer.setTempoScale(clamped)
+            } catch (_: Exception) {
+            }
+            return
+        }
         if (isUsingBassMidi) {
             try {
                 bassSynthesizer.setSpeed(clamped)
@@ -697,15 +997,30 @@ class MidiAudioPlayer(
         }
     }
 
-    fun release() {
+    fun releasePlayback(keepSoundFonts: Boolean = true) {
         stopTracking()
         unregisterBecomingNoisyReceiver()
         abandonAudioFocus()
         fadeJob?.cancel()
         fadeJob = null
+        isFadingOut = false
         fadeMultiplier = 1.0f
+        _state.update { it.copy(isPlaying = false) }
         try {
-            bassSynthesizer.release()
+            if (keepSoundFonts) {
+                rustSynthesizer.releaseStream()
+            } else {
+                rustSynthesizer.release()
+            }
+        } catch (_: Throwable) {
+        }
+        isUsingRustSynth = false
+        try {
+            if (keepSoundFonts) {
+                bassSynthesizer.releaseStream()
+            } else {
+                bassSynthesizer.release()
+            }
         } catch (_: Throwable) {
         }
         isUsingBassMidi = false
@@ -724,7 +1039,15 @@ class MidiAudioPlayer(
         }
     }
 
+    fun release() {
+        releasePlayback(keepSoundFonts = false)
+    }
+
     var isVocalDuckingEnabled: Boolean = true
+        set(value) {
+            field = value
+            rustSynthesizer.setVocalDuckingEnabled(value)
+        }
     var isVocalDucked: Boolean = false
         set(value) {
             if (field != value) {
@@ -742,9 +1065,19 @@ class MidiAudioPlayer(
         } else {
             (_state.value.volume * masterGain * audioFocusDuck * vocalDuckMultiplier * songNormalizationGain * fadeMultiplier).coerceIn(0f, 1f)
         }
+        if (isUsingRustSynth) {
+            try {
+                val rustVol = (vol * bassMidiGainMultiplier.coerceAtMost(1.5f)).coerceIn(0f, 1.5f)
+                rustSynthesizer.setMasterVolume(rustVol)
+            } catch (_: Exception) {
+            }
+            return
+        }
         if (isUsingBassMidi) {
             try {
-                bassSynthesizer.setVolume(vol)
+                // Apply the user's customizable BASSMIDI output gain booster (0.5x to 2.5x)
+                val bassVol = (vol * bassMidiGainMultiplier).coerceIn(0f, 2.5f)
+                bassSynthesizer.setVolume(bassVol)
             } catch (_: Exception) {
             }
             return
@@ -817,30 +1150,37 @@ class MidiAudioPlayer(
         stopTracking()
         progressTrackingJob = coroutineScope.launch(Dispatchers.Main) {
             while (isActive) {
-                if (isUsingBassMidi) {
+                if (isUsingRustSynth) {
+                    try {
+                        if (rustSynthesizer.isPlaying()) {
+                            val currentMs = rustSynthesizer.getCurrentPositionMs()
+                            _state.update { it.onEngineTrackingTick(currentMs, isFadingOut) }
+                        } else if (rustSynthesizer.isComplete()) {
+                            stopTracking()
+                            unregisterBecomingNoisyReceiver()
+                            abandonAudioFocus()
+                            _state.update { it.onPlaybackCompleted() }
+                            onCompletionListener?.invoke()
+                            break
+                        } else if (!isFadingOut && _state.value.isPlaying) {
+                            _state.update { it.copy(isPlaying = false) }
+                        }
+                    } catch (_: Exception) {
+                    }
+                } else if (isUsingBassMidi) {
                     try {
                         if (bassSynthesizer.isPlaying()) {
                             val currentMs = bassSynthesizer.getCurrentPositionMs()
-                            val duration = _state.value.durationMs
-                            val progress = if (duration > 0) (currentMs.toFloat() / duration).coerceIn(0f, 1f) else 0f
-
-                            _state.value = _state.value.copy(
-                                currentPositionMs = currentMs,
-                                currentPositionFormatted = formatTime(currentMs),
-                                progress = progress
-                            )
+                            _state.update { it.onEngineTrackingTick(currentMs, isFadingOut) }
                         } else if (bassSynthesizer.isComplete()) {
                             stopTracking()
                             unregisterBecomingNoisyReceiver()
                             abandonAudioFocus()
-                            _state.value = _state.value.copy(
-                                isPlaying = false,
-                                currentPositionMs = _state.value.durationMs,
-                                currentPositionFormatted = formatTime(_state.value.durationMs),
-                                progress = 1f
-                            )
+                            _state.update { it.onPlaybackCompleted() }
                             onCompletionListener?.invoke()
                             break
+                        } else if (!isFadingOut && _state.value.isPlaying) {
+                            _state.update { it.copy(isPlaying = false) }
                         }
                     } catch (_: Exception) {
                     }
@@ -849,14 +1189,7 @@ class MidiAudioPlayer(
                         try {
                             if (player.isPlaying) {
                                 val currentMs = player.currentPosition.toLong().coerceAtLeast(0L)
-                                val duration = _state.value.durationMs
-                                val progress = if (duration > 0) (currentMs.toFloat() / duration).coerceIn(0f, 1f) else 0f
-
-                                _state.value = _state.value.copy(
-                                    currentPositionMs = currentMs,
-                                    currentPositionFormatted = formatTime(currentMs),
-                                    progress = progress
-                                )
+                                _state.update { it.onEngineTrackingTick(currentMs, isFadingOut) }
                             }
                         } catch (_: Exception) {
                         }

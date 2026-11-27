@@ -67,6 +67,9 @@ class SongLibraryManager(private val context: Context) {
     val hiddenSongIds: StateFlow<Set<String>> = _hiddenSongIds.asStateFlow()
 
     @Volatile
+    var cachedFastIndexBytes: ByteArray? = null
+
+    @Volatile
     private var customSongNumberMap: Map<Int, SongItem> = emptyMap()
 
     data class SearchIndexEntry(
@@ -150,18 +153,82 @@ class SongLibraryManager(private val context: Context) {
                 addAction(android.content.Intent.ACTION_MEDIA_MOUNTED)
                 addAction(android.content.Intent.ACTION_MEDIA_UNMOUNTED)
                 addAction(android.content.Intent.ACTION_MEDIA_REMOVED)
+                addAction(android.content.Intent.ACTION_MEDIA_BAD_REMOVAL)
+                addAction(android.content.Intent.ACTION_MEDIA_EJECT)
                 addDataScheme("file")
             }
-            context.registerReceiver(object : android.content.BroadcastReceiver() {
+            val receiver = object : android.content.BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
-                    android.util.Log.i("SongLibraryManager", "USB Storage Event: ${intent?.action}")
+                    val action = intent?.action ?: return
+                    android.util.Log.i("SongLibraryManager", "USB Storage Event: $action (${intent.data})")
                     CoroutineScope(Dispatchers.IO).launch {
-                        scanUsbStorage()
+                        when (action) {
+                            android.content.Intent.ACTION_MEDIA_UNMOUNTED,
+                            android.content.Intent.ACTION_MEDIA_REMOVED,
+                            android.content.Intent.ACTION_MEDIA_BAD_REMOVAL,
+                            android.content.Intent.ACTION_MEDIA_EJECT -> {
+                                handleUsbDisconnected(intent.data?.path)
+                            }
+                            else -> {
+                                scanUsbStorage()
+                            }
+                        }
                     }
                 }
-            }, filter)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.registerReceiver(receiver, filter)
+            }
         } catch (e: Exception) {
             android.util.Log.w("SongLibraryManager", "Failed to register USB receiver: ${e.message}")
+        }
+    }
+
+    /**
+     * Checks whether the active custom `.blob` file or URI is currently accessible.
+     * Returns false if the USB drive was unplugged or unmounted.
+     */
+    fun isCustomBlobAccessible(songUriString: String? = null): Boolean {
+        val candidate = songUriString?.takeIf { it.isNotBlank() }
+        if (candidate != null && candidate.startsWith("content://", ignoreCase = true)) {
+            return try {
+                context.contentResolver.openFileDescriptor(Uri.parse(candidate), "r")?.use { true } ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val path = when {
+            candidate != null && candidate.startsWith("file://", ignoreCase = true) -> Uri.parse(candidate).path
+            candidate != null && !candidate.startsWith("blob://", ignoreCase = true) -> candidate
+            else -> null
+        }
+        if (!path.isNullOrBlank()) {
+            val f = File(path)
+            if (f.exists() && f.canRead()) return true
+        }
+        val activeBlob = _customBlobFile.value
+        return activeBlob != null && activeBlob.exists() && activeBlob.canRead()
+    }
+
+    /**
+     * Handles graceful state update when a removable USB drive is unplugged or unmounted.
+     */
+    private suspend fun handleUsbDisconnected(unmountedPath: String?) = withContext(Dispatchers.IO) {
+        val activeBlob = _customBlobFile.value
+        if (activeBlob != null) {
+            val isSameMount = !unmountedPath.isNullOrBlank() &&
+                    activeBlob.absolutePath.startsWith(unmountedPath, ignoreCase = true)
+            if (isSameMount || !activeBlob.exists()) {
+                android.util.Log.w(
+                    "SongLibraryManager",
+                    "Active custom blob on USB drive was disconnected (${activeBlob.absolutePath}). Attempting fallback scan..."
+                )
+                _customBlobFile.value = null
+                // Re-scan remaining drives or internal storage in case a local copy exists
+                autoScanCustomLibrary()
+            }
         }
     }
 
@@ -364,6 +431,8 @@ class SongLibraryManager(private val context: Context) {
             )
 
             try {
+                var folderIdxUri: Uri? = null
+                var folderBlobUri: Uri? = null
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                     val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -380,8 +449,12 @@ class SongLibraryManager(private val context: Context) {
                             val subFolderUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                             queue.add(subFolderUri)
                         } else {
-                            val ext = name.substringAfterLast('.', "").lowercase()
-                            if (ext in supportedExts) {
+                            val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                            if (ext == "idx") {
+                                folderIdxUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            } else if (ext == "blob" && size >= 6L) {
+                                folderBlobUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            } else if (ext in supportedExts) {
                                 val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                                 val uriStr = fileUri.toString()
                                 if (uriStr !in currentUris) {
@@ -410,6 +483,16 @@ class SongLibraryManager(private val context: Context) {
                         }
                     }
                 }
+
+                // If this SAF DocumentTree folder contains a companion .idx + .blob archive (Android 11+ USB SAF), load it via ContentResolver!
+                val idxUri = folderIdxUri
+                val blobUri = folderBlobUri
+                if (idxUri != null && blobUri != null && _customBlobSongs.value.isEmpty()) {
+                    val loadedBlobSongs = loadCustomMidiLibraryFromUris(idxUri, blobUri)
+                    if (loadedBlobSongs > 0) {
+                        addedCount += loadedBlobSongs
+                    }
+                }
             } catch (_: Exception) {
                 // Ignore folder read error and continue
             }
@@ -420,6 +503,54 @@ class SongLibraryManager(private val context: Context) {
             saveLibrary(currentList)
         }
         addedCount
+    }
+
+    /**
+     * Loads a custom MKBL library (`songs.idx` and `songs.blob`) directly from SAF `content://` or `file://` [Uri]s
+     * using [ContentResolver] and [ParcelFileDescriptor] (with safe `.use {}` closure) for full Android 11+ compatibility.
+     */
+    suspend fun loadCustomMidiLibraryFromUris(indexUri: Uri, blobUri: Uri): Int = withContext(Dispatchers.IO) {
+        _isCustomLibraryLoading.value = true
+        try {
+            val headerOk = context.contentResolver.openFileDescriptor(blobUri, "r")?.use { pfd ->
+                CustomBlobLibraryReader.verifyBlobHeader(pfd).isSuccess
+            } ?: false
+            if (!headerOk) {
+                android.util.Log.e("SongLibraryManager", "loadCustomMidiLibraryFromUris: invalid blob header for $blobUri")
+                return@withContext 0
+            }
+
+            val parseResult = CustomBlobLibraryReader.parseIndexUriToSongItems(
+                contentResolver = context.contentResolver,
+                indexUri = indexUri,
+                blobUriString = blobUri.toString(),
+                favs = _customFavorites.value,
+                played = _customPlayed.value
+            )
+            if (parseResult.isFailure) {
+                android.util.Log.e("SongLibraryManager", "parseIndexUriToSongItems failed: ${parseResult.exceptionOrNull()?.message}")
+                return@withContext 0
+            }
+
+            val (items, indexBytes) = parseResult.getOrThrow()
+            if (indexBytes != null) {
+                cachedFastIndexBytes = indexBytes
+            }
+            val sortedItems = items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
+            _customBlobSongs.value = sortedItems
+            customSongNumberMap = sortedItems.filter { it.songNumber != null }.associateBy { it.songNumber!! }
+            invalidateAllSongsCache()
+            SongbookExporter.invalidateCache(context)
+            CoroutineScope(Dispatchers.Default).launch {
+                preWarmCategories()
+            }
+            items.size
+        } catch (e: Exception) {
+            android.util.Log.e("SongLibraryManager", "loadCustomMidiLibraryFromUris exception", e)
+            0
+        } finally {
+            _isCustomLibraryLoading.value = false
+        }
     }
 
     /**
@@ -446,25 +577,22 @@ class SongLibraryManager(private val context: Context) {
             }
 
             val fastIdx = getFastCachedIndexFile(indexFile)
-            val parseResult = CustomBlobLibraryReader.parseIndex(fastIdx)
+            val parseResult = CustomBlobLibraryReader.parseIndexToSongItems(
+                file = fastIdx,
+                blobUriString = blobFile.absolutePath,
+                favs = _customFavorites.value,
+                played = _customPlayed.value
+            )
             if (parseResult.isFailure) {
-                android.util.Log.e("SongLibraryManager", "parseIndex failed: ${parseResult.exceptionOrNull()?.message}")
+                android.util.Log.e("SongLibraryManager", "parseIndexToSongItems failed: ${parseResult.exceptionOrNull()?.message}")
                 return@withContext 0
             }
 
-            val entries = parseResult.getOrThrow()
-            android.util.Log.i("SongLibraryManager", "Successfully parsed ${entries.size} custom songs from index!")
-            val blobUriStr = blobFile.absolutePath
-            val favs = _customFavorites.value
-            val played = _customPlayed.value
-
-            val items = entries.map { entry ->
-                val base = entry.toSongItem(blobUriStr)
-                base.copy(
-                    isFavorite = base.id in favs,
-                    lastPlayedTimestamp = played[base.id] ?: 0L
-                )
+            val (items, indexBytes) = parseResult.getOrThrow()
+            if (indexBytes != null) {
+                cachedFastIndexBytes = indexBytes
             }
+            android.util.Log.i("SongLibraryManager", "Successfully parsed ${items.size} custom songs from index!")
 
             // Pre-sort once on background thread so UI browsing and songbook is instant O(1)
             val sortedItems = items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
@@ -488,28 +616,52 @@ class SongLibraryManager(private val context: Context) {
         }
     }
 
+    private fun getLocalCandidateDirectories(): List<File> {
+        val list = ArrayList<File>(24)
+        // 1. App-scoped external & internal directories (always accessible on Android 11+ without special permissions)
+        try {
+            for (extDir in context.getExternalFilesDirs(null)) {
+                if (extDir != null) {
+                    list.add(extDir)
+                    list.add(File(extDir, "BosSing"))
+                    list.add(File(extDir, "BosSing/Data"))
+                    list.add(File(extDir, "Data"))
+                }
+            }
+        } catch (_: Exception) {}
+        list.add(File(context.filesDir, "BosSing"))
+        list.add(File(context.filesDir, "BosSing/Data"))
+        list.add(context.filesDir)
+
+        // 2. Primary shared external storage root via Environment API + standard paths
+        val envRoot = try {
+            android.os.Environment.getExternalStorageDirectory()
+        } catch (_: Exception) {
+            null
+        }
+        val roots = listOfNotNull(envRoot, File("/storage/emulated/0"), File("/sdcard")).distinctBy { it.absolutePath }
+        for (root in roots) {
+            list.add(File(root, "BosSing"))
+            list.add(File(root, "BosSing/Data"))
+            list.add(File(root, "BosSing/data"))
+            list.add(File(root, "MidiKaraoke"))
+            list.add(File(root, "MidiKaraoke/Data"))
+            list.add(File(root, "SongHub"))
+            list.add(File(root, "SongHub/Data"))
+            list.add(File(root, "Karaoke"))
+            list.add(File(root, "Karaoke/Data"))
+            list.add(File(root, "Download"))
+        }
+        list.add(File("E:/MidiKaraokeDataCreator/output"))
+        return list.distinctBy { it.absolutePath }
+    }
+
     /**
-     * Checks common local device directories (e.g. /storage/emulated/0/BosSing) and scans if found.
+     * Checks common local device directories and app-scoped storage folders and scans if found.
      * Also detects and loads custom `songs.idx` + `songs.blob` in candidate folders.
      */
     suspend fun autoScanBosSingDirectories() = withContext(Dispatchers.IO) {
-        val candidates = listOf(
-            File("/storage/emulated/0/BosSing"),
-            File("/storage/emulated/0/BosSing/Data"),
-            File("/storage/emulated/0/BosSing/data"),
-            File("/storage/emulated/0/MidiKaraoke"),
-            File("/storage/emulated/0/MidiKaraoke/Data"),
-            File("/storage/emulated/0/SongHub"),
-            File("/storage/emulated/0/SongHub/Data"),
-            File("/storage/emulated/0/Karaoke"),
-            File("/storage/emulated/0/Karaoke/Data"),
-            File("/storage/emulated/0/Download"),
-            File(context.getExternalFilesDir(null), "BosSing"),
-            File(context.getExternalFilesDir(null), "BosSing/Data"),
-            File(context.filesDir, "BosSing"),
-            File(context.filesDir, "BosSing/Data"),
-            File("E:/MidiKaraokeDataCreator/output")
-        )
+        val candidates = getLocalCandidateDirectories()
         for (folder in candidates) {
             if (folder.exists() && folder.isDirectory) {
                 if (_customBlobSongs.value.isEmpty()) {
@@ -529,7 +681,10 @@ class SongLibraryManager(private val context: Context) {
      * Automatically scans candidate folders and connected USB drives for custom `songs.idx` and `songs.blob`.
      */
     suspend fun autoScanCustomLibrary(): Int = withContext(Dispatchers.IO) {
-        if (_customBlobSongs.value.isNotEmpty()) return@withContext _customBlobSongs.value.size
+        val currentBlob = _customBlobFile.value
+        if (_customBlobSongs.value.isNotEmpty() && currentBlob != null && currentBlob.exists()) {
+            return@withContext _customBlobSongs.value.size
+        }
         android.util.Log.i("SongLibraryManager", "autoScanCustomLibrary: starting auto-scan across USB and internal candidates...")
 
         // 1. Scan external USB drives first (crucial for Android TV)
@@ -543,25 +698,8 @@ class SongLibraryManager(private val context: Context) {
             }
         }
 
-        // 2. Scan internal storage candidates
-        val candidates = listOf(
-            File("/storage/emulated/0/BosSing"),
-            File("/storage/emulated/0/BosSing/Data"),
-            File("/storage/emulated/0/BosSing/data"),
-            File("/storage/emulated/0/MidiKaraoke"),
-            File("/storage/emulated/0/MidiKaraoke/Data"),
-            File("/storage/emulated/0/SongHub"),
-            File("/storage/emulated/0/SongHub/Data"),
-            File("/storage/emulated/0/Karaoke"),
-            File("/storage/emulated/0/Karaoke/Data"),
-            File("/storage/emulated/0/Download"),
-            File(context.getExternalFilesDir(null), "BosSing"),
-            File(context.getExternalFilesDir(null), "BosSing/Data"),
-            File(context.filesDir, "BosSing"),
-            File(context.filesDir, "BosSing/Data"),
-            File("E:/MidiKaraokeDataCreator/output")
-        )
-
+        // 2. Scan app-scoped and internal storage candidates
+        val candidates = getLocalCandidateDirectories()
         for (folder in candidates) {
             val pair = UsbStorageScanner.findCustomBlobFiles(folder)
             if (pair != null) {
@@ -746,11 +884,11 @@ class SongLibraryManager(private val context: Context) {
         }
 
         val categoryList = cachedCategoryMap[catKey] ?: run {
-            val index = getOrBuildSearchIndex()
+            val all = getAllSongs()
             val matched = ArrayList<SongItem>()
-            for (entry in index) {
-                if (CategoryFilterMatchers.matchesCategory(catKey, entry.titleLower, entry.artistLower)) {
-                    matched.add(entry.song)
+            for (song in all) {
+                if (CategoryFilterMatchers.matchesCategory(catKey, song.title.lowercase(java.util.Locale.ROOT), song.artist.lowercase(java.util.Locale.ROOT))) {
+                    matched.add(song)
                 }
             }
             cachedCategoryMap[catKey] = matched
@@ -799,7 +937,7 @@ class SongLibraryManager(private val context: Context) {
      * Pre-warms the 6 popular categories in background memory for instantaneous response.
      */
     fun preWarmCategories() {
-        val index = getOrBuildSearchIndex()
+        val all = getAllSongs()
         val opmList = ArrayList<SongItem>(1500)
         val rockList = ArrayList<SongItem>(1500)
         val hugotList = ArrayList<SongItem>(1500)
@@ -807,15 +945,15 @@ class SongLibraryManager(private val context: Context) {
         val biritList = ArrayList<SongItem>(1500)
         val duetList = ArrayList<SongItem>(1500)
 
-        for (entry in index) {
-            val t = entry.titleLower
-            val a = entry.artistLower
-            if (CategoryFilterMatchers.matchesCategory("opm", t, a)) opmList.add(entry.song)
-            if (CategoryFilterMatchers.matchesCategory("rock90s", t, a)) rockList.add(entry.song)
-            if (CategoryFilterMatchers.matchesCategory("hugot", t, a)) hugotList.add(entry.song)
-            if (CategoryFilterMatchers.matchesCategory("party", t, a)) partyList.add(entry.song)
-            if (CategoryFilterMatchers.matchesCategory("birit", t, a)) biritList.add(entry.song)
-            if (CategoryFilterMatchers.matchesCategory("duet", t, a)) duetList.add(entry.song)
+        for (song in all) {
+            val t = song.title.lowercase(java.util.Locale.ROOT)
+            val a = song.artist.lowercase(java.util.Locale.ROOT)
+            if (CategoryFilterMatchers.matchesCategory("opm", t, a)) opmList.add(song)
+            if (CategoryFilterMatchers.matchesCategory("rock90s", t, a)) rockList.add(song)
+            if (CategoryFilterMatchers.matchesCategory("hugot", t, a)) hugotList.add(song)
+            if (CategoryFilterMatchers.matchesCategory("party", t, a)) partyList.add(song)
+            if (CategoryFilterMatchers.matchesCategory("birit", t, a)) biritList.add(song)
+            if (CategoryFilterMatchers.matchesCategory("duet", t, a)) duetList.add(song)
         }
 
         cachedCategoryMap["opm"] = opmList
@@ -840,13 +978,45 @@ class SongLibraryManager(private val context: Context) {
         val all = getAllSongs()
         val q = query.trim()
         if (q.isNotEmpty()) {
+            val offset = (page * pageSize).coerceAtLeast(0)
+            val limit = pageSize.coerceAtLeast(1).coerceAtMost(50)
+
+            // Fast Pass 1: Try native Rust compact search first (queries pre-initialized native index without holding 5.5 MB ByteArray)
+            if (com.example.midikaraokeplayer.RustBridge.USE_RUST_SONG_SEARCH) {
+                val matchedIds = runCatching {
+                    if (com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()) {
+                        cachedFastIndexBytes = null
+                        com.example.midikaraokeplayer.RustBridge.fuzzySearchInitializedCatalog(q, limit)
+                    } else {
+                        val idxBytes = cachedFastIndexBytes
+                        if (idxBytes != null) {
+                            val res = com.example.midikaraokeplayer.RustBridge.fuzzySearchIndexBinary(idxBytes, q, limit)
+                            if (com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()) {
+                                cachedFastIndexBytes = null
+                            }
+                            res
+                        } else {
+                            null
+                        }
+                    }
+                }.getOrNull()
+
+                if (matchedIds != null && matchedIds.isNotEmpty()) {
+                    val result = ArrayList<SongItem>(matchedIds.size)
+                    for (id in matchedIds) {
+                        findSongByNumber(id)?.let { result.add(it) }
+                    }
+                    if (result.isNotEmpty()) {
+                        return result
+                    }
+                }
+            }
+
             val qLower = q.lowercase(java.util.Locale.ROOT)
             val qClean = cleanToken(qLower)
             val qNum = q.toIntOrNull()
             val exact = if (qNum != null) findSongByNumber(qNum) else null
 
-            val offset = (page * pageSize).coerceAtLeast(0)
-            val limit = pageSize.coerceAtLeast(1)
             val maxNeeded = offset + limit
 
             val tokens = tokenizeQuery(q)
@@ -868,25 +1038,29 @@ class SongLibraryManager(private val context: Context) {
             val seen = HashSet<String>()
             if (exact != null) seen.add(exact.id)
 
-            val index = getOrBuildSearchIndex()
-            for (entry in index) {
-                val song = entry.song
+            for (song in all) {
                 if (exact != null && song.id == exact.id) continue
 
+                val tLower = song.title.lowercase(java.util.Locale.ROOT)
+                val aLower = song.artist.lowercase(java.util.Locale.ROOT)
+                val tClean = cleanToken(tLower)
+                val aClean = cleanToken(aLower)
+                val numStr = song.songNumber?.toString()
+
                 when {
-                    entry.titleLower.startsWith(qLower) || entry.titleClean.startsWith(qClean) -> {
+                    tLower.startsWith(qLower) || tClean.startsWith(qClean) -> {
                         if (seen.add(song.id)) titleStarts.add(song)
                     }
-                    entry.artistLower.startsWith(qLower) || entry.artistClean.startsWith(qClean) -> {
+                    aLower.startsWith(qLower) || aClean.startsWith(qClean) -> {
                         if (seen.add(song.id)) artistStarts.add(song)
                     }
-                    entry.titleLower.contains(qLower) || entry.titleClean.contains(qClean) -> {
+                    tLower.contains(qLower) || tClean.contains(qClean) -> {
                         if (seen.add(song.id)) titleContains.add(song)
                     }
-                    entry.artistLower.contains(qLower) || entry.artistClean.contains(qClean) -> {
+                    aLower.contains(qLower) || aClean.contains(qClean) -> {
                         if (seen.add(song.id)) artistContains.add(song)
                     }
-                    entry.numberStr != null && entry.numberStr.contains(q) -> {
+                    numStr != null && numStr.contains(q) -> {
                         if (seen.add(song.id)) numberContains.add(song)
                     }
                     isMultiToken -> {
@@ -899,9 +1073,9 @@ class SongLibraryManager(private val context: Context) {
                         for (i in tokens.indices) {
                             val t = tokens[i]
                             val ct = cleanTokens[i]
-                            val inT = entry.titleLower.contains(t) || entry.titleClean.contains(ct)
-                            val inA = entry.artistLower.contains(t) || entry.artistClean.contains(ct)
-                            val inN = entry.numberStr != null && entry.numberStr.contains(t)
+                            val inT = tLower.contains(t) || tClean.contains(ct)
+                            val inA = aLower.contains(t) || aClean.contains(ct)
+                            val inN = numStr != null && numStr.contains(t)
 
                             if (!inT && !inA && !inN) {
                                 matchAll = false
@@ -1099,7 +1273,7 @@ class SongLibraryManager(private val context: Context) {
             val seen = HashSet<String>()
             if (exact != null) seen.add(exact.id)
 
-            val maxResults = 300
+            val maxResults = 50
             for (song in visibleList) {
                 if (exact != null && song.id == exact.id) continue
 
@@ -1174,7 +1348,7 @@ class SongLibraryManager(private val context: Context) {
                 resultList.addAll(multiTokenArtist)
                 resultList.addAll(multiTokenOther)
             }
-            resultList
+            resultList.take(50)
         }
 
         // If on queue tab, keep sequential queue order
@@ -1375,16 +1549,16 @@ class SongLibraryManager(private val context: Context) {
                 val blobFile = File(blobPath)
                 if (idxFile.exists() && blobFile.exists()) {
                     val fastIdx = getFastCachedIndexFile(idxFile)
-                    val entries = CustomBlobLibraryReader.parseIndex(fastIdx).getOrNull()
-                    if (entries != null) {
-                        val favs = _customFavorites.value
-                        val played = _customPlayed.value
-                        val items = entries.map { entry ->
-                            val base = entry.toSongItem(blobFile.absolutePath)
-                            base.copy(
-                                isFavorite = base.id in favs,
-                                lastPlayedTimestamp = played[base.id] ?: 0L
-                            )
+                    val parseResult = CustomBlobLibraryReader.parseIndexToSongItems(
+                        file = fastIdx,
+                        blobUriString = blobFile.absolutePath,
+                        favs = _customFavorites.value,
+                        played = _customPlayed.value
+                    ).getOrNull()
+                    if (parseResult != null) {
+                        val (items, indexBytes) = parseResult
+                        if (indexBytes != null) {
+                            cachedFastIndexBytes = indexBytes
                         }
                         val sortedItems = items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
                         _customBlobSongs.value = sortedItems
@@ -1590,11 +1764,17 @@ class SongLibraryManager(private val context: Context) {
             if (doubleCheck != null) return doubleCheck
 
             val baseList = if (_customBlobSongs.value.isNotEmpty()) {
-                val customNumbers = _customBlobSongs.value.mapNotNull { it.songNumber }.toHashSet()
-                val customTitles = _customBlobSongs.value.map { it.title.lowercase(java.util.Locale.ROOT) }.toHashSet()
-                _customBlobSongs.value + _bosSingSongs.value.filter {
-                    (it.songNumber == null || it.songNumber !in customNumbers) &&
-                            it.title.lowercase(java.util.Locale.ROOT) !in customTitles
+                val custom = _customBlobSongs.value
+                val bossing = _bosSingSongs.value
+                if (bossing.isNotEmpty()) {
+                    val customNumbers = custom.mapNotNull { it.songNumber }.toHashSet()
+                    val customTitles = custom.map { it.title.lowercase(java.util.Locale.ROOT) }.toHashSet()
+                    custom + bossing.filter {
+                        (it.songNumber == null || it.songNumber !in customNumbers) &&
+                                it.title.lowercase(java.util.Locale.ROOT) !in customTitles
+                    }
+                } else {
+                    custom
                 }
             } else {
                 _bosSingSongs.value
@@ -1605,12 +1785,16 @@ class SongLibraryManager(private val context: Context) {
                         !song.uriString.contains("\\BGV\\", ignoreCase = true) &&
                         !song.title.contains("BGV", ignoreCase = true)
             }
-            val all = baseList + userSongs
+            val all = if (userSongs.isEmpty()) baseList else baseList + userSongs
             val hidden = _hiddenSongIds.value
-            val result = (if (hidden.isEmpty()) all else all.filterNot { it.id in hidden })
-                .filter { (it.songNumber ?: 0) > 0 || it.mediaType == SongMediaType.MIDI || it.mediaType == SongMediaType.CUSTOM_BLOB }
-                .distinctBy { it.songNumber ?: it.id }
-                .sortedWith(compareBy({ it.title.lowercase(java.util.Locale.ROOT) }, { it.artist.lowercase(java.util.Locale.ROOT) }))
+            val result = if (hidden.isEmpty() && userSongs.isEmpty()) {
+                baseList
+            } else {
+                (if (hidden.isEmpty()) all else all.filterNot { it.id in hidden })
+                    .filter { (it.songNumber ?: 0) > 0 || it.mediaType == SongMediaType.MIDI || it.mediaType == SongMediaType.CUSTOM_BLOB }
+                    .distinctBy { it.songNumber ?: it.id }
+                    .sortedWith(compareBy({ it.title.lowercase(java.util.Locale.ROOT) }, { it.artist.lowercase(java.util.Locale.ROOT) }))
+            }
 
             val numMap = HashMap<Int, SongItem>(result.size)
             for (song in result) {
@@ -1637,37 +1821,39 @@ class SongLibraryManager(private val context: Context) {
     }
 
     /**
-     * Gets or creates the in-memory SearchIndexEntry array once.
-     * Eliminates runtime string allocations during searches across 48,000+ songs.
+     * Gets or creates the in-memory SearchIndexEntry array on-demand.
+     * Kept for backwards compatibility and test harnesses without retaining a massive persistent cache.
      */
     fun getOrBuildSearchIndex(): List<SearchIndexEntry> {
-        var idx = cachedSearchIndex
-        if (idx == null) {
-            synchronized(this) {
-                idx = cachedSearchIndex
-                if (idx == null) {
-                    val all = getAllSongs()
-                    val built = ArrayList<SearchIndexEntry>(all.size)
-                    for (s in all) {
-                        val tLower = s.title.lowercase(java.util.Locale.ROOT)
-                        val aLower = s.artist.lowercase(java.util.Locale.ROOT)
-                        built.add(
-                            SearchIndexEntry(
-                                song = s,
-                                titleLower = tLower,
-                                artistLower = aLower,
-                                numberStr = s.songNumber?.toString(),
-                                titleClean = cleanToken(tLower),
-                                artistClean = cleanToken(aLower)
-                            )
-                        )
-                    }
-                    cachedSearchIndex = built
-                    idx = built
-                }
-            }
+        val all = getAllSongs()
+        val built = ArrayList<SearchIndexEntry>(all.size)
+        for (s in all) {
+            val tLower = s.title.lowercase(java.util.Locale.ROOT)
+            val aLower = s.artist.lowercase(java.util.Locale.ROOT)
+            built.add(
+                SearchIndexEntry(
+                    song = s,
+                    titleLower = tLower,
+                    artistLower = aLower,
+                    numberStr = s.songNumber?.toString(),
+                    titleClean = cleanToken(tLower),
+                    artistClean = cleanToken(aLower)
+                )
+            )
         }
-        return idx ?: emptyList()
+        return built
+    }
+
+    /**
+     * Trims non-essential in-memory caches when device RAM is low or critical.
+     */
+    fun trimMemory(level: Int) {
+        cachedCategoryMap.clear()
+        cachedLetterMap = null
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            cachedAllSongs = null
+            cachedSongNumberMap = null
+        }
     }
 }
 

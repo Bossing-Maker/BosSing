@@ -39,6 +39,21 @@ object BosSingZipExtractor {
             return false
         }
 
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_ZIP_EXTRACTOR) {
+            val rustOk = runCatching {
+                com.example.midikaraokeplayer.RustBridge.extractZipFile(
+                    zipPath = zipFile.absolutePath,
+                    targetDir = targetDir.absolutePath,
+                    progressCallback = onProgress
+                )
+            }.getOrDefault(false)
+
+            if (rustOk) {
+                Log.i(TAG, "Successfully extracted ${zipFile.name} into ${targetDir.absolutePath} via native Rust")
+                return true
+            }
+        }
+
         return try {
             if (!targetDir.exists()) targetDir.mkdirs()
 

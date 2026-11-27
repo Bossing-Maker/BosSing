@@ -1,0 +1,70 @@
+// Backup of modified sections of KaraokeScreen.kt (2026-11-24 18:50)
+
+// --- Section 1: Lines 550-585 (Lifecycle ON_START / ON_RESUME) ---
+/*
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
+                    hasStoragePermission = com.example.midikaraokeplayer.util.GDriveDownloaderManager.hasAllFilesAccess(context)
+                    djSoundboardManager.loadSounds()
+                    if (micEngine.hasPermission(context) && !micEngine.isRunning.get()) {
+                        micEngine.start(context)
+                    }
+                    if (hasStoragePermission) {
+*/
+
+// --- Section 2: Lines 680-705 (LaunchedEffect mic lifecycle) ---
+/*
+    // Dynamically manage microphone capture: ONLY run when actively playing a song, when pitch guide is on, during Duet Battle, or when mic is explicitly enabled.
+    val isDuetBattleActive = remember(currentPlayingSingerName) {
+        BattleHelper.parseBattleSingers(currentPlayingSingerName) != null
+    }
+    LaunchedEffect(playbackState.isPlaying, songSelectedBgv?.isMp4KaraokeMode, isMicEnabled, isDuetBattleActive) {
+        val isSongPlaying = playbackState.isPlaying || songSelectedBgv?.isMp4KaraokeMode == true
+        val shouldRun = isMicEnabled || isSongPlaying || isDuetBattleActive
+        if (shouldRun) {
+            if (micEngine.hasPermission(context)) {
+                if (!micEngine.isRunning.get()) {
+                    micEngine.start(context)
+                }
+            } else if (isSongPlaying || isDuetBattleActive) {
+                micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+            }
+        } else {
+            if (micEngine.isRunning.get()) {
+                micEngine.stop()
+            }
+        }
+    }
+*/
+
+// --- Section 3: Lines 1590-1635 (100ms Pitch & Duet Battle Scoring Loop) ---
+/*
+            val hasVocalInput = (pitch != null && pitch.frequencyHz in 45f..1300f) || (peak > 0.003f)
+            val hasActiveSingingPhrase = activeNote != null || isInsideLyricWindow
+
+            if (hasVocalInput || hasActiveSingingPhrase) {
+                totalVoicedFrames++
+                var isFrameMatched = false
+
+                if (hasVocalInput) {
+                    if (activeNote != null && pitch != null) {
+                        val rawDiff = kotlin.math.abs(pitch.midiNote - activeNote.noteNumber)
+                        val noteDiff = rawDiff % 12f
+                        val effectiveDiff = minOf(noteDiff, 12f - noteDiff)
+                        if (effectiveDiff <= (diff.pitchToleranceSemitones + 1.5f)) {
+                            pitchMatchedFrames++
+                            isFrameMatched = true
+                        }
+                    } else {
+                        pitchMatchedFrames++
+                        isFrameMatched = true
+                    }
+                } else {
+                    // External mixer / TV mode fallback when no direct USB/BT mic PCM is detected during active vocal phrase
+                    val turnMod = ((pos / 900L).toInt() + tickCounter) % 10
+                    if (turnMod < 8) {
+                        pitchMatchedFrames++
+                        isFrameMatched = true
+                    }
+                }
+*/

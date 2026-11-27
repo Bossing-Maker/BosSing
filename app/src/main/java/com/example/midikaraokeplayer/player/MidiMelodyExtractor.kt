@@ -43,6 +43,34 @@ object MidiMelodyExtractor {
     fun extractMelodyNotes(midiBytes: ByteArray): List<MelodyNote> {
         if (midiBytes.size < 14) return emptyList()
 
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_MELODY_EXTRACTOR) {
+            val flatArray = runCatching {
+                com.example.midikaraokeplayer.RustBridge.extractMelodyNotes(midiBytes)
+            }.getOrNull()
+
+            if (flatArray != null) {
+                val notes = ArrayList<MelodyNote>(flatArray.size / 4)
+                var i = 0
+                while (i + 3 < flatArray.size) {
+                    val startMs = flatArray[i]
+                    val endMs = flatArray[i + 1]
+                    val noteNum = flatArray[i + 2].toInt()
+                    val ch = flatArray[i + 3].toInt()
+                    notes.add(
+                        MelodyNote(
+                            startMs = startMs,
+                            endMs = endMs,
+                            noteNumber = noteNum,
+                            noteName = PitchDetector.midiToNoteName(noteNum),
+                            channel = ch
+                        )
+                    )
+                    i += 4
+                }
+                return notes
+            }
+        }
+
         val stream = ByteArrayInputStream(midiBytes)
 
         val headerTag = ByteArray(4)
@@ -384,6 +412,14 @@ object MidiMelodyExtractor {
      */
     fun calculateMidiVolumeNormalizationGain(midiBytes: ByteArray): Float {
         if (midiBytes.size < 14) return 1.0f
+
+        if (com.example.midikaraokeplayer.RustBridge.USE_RUST_MELODY_EXTRACTOR) {
+            val rustGain = runCatching {
+                com.example.midikaraokeplayer.RustBridge.calculateMidiVolumeNormalizationGain(midiBytes)
+            }.getOrNull()
+            if (rustGain != null) return rustGain
+        }
+
         return runCatching {
             val stream = ByteArrayInputStream(midiBytes)
             val headerTag = ByteArray(4)

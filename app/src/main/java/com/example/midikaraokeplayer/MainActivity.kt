@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -38,6 +39,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Install top-level crash logger for low-RAM triage before process death
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val rt = Runtime.getRuntime()
+            val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+            val maxMb = rt.maxMemory() / (1024 * 1024)
+            Log.e("FATAL_CRASH", "FATAL UNCAUGHT EXCEPTION on thread '${thread.name}' [Heap: ${usedMb}MB / ${maxMb}MB]", throwable)
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        val maxMb = rt.maxMemory() / (1024 * 1024)
+        Log.i("MemoryMonitor", "App startup heap: ${usedMb}MB used / ${maxMb}MB max (largeHeap active)")
+        Log.d("RustTest", RustBridge.ping("OK"))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         enableEdgeToEdge()
 
@@ -158,5 +175,21 @@ class MainActivity : ComponentActivity() {
             insetsController.show(WindowInsetsCompat.Type.systemBars())
             WindowCompat.setDecorFitsSystemWindows(window, false)
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        val maxMb = rt.maxMemory() / (1024 * 1024)
+        Log.w("MemoryMonitor", "onTrimMemory level=$level, heap=${usedMb}MB used / ${maxMb}MB max")
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        val maxMb = rt.maxMemory() / (1024 * 1024)
+        Log.e("MemoryMonitor", "CRITICAL: onLowMemory! heap=${usedMb}MB used / ${maxMb}MB max")
     }
 }

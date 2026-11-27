@@ -3,10 +3,13 @@ package com.example.midikaraokeplayer.ui.component
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,10 +17,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import com.example.midikaraokeplayer.player.MelodyNote
 import com.example.midikaraokeplayer.player.MidiMelodyExtractor
 import com.example.midikaraokeplayer.player.PitchResult
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -65,9 +80,73 @@ fun KaraokePitchGuide(
     isDuetBattle: Boolean = false,
     duetSinger1Name: String = "Singer 1",
     duetSinger2Name: String = "Singer 2",
+    micPeakLevel: Float = 0f,
+    micRmsLevel: Float = 0f,
+    micStatus: String = "ACTIVE",
+    battleS1VoicedFrames: Int = 0,
+    battleS1MatchedFrames: Int = 0,
+    battleS1Score: Int = 0,
+    battleS2VoicedFrames: Int = 0,
+    battleS2MatchedFrames: Int = 0,
+    battleS2Score: Int = 0,
+    currentSingerTurn: String = "SINGER_1",
     modifier: Modifier = Modifier
 ) {
-    if (!isPlaying && melodyNotes.isEmpty() && singerPitch == null) return
+    var isDiagOpen by rememberSaveable { mutableStateOf(false) }
+
+    var lastValidPitch by remember { mutableStateOf<PitchResult?>(null) }
+    var lastValidTimestampStr by remember { mutableStateOf("") }
+    var lastValidTimeMs by remember { mutableLongStateOf(0L) }
+    var displayTimestamp by remember { mutableStateOf("") }
+
+    var uiMicPeak by remember { mutableFloatStateOf(0f) }
+    var uiMicRms by remember { mutableFloatStateOf(0f) }
+    var uiMicStatus by remember { mutableStateOf("ACTIVE") }
+    var uiSingerPitch by remember { mutableStateOf<PitchResult?>(null) }
+    var uiS1Voiced by remember { mutableIntStateOf(0) }
+    var uiS1Matched by remember { mutableIntStateOf(0) }
+    var uiS1Score by remember { mutableIntStateOf(0) }
+    var uiS2Voiced by remember { mutableIntStateOf(0) }
+    var uiS2Matched by remember { mutableIntStateOf(0) }
+    var uiS2Score by remember { mutableIntStateOf(0) }
+    var uiTurn by remember { mutableStateOf("SINGER_1") }
+
+    LaunchedEffect(singerPitch) {
+        if (singerPitch != null && singerPitch.frequencyHz >= 55f) {
+            val now = System.currentTimeMillis()
+            lastValidPitch = singerPitch
+            lastValidTimeMs = SystemClock.elapsedRealtime()
+            lastValidTimestampStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(now))
+        }
+    }
+
+    LaunchedEffect(
+        isDiagOpen,
+        micPeakLevel,
+        micRmsLevel,
+        micStatus,
+        singerPitch,
+        battleS1VoicedFrames,
+        battleS2VoicedFrames
+    ) {
+        if (isDiagOpen) {
+            while (true) {
+                displayTimestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+                uiMicPeak = micPeakLevel
+                uiMicRms = micRmsLevel
+                uiMicStatus = micStatus
+                uiSingerPitch = singerPitch
+                uiS1Voiced = battleS1VoicedFrames
+                uiS1Matched = battleS1MatchedFrames
+                uiS1Score = battleS1Score
+                uiS2Voiced = battleS2VoicedFrames
+                uiS2Matched = battleS2MatchedFrames
+                uiS2Score = battleS2Score
+                uiTurn = currentSingerTurn
+                delay(500L) // 500 ms throttled UI refresh loop for human observation
+            }
+        }
+    }
 
     val visibleNotes = remember(melodyNotes, currentPositionMs) {
         MidiMelodyExtractor.getVisibleNotes(
@@ -78,14 +157,18 @@ fun KaraokePitchGuide(
         )
     }
 
-    val activeNote = remember(visibleNotes, currentPositionMs) {
-        // 1. Current note being played
-        visibleNotes.firstOrNull { (currentPositionMs in it.startMs..it.endMs) }
-            // 2. Or note within singing latch window (+/- 350ms) to bridge syllable gaps
-            ?: visibleNotes.firstOrNull { (currentPositionMs in (it.startMs - 250L)..(it.endMs + 350L)) }
-            // 3. Or nearest active melody note within 800ms
-            ?: visibleNotes.minByOrNull { minOf(abs(it.startMs - currentPositionMs), abs(it.endMs - currentPositionMs)) }
-                ?.takeIf { minOf(abs(it.startMs - currentPositionMs), abs(it.endMs - currentPositionMs)) <= 800L }
+    val activeNote = remember(visibleNotes, currentPositionMs, isPlaying) {
+        if (!isPlaying) {
+            null // Suspend target note matching when playback is paused!
+        } else {
+            // 1. Current note being played
+            visibleNotes.firstOrNull { (currentPositionMs in it.startMs..it.endMs) }
+                // 2. Or note within singing latch window (+/- 350ms) to bridge syllable gaps
+                ?: visibleNotes.firstOrNull { (currentPositionMs in (it.startMs - 250L)..(it.endMs + 350L)) }
+                // 3. Or nearest active melody note within 800ms
+                ?: visibleNotes.minByOrNull { minOf(abs(it.startMs - currentPositionMs), abs(it.endMs - currentPositionMs)) }
+                    ?.takeIf { minOf(abs(it.startMs - currentPositionMs), abs(it.endMs - currentPositionMs)) <= 800L }
+        }
     }
 
     // Determine if singer is on-pitch (+/- 1.35 semitones tolerance)
@@ -249,19 +332,39 @@ fun KaraokePitchGuide(
                 val singerY = canvasHeight - (singerNormPitch * (canvasHeight - 16f) + 8f)
 
                 if (isDuetBattle) {
-                    // Dual Orbs: Singer 1 Cyan (#00F5FF) and Singer 2 Gold (#FFD700)
+                    // Dual Orbs: Singer 1 Cyan Blue (#00F5FF) and Singer 2 Neon Red (#FF1744)
                     val s1Color = Color(0xFF00F5FF)
-                    val s2Color = Color(0xFFFFD700)
+                    val s2Color = Color(0xFFFF1744)
 
-                    // Singer 1 Cyan Orb (Offset left by 6px)
-                    drawCircle(color = s1Color.copy(alpha = 0.35f), radius = 13f, center = Offset(cursorX - 6f, singerY))
-                    drawCircle(color = s1Color, radius = 5.5f, center = Offset(cursorX - 6f, singerY))
-                    drawCircle(color = Color.White, radius = 2.2f, center = Offset(cursorX - 6f, singerY))
+                    // Target deviation guide ray if pitch mismatch
+                    if (!isPitchMatch && activeTargetY > 0f) {
+                        val rayColor = Color(0xFFFF3B30).copy(alpha = 0.85f)
+                        val guideDash = PathEffect.dashPathEffect(floatArrayOf(4f, 4f), 0f)
+                        drawLine(
+                            color = rayColor,
+                            start = Offset(cursorX, singerY),
+                            end = Offset(cursorX, activeTargetY),
+                            strokeWidth = 2.5f,
+                            pathEffect = guideDash
+                        )
+                        drawCircle(
+                            color = Color(0xFFFF3B30),
+                            radius = 4f,
+                            center = Offset(cursorX, activeTargetY)
+                        )
+                    }
 
-                    // Singer 2 Gold Orb (Offset right by 6px)
-                    drawCircle(color = s2Color.copy(alpha = 0.35f), radius = 13f, center = Offset(cursorX + 6f, singerY))
-                    drawCircle(color = s2Color, radius = 5.5f, center = Offset(cursorX + 6f, singerY))
-                    drawCircle(color = Color.White, radius = 2.2f, center = Offset(cursorX + 6f, singerY))
+                    // Singer 1 Cyan Orb (Offset left by 7px) with ambient glow & hot core
+                    drawCircle(color = s1Color.copy(alpha = if (isPitchMatch) 0.50f else 0.25f), radius = 14f, center = Offset(cursorX - 7f, singerY))
+                    drawCircle(color = s1Color.copy(alpha = 0.85f), radius = 8.5f, center = Offset(cursorX - 7f, singerY))
+                    drawCircle(color = s1Color, radius = 5.5f, center = Offset(cursorX - 7f, singerY))
+                    drawCircle(color = Color.White, radius = 2.2f, center = Offset(cursorX - 7f, singerY))
+
+                    // Singer 2 Neon Red Orb (Offset right by 7px) with ambient glow & hot core
+                    drawCircle(color = s2Color.copy(alpha = if (isPitchMatch) 0.50f else 0.25f), radius = 14f, center = Offset(cursorX + 7f, singerY))
+                    drawCircle(color = s2Color.copy(alpha = 0.85f), radius = 8.5f, center = Offset(cursorX + 7f, singerY))
+                    drawCircle(color = s2Color, radius = 5.5f, center = Offset(cursorX + 7f, singerY))
+                    drawCircle(color = Color.White, radius = 2.2f, center = Offset(cursorX + 7f, singerY))
                 } else {
                     val orbColor = if (activeNote == null) Color(0xFF00D9FF) else if (isPitchMatch) Color(0xFF00E676) else Color(0xFFFF3B30)
 
@@ -337,7 +440,10 @@ fun KaraokePitchGuide(
                 val statusText: String
                 val statusColor: Color
 
-                if (activeNote == null) {
+                if (!isPlaying) {
+                    statusText = "● PAUSED (${singerPitch.noteName})"
+                    statusColor = Color(0xFF00D9FF) // Cyan neutral when paused
+                } else if (activeNote == null) {
                     statusText = "● VOICE: ${singerPitch.noteName}"
                     statusColor = Color(0xFF00D9FF)
                 } else if (isPitchMatch) {
@@ -356,12 +462,146 @@ fun KaraokePitchGuide(
                     fontWeight = FontWeight.ExtraBold
                 )
             } else {
+                val idleStatus = when {
+                    !isPlaying -> "🎤 PAUSED"
+                    activeNote != null -> "● WAITING"
+                    else -> "🎤 PITCH GUIDE READY"
+                }
                 Text(
-                    text = if (activeNote != null) "(Sing!)" else "🎤 PITCH GUIDE READY",
-                    color = Color(0x9900D9FF),
+                    text = idleStatus,
+                    color = Color(0xAA00D9FF),
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
                 )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            // Diagnostic Overlay Toggle Chip: [ 🐛 DIAG ]
+            Text(
+                text = if (isDiagOpen) "🐛 DIAG ▲" else "🐛 DIAG ▼",
+                color = if (isDiagOpen) Color(0xFF00F5FF) else Color(0xAA8F9CAE),
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (isDiagOpen) Color(0x4400F5FF) else Color(0x221E293B))
+                    .border(0.8.dp, if (isDiagOpen) Color(0xFF00F5FF) else Color(0x448F9CAE), RoundedCornerShape(4.dp))
+                    .clickable { isDiagOpen = !isDiagOpen }
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            )
+        }
+
+        // Live Pitch Diagnostic Monitor Overlay Panel
+        if (isDiagOpen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .padding(bottom = 58.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xF0080E1A))
+                    .border(1.2.dp, Color(0xFF00F5FF), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "🐛 LIVE PITCH DIAGNOSTICS",
+                                color = Color(0xFF00F5FF),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            if (displayTimestamp.isNotEmpty()) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "@ $displayTimestamp",
+                                    color = Color(0xAA8F9CAE),
+                                    fontSize = 8.5.sp
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "✕ CLOSE",
+                            color = Color(0xFFFF5252),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { isDiagOpen = false }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        // Section 1: MIC & INPUT
+                        Column(modifier = Modifier.weight(1f).padding(end = 4.dp)) {
+                            Text("🎙️ MIC: $uiMicStatus", color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                            Text("PEAK: ${"%.4f".format(Locale.US, uiMicPeak)}", color = Color(0xFF00E676), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Text("RMS:  ${"%.5f".format(Locale.US, uiMicRms)}", color = Color(0xFF00D9FF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(2.5.dp))
+                                    .background(Color(0xFF1E293B))
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(uiMicPeak.coerceIn(0.01f, 1.0f))
+                                        .background(if (uiMicPeak > 0.005f) Color(0xFF00E676) else Color(0xFF64748B))
+                                )
+                            }
+                        }
+
+                        // Section 2: PITCH & YIN
+                        val currentStatusStr = when {
+                            uiMicStatus == "OFF" || uiMicStatus == "ERROR" || uiMicStatus == "NO INPUT" -> "NO INPUT"
+                            uiSingerPitch != null -> "VALID"
+                            uiMicRms < 0.0002f -> "SILENCE"
+                            else -> "LOW CLARITY"
+                        }
+                        val statusColor = when (currentStatusStr) {
+                            "VALID" -> Color(0xFF00E676)
+                            "SILENCE" -> Color(0xFF8F9CAE)
+                            "LOW CLARITY" -> Color(0xFFFFB300)
+                            else -> Color(0xFFFF5252)
+                        }
+
+                        Column(modifier = Modifier.weight(1.2f).padding(horizontal = 2.dp)) {
+                            Text("🎵 STATUS: $currentStatusStr", color = statusColor, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                            val freqStr = uiSingerPitch?.let { "%.1f Hz (%s)".format(Locale.US, it.frequencyHz, it.noteName) } ?: "0.0 Hz (--)"
+                            val clarityStr = uiSingerPitch?.let { "%.2f".format(Locale.US, it.clarity) } ?: "0.00"
+                            Text("LIVE: $freqStr | CONF: $clarityStr", color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+
+                            val isLastValidRecent = (SystemClock.elapsedRealtime() - lastValidTimeMs) <= 2000L
+                            val lastPitchText = lastValidPitch?.let {
+                                "${"%.1f".format(Locale.US, it.frequencyHz)} Hz (${it.noteName}) [Conf: ${"%.2f".format(Locale.US, it.clarity)}]"
+                            } ?: "None yet"
+                            val lastPitchLabel = if (isLastValidRecent) "LAST VALID (2s):" else "LAST VALID:"
+                            Text("$lastPitchLabel $lastPitchText", color = if (isLastValidRecent) Color(0xFF00D9FF) else Color(0xAA8F9CAE), fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        // Section 3: DUET BATTLE
+                        if (isDuetBattle) {
+                            Column(modifier = Modifier.weight(1.1f).padding(start = 4.dp)) {
+                                Text("⚔️ TURN: $uiTurn", color = Color(0xFFFFD700), fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                Text("🩵 S1: $uiS1Score pts (v:$uiS1Voiced m:$uiS1Matched)", color = Color(0xFF00F5FF), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Text("🔴 S2: $uiS2Score pts (v:$uiS2Voiced m:$uiS2Matched)", color = Color(0xFFFF1744), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
