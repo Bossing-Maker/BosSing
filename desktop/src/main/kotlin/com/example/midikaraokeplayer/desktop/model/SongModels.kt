@@ -17,7 +17,7 @@ data class DesktopSongItem(
  * Reservation item in the active singing queue.
  */
 data class QueuedSong(
-    val index: Int,
+    var index: Int,
     val number: Int,
     val title: String,
     val artist: String,

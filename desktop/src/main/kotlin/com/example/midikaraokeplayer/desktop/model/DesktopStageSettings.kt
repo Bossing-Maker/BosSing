@@ -78,7 +78,10 @@ object DesktopStageSettingsManager {
     }
 
     fun getLegacySettingsFiles(): List<File> {
+        val appDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         return listOf(
+            File(appDir, "Assets/bossing_pc_settings.json"),
+            File(appDir, "bossing_pc_settings.json"),
             File("E:/BosSingKaraokePC/Assets/bossing_pc_settings.json"),
             File("E:/BosSingKaraokePC/bossing_pc_settings.json"),
             File("bossing_pc_settings.json")
@@ -117,20 +120,42 @@ object DesktopStageSettingsManager {
         return try {
             val text = file.readText(StandardCharsets.UTF_8)
             val json = JSONObject(text)
+
+            val rawDifficulty = json.optString("scoringDifficulty", "NORMAL")
+            val sanitizedDifficulty = if (rawDifficulty in listOf("EASY", "NORMAL", "HARD")) rawDifficulty else "NORMAL"
+
+            val rawGuideMode = json.optString("melodyGuideMode", "AUTO")
+            val sanitizedGuideMode = if (rawGuideMode in listOf("OFF", "SOFT", "FULL", "AUTO")) rawGuideMode else "AUTO"
+
+            val rawSoftVol = json.optDouble("softGuideVolume", 0.35).toFloat()
+            val sanitizedSoftVol = if (rawSoftVol.isNaN()) 0.35f else rawSoftVol.coerceIn(0.0f, 1.0f)
+
+            val rawMasterVol = json.optDouble("masterVolume", 0.80).toFloat()
+            val sanitizedMasterVol = if (rawMasterVol.isNaN()) 0.80f else rawMasterVol.coerceIn(0.0f, 1.5f)
+
+            val rawReverb = json.optDouble("midiReverbLevel", 0.35).toFloat()
+            val sanitizedReverb = if (rawReverb.isNaN()) 0.35f else rawReverb.coerceIn(0.0f, 1.0f)
+
+            val rawDimmer = json.optDouble("bgvDimmerLevel", 0.40).toFloat()
+            val sanitizedDimmer = if (rawDimmer.isNaN()) 0.40f else rawDimmer.coerceIn(0.0f, 1.0f)
+
+            val rawScale = json.optDouble("lyricFontScale", 1.0).toFloat()
+            val sanitizedScale = if (rawScale.isNaN()) 1.0f else rawScale.coerceIn(0.5f, 3.0f)
+
             DesktopStageSettings(
                 lyricHighlightColorHex = json.optString("lyricHighlightColorHex", "#FFD700"),
-                lyricOutlineThickness = json.optDouble("lyricOutlineThickness", 6.0).toFloat(),
-                lyricFontScale = json.optDouble("lyricFontScale", 1.0).toFloat(),
-                bgvDimmerLevel = json.optDouble("bgvDimmerLevel", 0.40).toFloat(),
+                lyricOutlineThickness = json.optDouble("lyricOutlineThickness", 6.0).toFloat().let { if (it.isNaN()) 6.0f else it.coerceIn(1.0f, 20.0f) },
+                lyricFontScale = sanitizedScale,
+                bgvDimmerLevel = sanitizedDimmer,
                 is10FootStageModeEnabled = json.optBoolean("is10FootStageModeEnabled", true),
                 isPitchGuideEnabled = json.optBoolean("isPitchGuideEnabled", true),
-                scoringDifficulty = json.optString("scoringDifficulty", "NORMAL"),
+                scoringDifficulty = sanitizedDifficulty,
                 isCoinMode = json.optBoolean("isCoinMode", false),
-                settingsCategoryTab = json.optInt("settingsCategoryTab", 0),
-                melodyGuideMode = json.optString("melodyGuideMode", "AUTO"),
-                softGuideVolume = json.optDouble("softGuideVolume", 0.35).toFloat(),
-                masterVolume = json.optDouble("masterVolume", 0.80).toFloat(),
-                midiReverbLevel = json.optDouble("midiReverbLevel", 0.35).toFloat(),
+                settingsCategoryTab = json.optInt("settingsCategoryTab", 0).coerceIn(0, 2),
+                melodyGuideMode = sanitizedGuideMode,
+                softGuideVolume = sanitizedSoftVol,
+                masterVolume = sanitizedMasterVol,
+                midiReverbLevel = sanitizedReverb,
                 isVocalDuckingEnabled = json.optBoolean("isVocalDuckingEnabled", true),
                 synthEngine = json.optString("synthEngine", "BASSMIDI HD"),
                 customSoundFontPath = json.optString("customSoundFontPath", "")

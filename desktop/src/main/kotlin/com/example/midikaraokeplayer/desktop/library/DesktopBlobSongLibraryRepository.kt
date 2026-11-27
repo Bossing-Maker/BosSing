@@ -1,5 +1,6 @@
 package com.example.midikaraokeplayer.desktop.library
 
+import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -30,6 +31,7 @@ class DesktopBlobSongLibraryRepository(
         private const val MAGIC_HEADER = "SHUB"
         private const val RECORD_SIZE = 116
         const val USER_SONG_START_NUMBER = 800001
+        val SUPPORTED_SONG_EXTENSIONS = setOf("mid", "midi", "kar")
 
         // Precompiled Regex singletons for high-performance sanitization and parsing
         private val REGEX_LEADING_TRAILING_UNDERSCORES = Regex("^_+|_+$")
@@ -41,7 +43,47 @@ class DesktopBlobSongLibraryRepository(
 
         private val REGEX_SONG_NUM_PARSER = Regex("""^(\d{1,6})\s*[-_.]?\s*(.+)$""")
         private val REGEX_HYPHEN_SPLITTER = Regex("""\s*[-–—]\s*""")
+
+        fun isSupportedSongExtension(extension: String): Boolean {
+            return extension.trim().trimStart('.').lowercase() in SUPPORTED_SONG_EXTENSIONS
+        }
+
+        fun isSupportedSongFile(file: File): Boolean {
+            return file.isFile && isSupportedSongExtension(file.extension)
+        }
+
+        fun isSupportedSongItem(item: DesktopSongItem): Boolean {
+            if (item.filePath.isNotEmpty()) {
+                return isSupportedSongExtension(File(item.filePath).extension)
+            }
+            return true
+        }
+
+        fun isValidMidiHeader(bytes: ByteArray?): Boolean {
+            if (bytes == null || bytes.size < 4) return false
+            val isSmf = bytes[0] == 'M'.code.toByte() &&
+                        bytes[1] == 'T'.code.toByte() &&
+                        bytes[2] == 'h'.code.toByte() &&
+                        bytes[3] == 'd'.code.toByte()
+            if (isSmf) return true
+            val isRiffMidi = bytes.size >= 12 &&
+                             bytes[0] == 'R'.code.toByte() &&
+                             bytes[1] == 'I'.code.toByte() &&
+                             bytes[2] == 'F'.code.toByte() &&
+                             bytes[3] == 'F'.code.toByte() &&
+                             bytes[8] == 'R'.code.toByte() &&
+                             bytes[9] == 'M'.code.toByte() &&
+                             bytes[10] == 'I'.code.toByte() &&
+                             bytes[11] == 'D'.code.toByte()
+            return isRiffMidi
+        }
     }
+
+    data class SongDirectoryImportResult(
+        val importedSongs: List<DesktopSongItem>,
+        val rejectedFiles: List<String>,
+        val message: String
+    )
 
     data class BlobEntry(
         val songId: Int,
@@ -102,8 +144,8 @@ class DesktopBlobSongLibraryRepository(
      * Finds or creates the primary BosSing root directory on Windows PC with portable priority.
      * Priority Order:
      * 1. Explicitly configured custom library directory
-     * 2. %USERPROFILE%\Documents\BosSing\Assets or %USERPROFILE%\Documents\BosSing
-     * 3. <application installation directory>\Assets or <application installation directory>
+     * 2. Portable application distribution directory (<appRoot>/Assets or <appRoot>/Data)
+     * 3. %USERPROFILE%\Documents\BosSing\Assets or %USERPROFILE%\Documents\BosSing
      * 4. Legacy directories (E:/BosSingKaraokePC, C:/BosSing, D:/BosSing)
      */
     fun resolveBosSingDirectory(): File {
@@ -113,14 +155,15 @@ class DesktopBlobSongLibraryRepository(
             return customLibraryDir
         }
 
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val appAssets = File(appBaseDir, "Assets")
+        val appData = File(appBaseDir, "Data")
+        val appBuildDistAssets = File(appBaseDir, "build/install/desktop/Assets")
+
         val userHome = System.getProperty("user.home") ?: ""
         val docsBosSingAssets = File(userHome, "Documents/BosSing/Assets")
         val docsBosSing = File(userHome, "Documents/BosSing")
         val userHomeBosSing = File(userHome, "BosSing")
-
-        val appBaseDir = File(System.getProperty("user.dir") ?: ".")
-        val appAssets = File(appBaseDir, "Assets")
-        val appData = File(appBaseDir, "Data")
 
         val legacyEAssets = File("E:/BosSingKaraokePC/Assets")
         val legacyE = File("E:/BosSingKaraokePC")
@@ -130,16 +173,16 @@ class DesktopBlobSongLibraryRepository(
         val legacyD = File("D:/BosSing")
 
         val candidates = listOf(
-            // Priority 2: Standard Portable User Documents Locations
+            // Priority 1: Portable Application Distribution Directory Locations
+            appAssets,
+            appData,
+            appBuildDistAssets,
+            File(appBaseDir, "BosSing"),
+            // Priority 2: Standard User Documents Compatibility Locations
             docsBosSingAssets,
             docsBosSing,
             userHomeBosSing,
-            // Priority 3: Application Installation / Working Directory Locations
-            appAssets,
-            appData,
-            appBaseDir,
-            File(appBaseDir, "BosSing"),
-            // Priority 4: Legacy Fallback Locations
+            // Priority 3: Legacy Fallback Locations
             legacyEAssets,
             legacyE,
             legacyELegacy,
@@ -158,7 +201,8 @@ class DesktopBlobSongLibraryRepository(
 
         // Priority 5: Default Creation Directory if no existing directory found
         val primaryDefault = try {
-            if (docsBosSingAssets.mkdirs() || docsBosSingAssets.exists()) docsBosSingAssets
+            if (appAssets.mkdirs() || appAssets.exists()) appAssets
+            else if (docsBosSingAssets.mkdirs() || docsBosSingAssets.exists()) docsBosSingAssets
             else if (docsBosSing.mkdirs() || docsBosSing.exists()) docsBosSing
             else File(appBaseDir, "BosSing")
         } catch (_: Exception) {
@@ -259,8 +303,7 @@ class DesktopBlobSongLibraryRepository(
      */
     fun loadSongHubDatabase(): Int {
         val candidates = listOf(
-            File(System.getProperty("user.home"), "Documents/SongHub/database/user_content_index.db"),
-            File("C:/Users/Mr Igado/Documents/SongHub/database/user_content_index.db"),
+            File(System.getProperty("user.home") ?: "", "Documents/SongHub/database/user_content_index.db"),
             File("C:/Program Files/SongHub/database/user_content_index.db")
         )
 
@@ -280,6 +323,9 @@ class DesktopBlobSongLibraryRepository(
                                 val title = rs.getString("title") ?: "Unknown"
                                 val artist = rs.getString("artist") ?: "Popular Artist"
                                 val filePath = rs.getString("file_path") ?: ""
+                                if (filePath.isNotEmpty() && !isSupportedSongExtension(File(filePath).extension)) {
+                                    continue
+                                }
                                 val item = DesktopSongItem(
                                     id = "shub_$code",
                                     title = title,
@@ -304,7 +350,7 @@ class DesktopBlobSongLibraryRepository(
 
     private fun findBlobFiles(root: File): Pair<File?, File?> {
         val userHome = System.getProperty("user.home") ?: ""
-        val appBaseDir = File(System.getProperty("user.dir") ?: ".")
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
 
         val candidateDirs = if (customLibraryDir != null) {
             listOf(
@@ -316,22 +362,23 @@ class DesktopBlobSongLibraryRepository(
             )
         } else {
             listOf(
-                // Priority 1: User Documents locations
-                File(userHome, "Documents/BosSing/Assets/Data"),
-                File(userHome, "Documents/BosSing/Data"),
-                File(userHome, "Documents/BosSing"),
-                File(userHome, "BosSing/Data"),
-                File(userHome, "BosSing"),
+                // Priority 1: Portable Application Distribution Directory
+                File(appBaseDir, "Assets/Data"),
+                File(appBaseDir, "Data"),
+                appBaseDir,
+                File(appBaseDir, "songs"),
+                File(appBaseDir, "build/install/desktop/Assets/Data"),
                 // Priority 2: Active BosSing Root Directory
                 File(root, "Assets/Data"),
                 File(root, "Data"),
                 File(root, "data"),
                 root,
-                // Priority 3: Application Installation / Working Directory
-                File(appBaseDir, "Assets/Data"),
-                File(appBaseDir, "Data"),
-                appBaseDir,
-                File(appBaseDir, "songs"),
+                // Priority 3: User Documents Compatibility Directory
+                File(userHome, "Documents/BosSing/Assets/Data"),
+                File(userHome, "Documents/BosSing/Data"),
+                File(userHome, "Documents/BosSing"),
+                File(userHome, "BosSing/Data"),
+                File(userHome, "BosSing"),
                 // Priority 4: Legacy Fallback Locations
                 File("E:/BosSingKaraokePC/Assets/Data"),
                 File("E:/BosSingKaraokePC/Data"),
@@ -416,9 +463,9 @@ class DesktopBlobSongLibraryRepository(
             }
             blobFile = targetBlob
 
-            if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+            if (DesktopRustBridge.isRustLoaded) {
                 runCatching {
-                    com.example.midikaraokeplayer.RustBridge.initSearchIndex(bytes)
+                    DesktopRustBridge.initSearchIndex(bytes)
                 }
             }
         } catch (_: Exception) {}
@@ -428,18 +475,24 @@ class DesktopBlobSongLibraryRepository(
      * Scans for loose .mid, .midi, .kar files in BosSing/Songs/, SongHub folders, and user directories.
      */
     fun scanLooseMidiFiles(root: File) {
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
         val dirsToScan = mutableListOf(
             File(root, "Assets/Songs"),
             File(root, "Assets/UserSongs"),
             File(root, "Songs"),
             File(root, "UserSongs"),
-            root
+            root,
+            File(appBaseDir, "Assets/Songs"),
+            File(appBaseDir, "Assets/UserSongs"),
+            File(appBaseDir, "Songs")
         )
         if (scanGlobalDirectories) {
             dirsToScan.add(File("E:/BosSingKaraokePC/Assets/Songs"))
             dirsToScan.add(File("E:/BosSingKaraokePC/Assets/UserSongs"))
-            dirsToScan.add(File("E:/MidiKaraokeDataCreator/midi"))
             dirsToScan.add(File("C:/Program Files/SongHub/assets/songs"))
+            if (java.lang.Boolean.getBoolean("bossing.scan.dev.dirs")) {
+                dirsToScan.add(File("E:/MidiKaraokeDataCreator/midi"))
+            }
         }
 
         val supportedExts = setOf("mid", "midi", "kar")
@@ -534,11 +587,11 @@ class DesktopBlobSongLibraryRepository(
         }
 
         // 2. High-speed native Rust SIMD fuzzy search over pre-initialized catalog index
-        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded &&
-            com.example.midikaraokeplayer.RustBridge.isSearchIndexInitialized()
+        if (DesktopRustBridge.isRustLoaded &&
+            DesktopRustBridge.isSearchIndexInitialized()
         ) {
             val rustIds = runCatching {
-                com.example.midikaraokeplayer.RustBridge.fuzzySearchInitializedCatalog(query, limit)
+                DesktopRustBridge.fuzzySearchInitializedCatalog(query, limit)
             }.getOrNull()
 
             if (rustIds != null && rustIds.isNotEmpty()) {
@@ -590,14 +643,142 @@ class DesktopBlobSongLibraryRepository(
     }
 
     /**
+     * Validates that a candidate song file exists, has a supported karaoke song extension (.mid, .midi, .kar),
+     * and begins with a valid Standard MIDI header. Rejects unsupported formats such as .mp3 and .mp4.
+     */
+    fun validateSongFormat(file: File): Result<File> {
+        if (!file.exists() || !file.isFile) {
+            return Result.failure(IllegalArgumentException("Song file not found: ${file.name}"))
+        }
+        val ext = file.extension.lowercase()
+        if (!isSupportedSongExtension(ext)) {
+            val displayExt = if (ext.isNotEmpty()) ".$ext" else "(no extension)"
+            return Result.failure(
+                IllegalArgumentException(
+                    "Unsupported karaoke song format '$displayExt' for '${file.name}'. Only MIDI/KAR (.mid, .midi, .kar) karaoke songs are supported."
+                )
+            )
+        }
+        val bytes = try {
+            file.readBytes()
+        } catch (e: Exception) {
+            return Result.failure(IllegalArgumentException("Could not read song file '${file.name}': ${e.message}"))
+        }
+        if (!isValidMidiHeader(bytes)) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Invalid MIDI/KAR file '${file.name}': File does not contain a valid Standard MIDI header (MThd)."
+                )
+            )
+        }
+        return Result.success(file)
+    }
+
+    /**
+     * Validates and imports a single .mid/.midi/.kar song file into the loose song library.
+     * Rejects unsupported formats (.mp3, .mp4, etc.) and corrupt MIDI files with a descriptive error.
+     */
+    fun importSingleSongFile(file: File): Result<DesktopSongItem> {
+        val validation = validateSongFormat(file)
+        if (validation.isFailure) {
+            return Result.failure(validation.exceptionOrNull() ?: IllegalArgumentException("Invalid song file: ${file.name}"))
+        }
+
+        val normalizedPath = file.absolutePath.lowercase().replace('\\', '/')
+        val existing = looseEntries.find { it.filePath.lowercase().replace('\\', '/') == normalizedPath }
+        if (existing != null) {
+            return Result.success(existing)
+        }
+
+        val existingCodes = looseEntries.map { it.songNumber }.toHashSet()
+        var nextAutoNumber = USER_SONG_START_NUMBER
+        while (nextAutoNumber in existingCodes || blobMap.containsKey(nextAutoNumber)) {
+            nextAutoNumber++
+        }
+
+        val parsed = parseSongFileName(file.nameWithoutExtension, nextAutoNumber)
+        var assignedNumber = parsed.songNumber
+        while (assignedNumber in existingCodes || blobMap.containsKey(assignedNumber)) {
+            assignedNumber = nextAutoNumber++
+        }
+
+        val item = DesktopSongItem(
+            id = "file_$assignedNumber",
+            title = parsed.title,
+            artist = parsed.artist,
+            songNumber = assignedNumber,
+            filePath = file.absolutePath
+        )
+        looseEntries.add(item)
+        looseMap[assignedNumber] = item
+        return Result.success(item)
+    }
+
+    /**
+     * Scans a directory to import valid .mid/.midi/.kar songs while rejecting unsupported formats (.mp3, .mp4, etc.).
+     */
+    fun importCustomDirectory(dir: File): SongDirectoryImportResult {
+        if (!dir.exists() || !dir.isDirectory) {
+            return SongDirectoryImportResult(
+                importedSongs = emptyList(),
+                rejectedFiles = emptyList(),
+                message = "Directory not found: ${dir.path}"
+            )
+        }
+
+        val imported = mutableListOf<DesktopSongItem>()
+        val rejected = mutableListOf<String>()
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name.lowercase() } ?: emptyList()
+
+        for (file in files) {
+            val ext = file.extension.lowercase()
+            if (ext == "txt" || ext == "md" || ext == "json" || ext == "idx" || ext == "blob" || ext == "sf2") {
+                continue
+            }
+            val res = importSingleSongFile(file)
+            if (res.isSuccess) {
+                imported.add(res.getOrThrow())
+            } else {
+                val reason = res.exceptionOrNull()?.message ?: "Unsupported format"
+                rejected.add("${file.name}: $reason")
+            }
+        }
+
+        val msg = when {
+            imported.isNotEmpty() && rejected.isEmpty() ->
+                "Imported ${imported.size} MIDI/KAR song(s)."
+            imported.isNotEmpty() && rejected.isNotEmpty() ->
+                "Imported ${imported.size} MIDI/KAR song(s); rejected ${rejected.size} unsupported/invalid file(s)."
+            imported.isEmpty() && rejected.isNotEmpty() ->
+                "No valid MIDI/KAR songs imported; rejected ${rejected.size} unsupported/invalid file(s) (only .mid, .midi, .kar supported)."
+            else ->
+                "No karaoke song files found in ${dir.name}."
+        }
+        return SongDirectoryImportResult(imported, rejected, msg)
+    }
+
+    /**
+     * Registers or replaces a loose song item directly in the repository (used for library management and testing).
+     */
+    fun registerLooseSongItem(item: DesktopSongItem) {
+        looseEntries.removeIf { it.songNumber == item.songNumber }
+        looseEntries.add(item)
+        looseMap[item.songNumber] = item
+    }
+
+    /**
      * Extracts MIDI bytes from either disk file or songs.blob.
+     * Returns null if the song item has an unsupported format (e.g., .mp3 or .mp4) or missing/unreadable file.
      */
     fun extractMidiBytes(item: DesktopSongItem): ByteArray? {
         // A. If loose file on PC disk
         if (item.filePath.isNotEmpty()) {
+            if (!isSupportedSongItem(item)) return null
             val file = File(item.filePath)
-            if (file.exists() && file.isFile) {
-                return try { file.readBytes() } catch (_: Exception) { null }
+            return if (file.exists() && file.isFile) {
+                try { file.readBytes() } catch (_: Exception) { null }
+            } else {
+                null
             }
         }
 
@@ -605,9 +786,9 @@ class DesktopBlobSongLibraryRepository(
         val targetBlob = blobFile ?: return null
         if (!targetBlob.exists()) return null
 
-        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+        if (DesktopRustBridge.isRustLoaded) {
             val rustBytes = runCatching {
-                com.example.midikaraokeplayer.RustBridge.extractSongFromBlob(
+                DesktopRustBridge.extractSongFromBlob(
                     blobPath = targetBlob.absolutePath,
                     offset = item.blobOffset,
                     compressedLength = item.blobLength
@@ -648,22 +829,34 @@ class DesktopBlobSongLibraryRepository(
      */
     fun findSoundFontFile(): File? {
         val root = activeBosSingDirectory ?: resolveBosSingDirectory()
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val userHome = System.getProperty("user.home") ?: ""
+
         val candidates = listOf(
-            File("E:/BosSingKaraokePC/Assets/SoundFonts"),
-            File("E:/BosSingKaraokePC/SoundFonts"),
+            // Priority 1 & 2: Portable Application Distribution & Active / Custom Root Directory
             File(root, "Assets/SoundFonts"),
             File(root, "SoundFonts"),
             File(root, "soundfonts"),
+            File(root, "Assets/sf2"),
+            File(appBaseDir, "Assets/SoundFonts"),
+            File(appBaseDir, "SoundFonts"),
+            File(appBaseDir, "Assets/sf2"),
+            File(appBaseDir, "build/install/desktop/Assets/SoundFonts"),
+            appBaseDir,
+            // Priority 3: User Documents Compatibility Directory
+            File(userHome, "Documents/BosSing/Assets/SoundFonts"),
+            File(userHome, "Documents/BosSing/SoundFonts"),
+            // Priority 4: Legacy Compatibility Directories
+            File("E:/BosSingKaraokePC/Assets/SoundFonts"),
+            File("E:/BosSingKaraokePC/SoundFonts"),
             File("E:/BosSing/Assets/SoundFonts"),
             File("E:/BosSing/SoundFonts"),
             File("C:/BosSing/Assets/SoundFonts"),
             File("C:/BosSing/SoundFonts"),
-            File(System.getProperty("user.home"), "Documents/BosSing/SoundFonts"),
             File("E:/BosSingKaraokePC/Assets/sf2"),
             File("E:/BosSing/assets/sf2"),
             File("C:/Program Files/SongHub/assets/sf2"),
-            File("E:/Program Files/SongHub/assets/sf2"),
-            File(".")
+            File("E:/Program Files/SongHub/assets/sf2")
         )
 
         for (dir in candidates) {
@@ -687,15 +880,26 @@ class DesktopBlobSongLibraryRepository(
     var activeBgvIndex: Int = 0
 
     /**
-     * Finds background video files (.mp4) from BosSing BGV directories (Default: E:\BosSingKaraokePC\Assets\BGV).
+     * Finds background video files (.mp4) from BosSing BGV directories (portable Assets/BGV preferred).
      */
     fun findBgvVideos(): List<File> {
         val root = activeBosSingDirectory ?: resolveBosSingDirectory()
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val userHome = System.getProperty("user.home") ?: ""
+
         val candidates = listOf(
-            File("E:/BosSingKaraokePC/Assets/BGV"),
-            File("E:/BosSingKaraokePC/BGV"),
+            // Priority 1 & 2: Portable Application Distribution & Active / Custom Root Directory
             File(root, "Assets/BGV"),
             File(root, "BGV"),
+            File(appBaseDir, "Assets/BGV"),
+            File(appBaseDir, "BGV"),
+            File(appBaseDir, "build/install/desktop/Assets/BGV"),
+            // Priority 3: User Documents Compatibility Directory
+            File(userHome, "Documents/BosSing/Assets/BGV"),
+            File(userHome, "Documents/BosSing/BGV"),
+            // Priority 4: Legacy Compatibility Directories
+            File("E:/BosSingKaraokePC/Assets/BGV"),
+            File("E:/BosSingKaraokePC/BGV"),
             File("E:/BosSing/Assets/BGV"),
             File("E:/BosSing/BGV"),
             File("C:/BosSing/Assets/BGV"),
@@ -730,24 +934,45 @@ class DesktopBlobSongLibraryRepository(
      */
     fun findSoundEffects(): Map<String, File> {
         val root = activeBosSingDirectory ?: resolveBosSingDirectory()
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val userHome = System.getProperty("user.home") ?: ""
+
         val candidates = listOf(
-            File("E:/BosSingKaraokePC/Assets/ScoreSound"),
-            File("E:/BosSingKaraokePC/Assets/ButtonVoiceSound"),
-            File("E:/BosSingKaraokePC/Assets/SoundFX"),
-            File("E:/BosSingKaraokePC/ScoreSound"),
-            File("E:/BosSingKaraokePC/ButtonVoiceSound"),
-            File("E:/BosSingKaraokePC/SoundFX"),
+            // Priority 1 & 2: Portable Application Distribution & Active / Custom Root Directory
             File(root, "Assets/ScoreSound"),
             File(root, "Assets/ButtonVoiceSound"),
             File(root, "Assets/SoundFX"),
             File(root, "ScoreSound"),
             File(root, "ButtonVoiceSound"),
             File(root, "SoundFX"),
+            File(appBaseDir, "Assets/ScoreSound"),
+            File(appBaseDir, "Assets/ButtonVoiceSound"),
+            File(appBaseDir, "Assets/SoundFX"),
+            File(appBaseDir, "ScoreSound"),
+            File(appBaseDir, "ButtonVoiceSound"),
+            File(appBaseDir, "SoundFX"),
+            File(appBaseDir, "build/install/desktop/Assets/ScoreSound"),
+            File(appBaseDir, "build/install/desktop/Assets/ButtonVoiceSound"),
+            File(appBaseDir, "build/install/desktop/Assets/SoundFX"),
+            // Priority 3: User Documents Compatibility Directory
+            File(userHome, "Documents/BosSing/Assets/ScoreSound"),
+            File(userHome, "Documents/BosSing/Assets/ButtonVoiceSound"),
+            File(userHome, "Documents/BosSing/Assets/SoundFX"),
+            File(userHome, "Documents/BosSing/ScoreSound"),
+            File(userHome, "Documents/BosSing/ButtonVoiceSound"),
+            File(userHome, "Documents/BosSing/SoundFX"),
+            // Priority 4: Legacy Compatibility Directories
+            File("E:/BosSingKaraokePC/Assets/ScoreSound"),
+            File("E:/BosSingKaraokePC/Assets/ButtonVoiceSound"),
+            File("E:/BosSingKaraokePC/Assets/SoundFX"),
+            File("E:/BosSingKaraokePC/ScoreSound"),
+            File("E:/BosSingKaraokePC/ButtonVoiceSound"),
+            File("E:/BosSingKaraokePC/SoundFX"),
             File("E:/BosSing/ScoreSound"),
             File("E:/BosSing/ButtonVoiceSound"),
             File("E:/BosSing/SoundFX"),
             File("C:/Program Files/SongHub/assets/sounds"),
-            File("assets/sounds")
+            File(appBaseDir, "assets/sounds")
         )
         val sounds = mutableMapOf<String, File>()
         for (dir in candidates) {

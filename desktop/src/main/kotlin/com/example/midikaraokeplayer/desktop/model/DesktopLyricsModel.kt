@@ -82,19 +82,33 @@ data class DesktopLyricsData(
     fun getActiveAndNextLines(currentMs: Long): Pair<DesktopLyricLine?, DesktopLyricLine?> {
         if (lines.isEmpty()) return Pair(null, null)
 
-        val activeIndex = lines.indexOfFirst { currentMs in (it.timestampMs - 1500L)..it.endTimestampMs }
-        return if (activeIndex >= 0) {
+        var activeIndex = -1
+        for (i in lines.indices) {
+            val line = lines[i]
+            val effectiveEntryMs = if (i == 0) {
+                line.timestampMs - 1500L
+            } else {
+                val prev = lines[i - 1]
+                val prevCompletedMs = prev.endTimestampMs.coerceAtLeast(prev.timestampMs)
+                (line.timestampMs - 1500L)
+                    .coerceAtLeast(prevCompletedMs)
+                    .coerceAtMost(line.timestampMs)
+            }
+
+            if (currentMs >= effectiveEntryMs) {
+                activeIndex = i
+            } else {
+                break
+            }
+        }
+
+        if (activeIndex >= 0) {
             val active = lines[activeIndex]
             val next = lines.getOrNull(activeIndex + 1)
-            Pair(active, next)
-        } else {
-            val upcoming = lines.firstOrNull { it.timestampMs > currentMs }
-            val next = if (upcoming != null) {
-                val idx = lines.indexOf(upcoming)
-                lines.getOrNull(idx + 1)
-            } else null
-            Pair(upcoming, next)
+            return Pair(active, next)
         }
+
+        return Pair(null, lines.firstOrNull())
     }
 }
 

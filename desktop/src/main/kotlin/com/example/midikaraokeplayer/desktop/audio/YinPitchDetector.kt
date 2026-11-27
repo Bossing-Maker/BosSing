@@ -1,5 +1,6 @@
 package com.example.midikaraokeplayer.desktop.audio
 
+import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import kotlin.math.ln
 import kotlin.math.sqrt
 
@@ -55,14 +56,14 @@ class YinPitchDetector(
             return PitchResult(0f, 0f, "--", 0f, false, 0f)
         }
 
-        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
+        if (DesktopRustBridge.isRustLoaded) {
             val shortBuf = ShortArray(n)
             for (i in 0 until n) {
                 shortBuf[i] = (buffer[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort()
             }
 
             val rustResult = runCatching {
-                com.example.midikaraokeplayer.RustBridge.detectPitch(
+                DesktopRustBridge.detectPitch(
                     pcm = shortBuf,
                     length = n,
                     sampleRate = sampleRate.toInt(),

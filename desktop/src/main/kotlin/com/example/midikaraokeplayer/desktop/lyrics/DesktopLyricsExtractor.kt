@@ -1,5 +1,6 @@
 package com.example.midikaraokeplayer.desktop.lyrics
 
+import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricLine
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricsData
@@ -20,7 +21,7 @@ object DesktopLyricsExtractor {
         val text: String
     )
 
-    private data class RawNote(
+    internal data class RawNote(
         val channel: Int,
         val note: Int,
         val startTick: Long,
@@ -34,45 +35,6 @@ object DesktopLyricsExtractor {
 
     fun parseMidiBytes(bytes: ByteArray): DesktopLyricsData {
         if (bytes.size < 14) return DesktopLyricsData()
-
-        if (com.example.midikaraokeplayer.RustBridge.isRustLoaded) {
-            val rustPayload = runCatching {
-                com.example.midikaraokeplayer.RustBridge.extractLyricsRaw(bytes)
-            }.getOrNull()
-
-            if (!rustPayload.isNullOrEmpty()) {
-                var timeDivision = 120
-                val tempoChanges = mutableListOf<TempoChange>()
-                val rawTokens = mutableListOf<RawLyricToken>()
-
-                rustPayload.lineSequence().forEach { line ->
-                    if (line.startsWith("DIV:")) {
-                        timeDivision = line.substring(4).toIntOrNull()?.coerceAtLeast(1) ?: 120
-                    } else if (line.startsWith("TEMPO:")) {
-                        val parts = line.substring(6).split(',')
-                        if (parts.size == 2) {
-                            val tick = parts[0].toLongOrNull() ?: 0L
-                            val us = parts[1].toLongOrNull() ?: 500000L
-                            tempoChanges.add(TempoChange(tick, us))
-                        }
-                    } else if (line.startsWith("TOKEN:")) {
-                        val tabIdx = line.indexOf('\t', 6)
-                        if (tabIdx != -1) {
-                            val tick = line.substring(6, tabIdx).toLongOrNull() ?: 0L
-                            val text = line.substring(tabIdx + 1)
-                            rawTokens.add(RawLyricToken(tick, text))
-                        }
-                    }
-                }
-
-                if (rawTokens.isNotEmpty()) {
-                    tempoChanges.sortBy { it.tick }
-                    rawTokens.sortBy { it.tick }
-                    val assembledLines = assembleSyllablesIntoLines(rawTokens, timeDivision, tempoChanges)
-                    return DesktopLyricsData(lines = assembledLines)
-                }
-            }
-        }
 
         val stream = ByteArrayInputStream(bytes)
 
@@ -101,7 +63,7 @@ object DesktopLyricsExtractor {
         // Default: 120 BPM (500,000 us per quarter)
         tempoChanges.add(TempoChange(tick = 0L, usPerQuarter = 500000L))
 
-        // 2. Iterate through all tracks
+        // 2. Iterate through all tracks using Kotlin track-aware parser
         for (t in 0 until numTracks) {
             if (stream.available() < 8) break
 
@@ -121,15 +83,101 @@ object DesktopLyricsExtractor {
             parseTrackEvents(trackBytes, timeDivision, tempoChanges, rawTokens, rawNotes)
         }
 
-        tempoChanges.sortBy { it.tick }
-        rawTokens.sortBy { it.tick }
+        // 3. If Kotlin track-aware parser found lyrics, return clean lyrics + melody data
+        if (rawTokens.isNotEmpty()) {
+            tempoChanges.sortBy { it.tick }
+            rawTokens.sortBy { it.tick }
+            val assembledLines = assembleSyllablesIntoLines(rawTokens, timeDivision, tempoChanges)
+            val (melodyCh, melodyNotes) = extractMelodyNotes(rawNotes, rawTokens, timeDivision, tempoChanges)
+            return DesktopLyricsData(
+                lines = assembledLines,
+                melodyNotes = melodyNotes,
+                melodyChannel = melodyCh
+            )
+        }
 
-        val assembledLines = if (rawTokens.isNotEmpty()) {
-            assembleSyllablesIntoLines(rawTokens, timeDivision, tempoChanges)
-        } else emptyList()
+        // 4. Secondary Fallback: Use Rust extractLyricsRaw if Kotlin parser found zero lyrics
+        if (DesktopRustBridge.isRustLoaded) {
+            val rustPayload = runCatching {
+                DesktopRustBridge.extractLyricsRaw(bytes)
+            }.getOrNull()
 
-        val (melodyCh, melodyNotes) = extractMelodyNotes(rawNotes, rawTokens, timeDivision, tempoChanges)
-        return DesktopLyricsData(lines = assembledLines, melodyNotes = melodyNotes, melodyChannel = melodyCh)
+            if (!rustPayload.isNullOrEmpty()) {
+                val parsedFromRust = parseRustLyricsPayload(rustPayload, timeDivision, rawNotes)
+                if (parsedFromRust.hasLyrics) {
+                    return parsedFromRust
+                }
+            }
+        }
+
+        return DesktopLyricsData()
+    }
+
+    internal fun parseRustLyricsPayload(
+        rustPayload: String,
+        fallbackTimeDivision: Int = 480,
+        rawNotes: List<RawNote> = emptyList()
+    ): DesktopLyricsData {
+        var resolvedTimeDivision = if (fallbackTimeDivision and 0x8000 == 0 && fallbackTimeDivision > 0) {
+            fallbackTimeDivision
+        } else {
+            120
+        }
+        val rustTempoChanges = mutableListOf(TempoChange(tick = 0L, usPerQuarter = 500000L))
+        val rustTokens = mutableListOf<RawLyricToken>()
+
+        rustPayload.lineSequence().forEach { line ->
+            when {
+                line.startsWith("DIV:") -> {
+                    val parsedDiv = line.substring(4).trim().toIntOrNull()
+                    if (parsedDiv != null && parsedDiv > 0) {
+                        resolvedTimeDivision = if (parsedDiv and 0x8000 == 0) {
+                            parsedDiv.coerceIn(1, 0x7FFF)
+                        } else {
+                            120
+                        }
+                    }
+                }
+                line.startsWith("TEMPO:") -> {
+                    val parts = line.substring(6).split(',')
+                    if (parts.size == 2) {
+                        val tick = parts[0].trim().toLongOrNull()
+                        val us = parts[1].trim().toLongOrNull()
+                        if (tick != null && tick >= 0L && us != null && us > 0L) {
+                            if (tick == 0L && rustTempoChanges.size == 1 && rustTempoChanges[0].tick == 0L) {
+                                rustTempoChanges[0] = TempoChange(0L, us)
+                            } else {
+                                rustTempoChanges.add(TempoChange(tick, us))
+                            }
+                        }
+                    }
+                }
+                line.startsWith("TOKEN:") -> {
+                    val tabIdx = line.indexOf('\t', 6)
+                    if (tabIdx != -1) {
+                        val tick = line.substring(6, tabIdx).trim().toLongOrNull() ?: 0L
+                        val text = line.substring(tabIdx + 1)
+                        if (!isMetadataHeader(text)) {
+                            rustTokens.add(RawLyricToken(tick.coerceAtLeast(0L), text))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (rustTokens.isEmpty()) {
+            return DesktopLyricsData()
+        }
+
+        rustTempoChanges.sortBy { it.tick }
+        rustTokens.sortBy { it.tick }
+        val assembledLines = assembleSyllablesIntoLines(rustTokens, resolvedTimeDivision, rustTempoChanges)
+        val (melodyCh, melodyNotes) = extractMelodyNotes(rawNotes, rustTokens, resolvedTimeDivision, rustTempoChanges)
+        return DesktopLyricsData(
+            lines = assembledLines,
+            melodyNotes = melodyNotes,
+            melodyChannel = melodyCh
+        )
     }
 
     private fun parseTrackEvents(
@@ -143,6 +191,9 @@ object DesktopLyricsExtractor {
         var currentTick = 0L
         var runningStatus = 0
         val activeNotes = mutableMapOf<Int, MutableMap<Int, Long>>() // channel -> (note -> startTick)
+
+        val trackLyricTokens = mutableListOf<RawLyricToken>()
+        val trackTextTokens = mutableListOf<RawLyricToken>()
 
         while (stream.available() > 0) {
             val delta = readVarLen(stream)
@@ -158,7 +209,11 @@ object DesktopLyricsExtractor {
                 continue
             }
 
-            runningStatus = status
+            if (status < 0xF0) {
+                runningStatus = status
+            } else if (status in 0xF0..0xF7) {
+                runningStatus = 0
+            }
 
             when {
                 status == 0xFF -> {
@@ -180,17 +235,17 @@ object DesktopLyricsExtractor {
                             }
                         }
                         0x05 -> {
-                            // Lyric event
+                            // Dedicated Lyric event (0x05)
                             val text = decodeText(metaData)
-                            if (text.isNotEmpty()) {
-                                rawTokens.add(RawLyricToken(tick = currentTick, text = text))
+                            if (text.isNotEmpty() && !isMetadataHeader(text)) {
+                                trackLyricTokens.add(RawLyricToken(tick = currentTick, text = text))
                             }
                         }
                         0x01 -> {
-                            // Text event (.KAR files)
+                            // Text event (0x01 - fallback for .KAR files)
                             val text = decodeText(metaData)
-                            if (isLikelyLyricText(text)) {
-                                rawTokens.add(RawLyricToken(tick = currentTick, text = text))
+                            if (isLikelyLyricText(text) && currentTick >= 100L) {
+                                trackTextTokens.add(RawLyricToken(tick = currentTick, text = text))
                             }
                         }
                         0x2F -> return
@@ -214,6 +269,13 @@ object DesktopLyricsExtractor {
                     rawNotes.add(RawNote(ch, note, startTick, currentTick))
                 }
             }
+        }
+
+        // Prioritize 0x05 Lyric events if present in track; otherwise use 0x01 Text events if valid
+        if (trackLyricTokens.isNotEmpty()) {
+            rawTokens.addAll(trackLyricTokens)
+        } else if (trackTextTokens.isNotEmpty()) {
+            rawTokens.addAll(trackTextTokens)
         }
     }
 
@@ -299,12 +361,21 @@ object DesktopLyricsExtractor {
         return Pair(bestChannel, notes)
     }
 
+    private fun isMetadataHeader(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return true
+        val lower = trimmed.lowercase()
+        return lower.startsWith("@") || lower.startsWith("#") ||
+                lower.contains("copyright") || lower.contains("(c)") ||
+                lower.startsWith("words") || lower.startsWith("music") ||
+                lower.contains("http:") || lower.contains("www.") || lower.contains(".com")
+    }
+
     private fun isLikelyLyricText(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.startsWith("@") || trimmed.startsWith("#") || trimmed.startsWith("Copy") || trimmed.startsWith("(C)")) {
-            return false
-        }
+        if (isMetadataHeader(trimmed)) return false
+        if (trimmed.length > 40 && !trimmed.contains(" ")) return false
         return true
     }
 
@@ -369,12 +440,21 @@ object DesktopLyricsExtractor {
 
         for (token in tokens) {
             val raw = token.text
-            val isExplicitBreak = raw.startsWith("/") || raw.startsWith("\\") || raw.contains("\n") || raw.contains("\r")
-            val clean = raw.replace("/", "").replace("\\", "").replace("\r", "").replace("\n", "")
+            val isExplicitBreakMarker = raw.contains("/") || raw.contains("\\") || raw.contains("\n") || raw.contains("\r")
+            val tickGap = if (lastTokenTick > 0L) token.tick - lastTokenTick else 0L
+            val isTimeGapBreak = lastTokenTick > 0L && tickGap >= (timeDivision * 3.0)
 
-            if (isExplicitBreak && currentLineBuilder.isNotEmpty()) {
+            val prevText = currentLineBuilder.toString().trimEnd()
+            val isPunctuationBreak = (prevText.endsWith(".") || prevText.endsWith(";") || prevText.endsWith("!") || prevText.endsWith("?")) &&
+                    (token.tick - lastTokenTick >= timeDivision)
+
+            val shouldFlush = (isExplicitBreakMarker || isTimeGapBreak || isPunctuationBreak) && currentLineBuilder.isNotEmpty()
+
+            if (shouldFlush) {
                 flushLine()
             }
+
+            val clean = raw.replace("/", "").replace("\\", "").replace("\r", "").replace("\n", "").removePrefix("@")
 
             if (clean.isNotEmpty()) {
                 val tokenMs = tickToMs(token.tick, timeDivision, tempoChanges)

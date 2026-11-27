@@ -75,6 +75,7 @@ class DesktopStageWindow(
 
     // Persistent Stage & Console Settings
     var stageSettings: DesktopStageSettings = DesktopStageSettingsManager.loadSettings()
+    var activeSingerName: String? = null
     var isDrawerOpen = false
     var drawerTab = 0 // 0: KEYPAD, 1: SEARCH, 2: QUEUE, 3: SETTINGS
     var drawerAnimProgress = 0.0f
@@ -89,10 +90,121 @@ class DesktopStageWindow(
     private var qrCodeImage: BufferedImage? = null
     private var lastQrUrl: String = ""
 
+    // Persistent Hall of Fame Leaderboard Modal State
+    var isHallOfFameModalOpen = false
+    var hallOfFameCloseBounds: Rectangle? = null
+    var hallOfFameModalBounds: Rectangle? = null
+    var cachedHallOfFameRecords: List<com.example.midikaraokeplayer.desktop.model.HallOfFameRecord> = emptyList()
+
+    fun refreshHallOfFameRecordsAsync() {
+        Thread {
+            val records = com.example.midikaraokeplayer.desktop.model.DesktopHallOfFameManager.getTopRecords(50)
+            SwingUtilities.invokeLater {
+                cachedHallOfFameRecords = records
+                renderStageFrame()
+            }
+        }.apply {
+            isDaemon = true
+            name = "BosSing-HallOfFameLoader"
+            start()
+        }
+    }
+
     // Click Bounds for Top-Left Floating Circular Buttons & Drawer Edge Toggle Tab
     private var keypadCircleBounds = Rectangle(20, 16, 42, 42)
     private var qrCircleBounds = Rectangle(72, 16, 42, 42)
+    private var hallOfFameCircleBounds = Rectangle(124, 16, 42, 42)
     private var drawerToggleBounds: Rectangle? = null
+
+    // Real-Time Pitch Guide Particle Physics Engine
+    internal data class StageNoteParticle(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        var color: Color,
+        var alpha: Float,
+        var size: Float,
+        var lifeMs: Long,
+        val maxLifeMs: Long
+    )
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    internal val activePitchParticles = java.util.Collections.synchronizedList(mutableListOf<StageNoteParticle>())
+    @Volatile private var lastParticleSpawnTime = 0L
+
+    fun spawnPitchSparkles(x: Float, y: Float, isPerfect: Boolean) {
+        val now = System.currentTimeMillis()
+        if (now - lastParticleSpawnTime < 60L) return
+        lastParticleSpawnTime = now
+
+        val count = if (isPerfect) 8 else 4
+        val baseColor = if (isPerfect) Color(255, 215, 0) else Color(0, 245, 160)
+        val rnd = java.util.Random()
+
+        synchronized(activePitchParticles) {
+            for (i in 0 until count) {
+                val angle = rnd.nextDouble() * Math.PI * 2.0
+                val speed = 1.2f + rnd.nextFloat() * 2.8f
+                val vx = (Math.cos(angle) * speed).toFloat()
+                val vy = (Math.sin(angle) * speed - 1.2).toFloat()
+                val pSize = 3.5f + rnd.nextFloat() * 4.5f
+                val life = 350L + rnd.nextInt(350).toLong()
+
+                activePitchParticles.add(
+                    StageNoteParticle(
+                        x = x,
+                        y = y,
+                        vx = vx,
+                        vy = vy,
+                        color = baseColor,
+                        alpha = 1.0f,
+                        size = pSize,
+                        lifeMs = life,
+                        maxLifeMs = life
+                    )
+                )
+            }
+            if (activePitchParticles.size > 250) {
+                activePitchParticles.subList(0, activePitchParticles.size - 250).clear()
+            }
+        }
+    }
+
+    fun updateAndDrawPitchParticles(g2: Graphics2D) {
+        val particleG2 = g2.create() as Graphics2D
+        try {
+            particleG2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            synchronized(activePitchParticles) {
+                val iterator = activePitchParticles.iterator()
+                val frameDeltaMs = 16L
+                while (iterator.hasNext()) {
+                    val p = iterator.next()
+                    p.lifeMs -= frameDeltaMs
+                    if (p.lifeMs <= 0L || p.alpha <= 0.01f) {
+                        iterator.remove()
+                        continue
+                    }
+                    p.x += p.vx
+                    p.y += p.vy
+                    p.vy += 0.07f
+                    p.alpha = (p.lifeMs.toFloat() / p.maxLifeMs.toFloat()).coerceIn(0f, 1f)
+
+                    val pColor = Color(
+                        p.color.red,
+                        p.color.green,
+                        p.color.blue,
+                        (p.alpha * 255f).toInt().coerceIn(0, 255)
+                    )
+                    particleG2.color = pColor
+                    particleG2.fill(java.awt.geom.Ellipse2D.Float(p.x - p.size / 2f, p.y - p.size / 2f, p.size, p.size))
+                }
+            }
+        } finally {
+            particleG2.dispose()
+        }
+    }
 
     // BGV Video Management
     private var currentBgvPlayer: MediaPlayer? = null
@@ -104,6 +216,317 @@ class DesktopStageWindow(
     private var lastBgvLoadTime = 0L
     private var lastBgvObservedMillis = 0.0
     private var lastBgvTimeProgressMs = 0L
+
+    // Queue Advancement, Background Playback Executor & Lifecycle Guards
+    private val isWindowDisposed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val isAdvancingQueue = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val queueScanGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val playbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BosSing-StagePlayback").apply { isDaemon = true }
+    }
+
+    @Volatile
+    internal var lastPlaybackWorkOnEdt: Boolean? = null
+        private set
+
+    @Volatile
+    internal var lastPlaybackWorkThreadName: String? = null
+        private set
+
+    private val songFinishedCallback: () -> Unit = {
+        if (!isWindowDisposed.get()) {
+            playNextInQueue(stopIfEmpty = false)
+        }
+    }
+
+    private fun submitPlaybackTask(task: () -> Unit): Boolean {
+        if (isWindowDisposed.get() || playbackExecutor.isShutdown) return false
+        return try {
+            playbackExecutor.execute {
+                if (!isWindowDisposed.get()) {
+                    task()
+                }
+            }
+            true
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            false
+        }
+    }
+
+    private fun runOnEdtAndRequestRender(uiStateAction: () -> Unit = {}) {
+        if (isWindowDisposed.get()) return
+        if (SwingUtilities.isEventDispatchThread()) {
+            uiStateAction()
+            if (isDisplayable) {
+                renderStageFrame()
+            }
+        } else {
+            SwingUtilities.invokeLater {
+                if (!isWindowDisposed.get()) {
+                    uiStateAction()
+                    if (isDisplayable) {
+                        renderStageFrame()
+                    }
+                }
+            }
+        }
+    }
+
+    fun playNextInQueue(stopIfEmpty: Boolean = false): Boolean {
+        if (SwingUtilities.isEventDispatchThread()) {
+            playNextInQueueAsync(stopIfEmpty)
+            return false
+        }
+        if (!isAdvancingQueue.compareAndSet(false, true)) return false
+        try {
+            lastPlaybackWorkOnEdt = false
+            lastPlaybackWorkThreadName = Thread.currentThread().name
+
+            val queue = server?.reservationQueue ?: run {
+                if (stopIfEmpty) midiPlayer.stop()
+                return false
+            }
+
+            var batchCount = 0
+            val scanGen = queueScanGeneration.incrementAndGet()
+            while (!isWindowDisposed.get() && queueScanGeneration.get() == scanGen) {
+                batchCount++
+                val entry = synchronized(queue) {
+                    if (queue.isEmpty()) null else queue.removeAt(0)
+                }
+
+                if (entry == null) {
+                    activeSingerName = null
+                    if (stopIfEmpty) midiPlayer.stop()
+                    runOnEdtAndRequestRender()
+                    return false
+                }
+
+                val song = repository.findSongByNumber(entry.number)
+                if (song == null) {
+                    midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: Song #${"%06d".format(entry.number)} ${entry.title} not found")
+                    try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                    continue
+                }
+
+                val bytes = repository.extractMidiBytes(song)
+                val isMp3 = song.filePath.endsWith(".mp3", ignoreCase = true)
+                if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes) || isMp3) {
+                    val tag = if (isMp3) "UNSUPPORTED FORMAT" else "PLAYBACK FAILED"
+                    midiPlayer.showHudMessage("⚠️ $tag: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                    try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                    continue
+                }
+
+                val started = midiPlayer.playMidi(bytes, song)
+                if (!started) {
+                    midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: Could not play #${"%06d".format(song.songNumber)} ${song.title}")
+                    try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                    continue
+                }
+
+                activeSingerName = entry.singerName
+                synchronized(queue) {
+                    queue.forEachIndexed { idx, qSong -> qSong.index = idx }
+                }
+                midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title} (${entry.singerName})")
+                runOnEdtAndRequestRender()
+                return true
+            }
+            return false
+        } finally {
+            isAdvancingQueue.set(false)
+        }
+    }
+
+    fun playNextInQueueAsync(stopIfEmpty: Boolean = false): Boolean {
+        if (!isAdvancingQueue.compareAndSet(false, true)) return false
+        val queue = server?.reservationQueue
+        if (queue == null || synchronized(queue) { queue.isEmpty() }) {
+            isAdvancingQueue.set(false)
+            if (stopIfEmpty) midiPlayer.stop()
+            activeSingerName = null
+            runOnEdtAndRequestRender()
+            return false
+        }
+        val scanGen = queueScanGeneration.incrementAndGet()
+        val taskAccepted = submitPlaybackTask {
+            try {
+                lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
+                lastPlaybackWorkThreadName = Thread.currentThread().name
+
+                val queue = server?.reservationQueue ?: run {
+                    if (stopIfEmpty) midiPlayer.stop()
+                    return@submitPlaybackTask
+                }
+
+                var batchCount = 0
+                while (!isWindowDisposed.get() && queueScanGeneration.get() == scanGen) {
+                    batchCount++
+                    val entry = synchronized(queue) {
+                        if (queue.isEmpty()) null else queue.removeAt(0)
+                    }
+
+                    if (entry == null) {
+                        activeSingerName = null
+                        if (stopIfEmpty) midiPlayer.stop()
+                        runOnEdtAndRequestRender()
+                        return@submitPlaybackTask
+                    }
+
+                    val song = repository.findSongByNumber(entry.number)
+                    if (song == null) {
+                        midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: Song #${"%06d".format(entry.number)} ${entry.title} not found")
+                        try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                        continue
+                    }
+
+                    val bytes = repository.extractMidiBytes(song)
+                    val isMp3 = song.filePath.endsWith(".mp3", ignoreCase = true)
+                    if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes) || isMp3) {
+                        val tag = if (isMp3) "UNSUPPORTED FORMAT" else "PLAYBACK FAILED"
+                        midiPlayer.showHudMessage("⚠️ $tag: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                        try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                        continue
+                    }
+
+                    val started = midiPlayer.playMidi(bytes, song)
+                    if (!started) {
+                        midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: Could not play #${"%06d".format(song.songNumber)} ${song.title}")
+                        try { Thread.sleep(1) } catch (_: InterruptedException) {}
+                        continue
+                    }
+
+                    activeSingerName = entry.singerName
+                    synchronized(queue) {
+                        queue.forEachIndexed { idx, qSong -> qSong.index = idx }
+                    }
+                    midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title} (${entry.singerName})")
+                    runOnEdtAndRequestRender()
+                    return@submitPlaybackTask
+                }
+            } finally {
+                isAdvancingQueue.set(false)
+            }
+        }
+        if (!taskAccepted) {
+            isAdvancingQueue.set(false)
+        }
+        return taskAccepted
+    }
+
+    fun playOrReserveSong(song: DesktopSongItem, playNow: Boolean = false, singerName: String? = null): Boolean {
+        if (SwingUtilities.isEventDispatchThread() && playNow) {
+            submitPlaybackTask {
+                lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
+                lastPlaybackWorkThreadName = Thread.currentThread().name
+                playOrReserveSong(song, playNow = true, singerName = singerName)
+            }
+            return false
+        }
+        val cleanSinger = singerName?.trim()?.ifBlank { "Guest" } ?: "Guest"
+        val queue = server?.reservationQueue
+        if (playNow || (queue != null && synchronized(queue) { queue.isEmpty() } && !midiPlayer.playbackState.value.isPlaying)) {
+            if (!midiPlayer.canPlayOrReserve()) {
+                return false
+            }
+            val bytes = repository.extractMidiBytes(song)
+            val isMp3 = song.filePath.endsWith(".mp3", ignoreCase = true)
+            if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes) || isMp3) {
+                val tag = when {
+                    isMp3 -> "UNSUPPORTED FORMAT"
+                    !playNow -> "CANNOT RESERVE"
+                    else -> "PLAYBACK FAILED"
+                }
+                midiPlayer.showHudMessage("⚠️ $tag: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                return false
+            }
+            midiPlayer.consumeCreditIfRequired()
+            activeSingerName = cleanSinger
+            val started = midiPlayer.playMidi(bytes, song)
+            if (started) {
+                midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title} ($cleanSinger)")
+            } else {
+                midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+            }
+            return started
+        } else {
+            if (queue == null) {
+                midiPlayer.showHudMessage("⚠️ CANNOT RESERVE: Reservation queue unavailable")
+                return false
+            }
+            if (!midiPlayer.canPlayOrReserve()) {
+                return false
+            }
+            val bytes = repository.extractMidiBytes(song)
+            if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
+                midiPlayer.showHudMessage("⚠️ CANNOT RESERVE: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                return false
+            }
+            midiPlayer.consumeCreditIfRequired()
+            synchronized(queue) {
+                queue.add(
+                    com.example.midikaraokeplayer.desktop.model.QueuedSong(
+                        index = queue.size,
+                        number = song.songNumber,
+                        title = song.title,
+                        artist = song.artist,
+                        singerName = cleanSinger
+                    )
+                )
+            }
+            midiPlayer.showHudMessage("RESERVED #${"%06d".format(song.songNumber)} ${song.title} ($cleanSinger)")
+            runOnEdtAndRequestRender()
+            return true
+        }
+    }
+
+    fun importSongFile(file: File, playImmediately: Boolean = false, singerName: String? = null): DesktopSongItem? {
+        val result = repository.importSingleSongFile(file)
+        val song = result.getOrNull()
+        if (song == null) {
+            val errMsg = result.exceptionOrNull()?.message ?: "Import failed for ${file.name}"
+            midiPlayer.showHudMessage("UNSUPPORTED FORMAT — $errMsg")
+            return null
+        }
+        midiPlayer.showHudMessage("IMPORTED #${"%06d".format(song.songNumber)} ${song.title}")
+        if (playImmediately) {
+            playOrReserveSong(song, playNow = true, singerName = singerName)
+        }
+        return song
+    }
+
+    fun createSongFileFilter(): javax.swing.filechooser.FileNameExtensionFilter {
+        return javax.swing.filechooser.FileNameExtensionFilter("MIDI & KAR Songs (*.mid, *.kar)", "mid", "kar")
+    }
+
+    override fun dispose() {
+        if (!isWindowDisposed.compareAndSet(false, true)) {
+            super.dispose()
+            return
+        }
+        queueScanGeneration.incrementAndGet()
+        syncTimer?.stop()
+        syncTimer = null
+        if (midiPlayer.onSongFinished === songFinishedCallback) {
+            midiPlayer.onSongFinished = null
+        }
+        playbackExecutor.shutdownNow()
+        val bgv = currentBgvPlayer
+        currentBgvPlayer = null
+        hasActiveVideo = false
+        if (bgv != null) {
+            try {
+                Platform.runLater {
+                    try {
+                        bgv.stop()
+                        bgv.dispose()
+                    } catch (_: Throwable) {}
+                }
+            } catch (_: Throwable) {}
+        }
+        super.dispose()
+    }
 
     init {
         // Global Swing UIManager Configuration: Remove focus square borders from all buttons
@@ -124,12 +547,29 @@ class DesktopStageWindow(
             }
         }
 
+        // Apply persistent audio, volume, reverb, guide, and coin mode settings to player
+        midiPlayer.applyStageSettings(stageSettings)
+
+        // Register end-of-song queue auto-advance callback
+        midiPlayer.onSongFinished = songFinishedCallback
+
+        // Wire Hall of Fame callbacks
+        midiPlayer.onGetActiveSingerName = { activeSingerName }
+        midiPlayer.onPerformanceCompleted = { _, _, _, _ -> refreshHallOfFameRecordsAsync() }
+        refreshHallOfFameRecordsAsync()
+
         defaultCloseOperation = EXIT_ON_CLOSE
         setSize(1280, 720)
         minimumSize = Dimension(960, 540)
         setLocationRelativeTo(null)
         contentPane.background = Color(0x05, 0x08, 0x11)
         layout = BorderLayout()
+
+        addWindowListener(object : WindowAdapter() {
+            override fun windowClosing(e: WindowEvent?) {
+                dispose()
+            }
+        })
 
         // Application Icon Resolution
         val iconCandidates = listOf(
@@ -334,28 +774,29 @@ class DesktopStageWindow(
                             stageCanvas.repaint()
                         }
                     }
+                    e.keyCode == KeyEvent.VK_N || e.keyChar == 'n' || e.keyChar == 'N' -> {
+                        playNextInQueue(stopIfEmpty = true)
+                    }
                     e.keyCode == KeyEvent.VK_ENTER -> {
                         val num = dialBuffer.toIntOrNull()
                         if (num != null && num > 0) {
+                            dialBuffer = ""
+                            renderStageFrame()
                             val song = repository.findSongByNumber(num)
                             if (song != null) {
-                                playSongDirect(song)
-                                isDrawerOpen = false
+                                submitPlaybackTask {
+                                    lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
+                                    lastPlaybackWorkThreadName = Thread.currentThread().name
+                                    playOrReserveSong(song, playNow = true)
+                                }
                             }
-                            dialBuffer = ""
-                            stageCanvas.repaint()
                         } else {
                             val st = midiPlayer.playbackState.value
                             if (!st.isPlaying) {
                                 if (st.currentSong != null) {
                                     midiPlayer.resume()
                                 } else {
-                                    val next = server?.reservationQueue?.firstOrNull()
-                                    if (next != null) {
-                                        server.reservationQueue.removeAt(0)
-                                        val s = repository.findSongByNumber(next.number)
-                                        if (s != null) playSongDirect(s)
-                                    }
+                                    playNextInQueue(stopIfEmpty = false)
                                 }
                             }
                         }
@@ -454,6 +895,24 @@ class DesktopStageWindow(
             return
         }
 
+        // 0b. If Hall of Fame Leaderboard Dialog is Open
+        if (isHallOfFameModalOpen) {
+            if (hallOfFameCloseBounds?.contains(x, y) == true) {
+                isHallOfFameModalOpen = false
+                renderStageFrame()
+                return
+            }
+            val mb = hallOfFameModalBounds
+            if (mb != null && !mb.contains(x, y)) {
+                // Clicked outside modal -> dismiss
+                isHallOfFameModalOpen = false
+                renderStageFrame()
+                return
+            }
+            // Click inside modal -> consumed
+            return
+        }
+
         val drawerW = 400
 
         // 1. Check Drawer Edge Collapse Tab (<) - only active when drawer is open
@@ -463,7 +922,7 @@ class DesktopStageWindow(
             return
         }
 
-        // 2. Check Top-Left Floating Circle Buttons (Keypad / QR Remote)
+        // 2. Check Top-Left Floating Circle Buttons (Keypad / QR Remote / Hall of Fame)
         if (keypadCircleBounds.contains(x, y)) {
             isDrawerOpen = !isDrawerOpen
             if (isDrawerOpen) drawerTab = 0
@@ -473,6 +932,13 @@ class DesktopStageWindow(
 
         if (qrCircleBounds.contains(x, y)) {
             isQrModalOpen = !isQrModalOpen
+            renderStageFrame()
+            return
+        }
+
+        if (hallOfFameCircleBounds.contains(x, y)) {
+            isHallOfFameModalOpen = !isHallOfFameModalOpen
+            if (isHallOfFameModalOpen) refreshHallOfFameRecordsAsync()
             renderStageFrame()
             return
         }
@@ -947,8 +1413,12 @@ class DesktopStageWindow(
                 }
                 // Row 5: Synthesizer Engine (Y ~ 316..354)
                 if (y in 316..354 && (isLeft || isRight)) {
-                    val next = if (stageSettings.synthEngine == "BASSMIDI HD") "NATIVE (Gervill)" else "BASSMIDI HD"
-                    stageSettings = stageSettings.copy(synthEngine = next)
+                    val engines = listOf("GERVILL", "BASSMIDI", "FLUIDSYNTH")
+                    val curIdx = engines.indexOf(stageSettings.synthEngine).coerceAtLeast(0)
+                    val newIdx = if (isLeft) (curIdx - 1 + engines.size) % engines.size else (curIdx + 1) % engines.size
+                    val newEngine = engines[newIdx]
+                    stageSettings = stageSettings.copy(synthEngine = newEngine)
+                    midiPlayer.setSynthEngine(newEngine)
                     DesktopStageSettingsManager.saveSettings(stageSettings)
                     renderStageFrame()
                     return
@@ -959,15 +1429,12 @@ class DesktopStageWindow(
                         // Reset SoundFont to default GM soundbank
                         stageSettings = stageSettings.copy(customSoundFontPath = "")
                         DesktopStageSettingsManager.saveSettings(stageSettings)
-                        val defaultSf = repository.findSoundFontFile()
-                        if (defaultSf != null) {
-                            midiPlayer.loadSoundFont(defaultSf)
-                        }
+                        midiPlayer.resetToDefaultSoundFont()
                     } else if (x in 336..380) {
                         // Open SoundFonts directory in Windows Explorer
                         openSoundFontsFolder()
                     } else {
-                        // Browse file chooser for .sf2 SoundFont
+                        // Browse file chooser for .sf2 / .sf3 SoundFont
                         showSoundFontChooserDialog()
                     }
                     renderStageFrame()
@@ -1015,7 +1482,8 @@ class DesktopStageWindow(
                 }
                 // Row 5: Hall of Fame Records (Y ~ 316..354)
                 if (y in 316..354 && isAction) {
-                    midiPlayer.showHudMessage("🏆 ALL-TIME HIGH SCORE: 100 PTS — CHAMPION!")
+                    isHallOfFameModalOpen = true
+                    refreshHallOfFameRecordsAsync()
                     renderStageFrame()
                     return
                 }
@@ -1032,8 +1500,8 @@ class DesktopStageWindow(
         }
 
         val chooser = JFileChooser(initialDir)
-        chooser.dialogTitle = "Select SoundFont (.sf2) Bank for BosSingKaraokePC"
-        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("SoundFont Files (*.sf2)", "sf2")
+        chooser.dialogTitle = "Select SoundFont (.sf2, .sf3) Bank for BosSingKaraokePC"
+        chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("SoundFont Files (*.sf2, *.sf3)", "sf2", "sf3")
 
         val res = chooser.showOpenDialog(this)
         if (res == JFileChooser.APPROVE_OPTION) {
@@ -1045,7 +1513,7 @@ class DesktopStageWindow(
                     DesktopStageSettingsManager.saveSettings(stageSettings)
                     JOptionPane.showMessageDialog(
                         this,
-                        "✅ SoundFont Loaded Successfully!\nBank: ${selected.name}\nInstruments: ${midiPlayer.activeInstrumentCount}\nLocation: ${selected.absolutePath}",
+                        "✅ SoundFont Loaded Successfully!\nBank: ${selected.name}\nInstruments: ${midiPlayer.activeSoundFontInstrumentCount}\nLocation: ${selected.absolutePath}",
                         "SoundFont Active — BosSingKaraokePC",
                         JOptionPane.INFORMATION_MESSAGE
                     )
@@ -1352,7 +1820,8 @@ class DesktopStageWindow(
                 val oldComp = g2.composite
                 g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, hudAlpha)
                 drawTopFloatingControls(g2, w, h, state)
-                if (state.isCoinMode) drawCoinCreditsBadge(g2, w, h, state)
+                drawCoinCreditsBadge(g2, w, h, state)
+                drawDifficultyBadge(g2, w, h, state.isCoinMode)
                 drawLiveMicAndScoreBadge(g2, w, h)
                 g2.composite = oldComp
             } else if (stageSettings.is10FootStageModeEnabled && state.isPlaying) {
@@ -1371,10 +1840,7 @@ class DesktopStageWindow(
                 drawArcadeHudBanner(g2, w, h, hud)
             }
 
-            // 4. 4-3-2-1 COUNTDOWN BALLS
-            if (state.countdownRemaining > 0 && !state.isScoreVisible) {
-                drawCountdown(g2, w, h, state.countdownRemaining)
-            }
+            // 4. FLOATING ARCADE HUD TOAST NOTIFICATION (Countdown images removed for instant lyric start)
 
             // 5. REAL-TIME VOCAL PITCH & ACCURACY GUIDE (If enabled in settings)
             if (!state.isScoreVisible && state.isPlaying && stageSettings.isPitchGuideEnabled) {
@@ -1407,6 +1873,11 @@ class DesktopStageWindow(
             // 11. WIRELESS SMARTPHONE QR CODE REMOTE DIALOG (Matches KaraokeQrRemoteDialog.kt)
             if (isQrModalOpen) {
                 drawQrRemoteDialog(g2, w, h)
+            }
+
+            // 12. PERSISTENT HALL OF FAME LEADERBOARD DIALOG
+            if (isHallOfFameModalOpen) {
+                drawHallOfFameDialog(g2, w, h)
             }
         }
 
@@ -1582,6 +2053,19 @@ class DesktopStageWindow(
                 drawQrIcon(g2, cx, cy, tint)
             }
 
+            // Circle 3: [ 🏆 Hall of Fame ] (Top-Left 3D Button)
+            hallOfFameCircleBounds = Rectangle(124, 16, 42, 42)
+            draw3DCircleButton(
+                g2, 124f, 16f, 42f,
+                topColor = Color(0x2A, 0x3D, 0x5E),
+                bottomColor = Color(0x11, 0x1A, 0x2C),
+                rimColor = if (isHallOfFameModalOpen) Color(0xFF, 0xE6, 0x00) else Color(0xFF, 0xD7, 0x00),
+                isPressed = isHallOfFameModalOpen
+            ) { cx, cy ->
+                val tint = if (isHallOfFameModalOpen) Color(0xFF, 0xE6, 0x00) else Color(0xFF, 0xD7, 0x00)
+                drawTrophyIcon(g2, cx, cy, tint)
+            }
+
             // Current Playing Song Marquee Pill (If song is active)
             if (state.isPlaying) {
                 val song = state.currentSong
@@ -1589,9 +2073,10 @@ class DesktopStageWindow(
                 val artist = song?.artist ?: ""
                 val numStr = if (song != null) String.format("%06d", song.songNumber) else ""
 
-                val pillX = 134f
+                val pillX = 178f
                 val pillY = 16f
-                val pillW = (w - 500f).coerceIn(240f, 500f)
+                val rightOffset = if (state.isCoinMode) 530f else 360f
+                val pillW = (w - 178f - rightOffset).coerceIn(160f, 480f)
                 val pillH = 46f
 
                 // 3D Glass Pill Container
@@ -1637,6 +2122,40 @@ class DesktopStageWindow(
             g2.fillRect((cx + 3f).toInt(), (cy + 7f).toInt(), 2, 2)
             g2.fillRect((cx + 6f).toInt(), (cy + 6f).toInt(), 3, 3)
             g2.fillRect((cx - 1f).toInt(), (cy - 1f).toInt(), 2, 2)
+        }
+
+        private fun drawTrophyIcon(g2: Graphics2D, cx: Float, cy: Float, color: Color) {
+            val dropG2 = g2.create() as Graphics2D
+            try {
+                dropG2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                
+                // 3D Drop Shadow
+                dropG2.color = Color(0, 0, 0, 140)
+                val shadowX = cx + 1f
+                val shadowY = cy + 1f
+                dropG2.fillRect((shadowX - 6).toInt(), (shadowY + 5).toInt(), 12, 3)
+                dropG2.fillRect((shadowX - 2).toInt(), (shadowY + 2).toInt(), 4, 4)
+                dropG2.fillPolygon(
+                    intArrayOf((shadowX - 8).toInt(), (shadowX + 8).toInt(), (shadowX + 5).toInt(), (shadowX - 5).toInt()),
+                    intArrayOf((shadowY - 8).toInt(), (shadowY - 8).toInt(), (shadowY + 2).toInt(), (shadowY + 2).toInt()),
+                    4
+                )
+
+                // Main Icon
+                dropG2.color = color
+                dropG2.fillRect((cx - 6).toInt(), (cy + 5).toInt(), 12, 3)
+                dropG2.fillRect((cx - 2).toInt(), (cy + 2).toInt(), 4, 4)
+                dropG2.fillPolygon(
+                    intArrayOf((cx - 8).toInt(), (cx + 8).toInt(), (cx + 5).toInt(), (cx - 5).toInt()),
+                    intArrayOf((cy - 8).toInt(), (cy - 8).toInt(), (cy + 2).toInt(), (cy + 2).toInt()),
+                    4
+                )
+                dropG2.stroke = BasicStroke(1.5f)
+                dropG2.drawArc((cx - 10).toInt(), (cy - 7).toInt(), 5, 6, 90, 180)
+                dropG2.drawArc((cx + 5).toInt(), (cy - 7).toInt(), 5, 6, 270, 180)
+            } finally {
+                dropG2.dispose()
+            }
         }
 
         private fun getOrCreateQrCodeImage(url: String, size: Int = 210): BufferedImage? {
@@ -1740,6 +2259,152 @@ class DesktopStageWindow(
             )
         }
 
+        private fun drawDifficultyBadge(g2: Graphics2D, w: Int, h: Int, isCoinMode: Boolean) {
+            val difficulty = stageSettings.scoringDifficulty
+            val label = when (difficulty) {
+                "EASY" -> "★ EASY"
+                "HARD" -> "★★★ HARD"
+                else -> "★★ NORMAL"
+            }
+            val pillTop = when (difficulty) {
+                "EASY" -> Color(0x1B, 0x5E, 0x20, 220)
+                "HARD" -> Color(0x64, 0x1E, 0x16, 220)
+                else -> Color(0x15, 0x43, 0x60, 220)
+            }
+            val pillBot = when (difficulty) {
+                "EASY" -> Color(0x0C, 0x33, 0x10, 240)
+                "HARD" -> Color(0x32, 0x0F, 0x0B, 240)
+                else -> Color(0x0A, 0x21, 0x30, 240)
+            }
+            val textClr = when (difficulty) {
+                "EASY" -> Color(0x00, 0xF5, 0xA0)
+                "HARD" -> Color(0xFF, 0x52, 0x52)
+                else -> Color(0x00, 0xF5, 0xFF)
+            }
+
+            val pillW = 106f
+            val pillH = 46f
+            val offsetRight = if (isCoinMode) (200f + 24f + 160f + 12f) else (200f + 24f)
+            val pillX = w - offsetRight - pillW
+            val pillY = 16f
+
+            g2.color = Color(0, 0, 0, 100)
+            g2.fill(RoundRectangle2D.Float(pillX, pillY + 2f, pillW, pillH, 22f, 22f))
+            g2.paint = GradientPaint(pillX, pillY, pillTop, pillX, pillY + pillH, pillBot)
+            g2.fill(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
+            g2.color = textClr
+            g2.stroke = BasicStroke(1.8f)
+            g2.draw(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
+
+            g2.font = Font("Segoe UI", Font.BOLD, 12)
+            g2.color = textClr
+            val tw = g2.fontMetrics.stringWidth(label)
+            g2.drawString(label, pillX + (pillW - tw) / 2f, pillY + 28f)
+        }
+
+        private fun drawHallOfFameDialog(g2: Graphics2D, w: Int, h: Int) {
+            val cardW = 540f
+            val cardH = 500f
+            val cardX = (w - cardW) / 2f
+            val cardY = (h - cardH) / 2f
+            hallOfFameModalBounds = Rectangle(cardX.toInt(), cardY.toInt(), cardW.toInt(), cardH.toInt())
+
+            // Dark backdrop scrim
+            g2.color = Color(0, 0, 0, 180)
+            g2.fillRect(0, 0, w, h)
+
+            // 3D Rounded Metallic Container
+            g2.color = Color(10, 15, 26, 252)
+            g2.fill(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 24f, 24f))
+            g2.paint = GradientPaint(cardX, cardY, Color(255, 215, 0, 180), cardX + cardW, cardY + cardH, Color(255, 143, 0, 120))
+            g2.stroke = BasicStroke(2.5f)
+            g2.draw(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 24f, 24f))
+
+            // Header: [ 🏆 ] HALL OF FAME LEADERBOARD
+            g2.font = Font("Segoe UI", Font.BOLD, 20)
+            drawOutlinedText(g2, "🏆 HALL OF FAME LEADERBOARD", (cardX + 24f).toInt(), (cardY + 38f).toInt(), Color(255, 215, 0), Color.BLACK)
+
+            // Close button [ ✕ ]
+            val closeX = cardX + cardW - 38f
+            val closeY = cardY + 16f
+            hallOfFameCloseBounds = Rectangle(closeX.toInt(), closeY.toInt(), 24, 24)
+            draw3DCircleButton(g2, closeX, closeY, 24f, Color(0xEF, 0x53, 0x50), Color(0xC6, 0x28, 0x28), Color(0xFF, 0x8A, 0x80)) { cx, cy ->
+                g2.font = Font("Segoe UI", Font.BOLD, 12)
+                g2.color = Color.WHITE
+                g2.drawString("✕", (cx - 4f).toInt(), (cy + 4f).toInt())
+            }
+
+            // Table Header Row: RANK | SINGER | SONG | SCORE
+            val tableY = cardY + 56f
+            g2.color = Color(20, 30, 48)
+            g2.fill(RoundRectangle2D.Float(cardX + 16f, tableY, cardW - 32f, 28f, 6f, 6f))
+
+            g2.font = Font("Segoe UI", Font.BOLD, 11)
+            g2.color = Color(160, 180, 210)
+            g2.drawString("RANK", cardX + 28f, tableY + 18f)
+            g2.drawString("SINGER", cardX + 90f, tableY + 18f)
+            g2.drawString("SONG TITLE", cardX + 220f, tableY + 18f)
+            g2.drawString("SCORE", cardX + 450f, tableY + 18f)
+
+            // Record Rows (Top 10 display inside scroll card)
+            val records = cachedHallOfFameRecords
+            if (records.isEmpty()) {
+                g2.font = Font("Segoe UI", Font.BOLD, 14)
+                g2.color = Color(140, 160, 190)
+                val emptyStr = "🏆 No Hall of Fame records yet! Sing a song to rank #1!"
+                val ew = g2.fontMetrics.stringWidth(emptyStr)
+                g2.drawString(emptyStr, cardX + (cardW - ew) / 2f, cardY + 240f)
+            } else {
+                val rowH = 38f
+                var ry = tableY + 34f
+                val maxVisible = 10.coerceAtMost(records.size)
+
+                for (i in 0 until maxVisible) {
+                    val rec = records[i]
+                    val rank = i + 1
+
+                    // Metallic Gradient Color Badge for Top 3 vs Standard Ranks
+                    val (rankBadge, rankBgTop, rankBgBot, rankBorder) = when (rank) {
+                        1 -> Quadruple("🥇 #1", Color(255, 215, 0, 220), Color(255, 143, 0, 240), Color(255, 235, 130))
+                        2 -> Quadruple("🥈 #2", Color(207, 216, 220, 220), Color(144, 164, 174, 240), Color(245, 245, 245))
+                        3 -> Quadruple("🥉 #3", Color(255, 171, 64, 220), Color(230, 81, 0, 240), Color(255, 209, 128))
+                        else -> Quadruple("#$rank", Color(25, 35, 55, 200), Color(15, 22, 35, 220), Color(45, 60, 90))
+                    }
+
+                    // Row Background Card
+                    g2.paint = GradientPaint(cardX + 16f, ry, rankBgTop, cardX + 16f, ry + rowH, rankBgBot)
+                    g2.fill(RoundRectangle2D.Float(cardX + 16f, ry, cardW - 32f, rowH - 4f, 8f, 8f))
+                    g2.color = rankBorder
+                    g2.stroke = BasicStroke(1.2f)
+                    g2.draw(RoundRectangle2D.Float(cardX + 16f, ry, cardW - 32f, rowH - 4f, 8f, 8f))
+
+                    // Rank Label
+                    g2.font = Font("Segoe UI", Font.BOLD, 12)
+                    g2.color = if (rank <= 3) Color.BLACK else Color(0x00, 0xF5, 0xFF)
+                    g2.drawString(rankBadge, cardX + 26f, ry + 22f)
+
+                    // Singer Name
+                    g2.font = Font("Segoe UI", Font.BOLD, 13)
+                    g2.color = Color.WHITE
+                    val singerStr = rec.singerName.take(14)
+                    g2.drawString(singerStr, cardX + 90f, ry + 22f)
+
+                    // Song Title
+                    g2.font = Font("Segoe UI", Font.PLAIN, 12)
+                    g2.color = Color(220, 230, 245)
+                    val titleStr = rec.songTitle.take(22)
+                    g2.drawString(titleStr, cardX + 220f, ry + 22f)
+
+                    // Score Badge
+                    g2.font = Font("Segoe UI", Font.BOLD, 15)
+                    g2.color = if (rec.score >= 95) Color(0xFF, 0xD7, 0x00) else if (rec.score >= 85) Color(0x00, 0xF5, 0xA0) else Color(0x00, 0xF5, 0xFF)
+                    g2.drawString("${rec.score} PTS", cardX + 440f, ry + 23f)
+
+                    ry += rowH
+                }
+            }
+        }
+
         private fun drawFloatingConcertCapsule(g2: Graphics2D, w: Int, h: Int, state: DesktopMidiPlayer.State, alpha: Float) {
             if (alpha <= 0.02f) return
             val oldComp = g2.composite
@@ -1776,10 +2441,12 @@ class DesktopStageWindow(
         private fun drawCoinCreditsBadge(g2: Graphics2D, w: Int, h: Int, state: DesktopMidiPlayer.State) {
             val credits = state.coinCredits
             val isBlinking = (System.currentTimeMillis() / 500) % 2 == 0L
-            val badgeText = if (credits > 0) {
-                "🪙 CREDITS: ${String.format("%02d", credits)}"
+            val badgeText = if (!state.isCoinMode) {
+                "FREEPLAY MODE"
+            } else if (credits > 0) {
+                "CREDITS: ${String.format("%02d", credits)}"
             } else {
-                if (isBlinking) "🪙 INSERT COIN" else "🪙 0 CREDITS"
+                if (isBlinking) "INSERT COIN" else "0 CREDITS"
             }
             val pillW = 160f
             val pillH = 46f
@@ -1790,13 +2457,13 @@ class DesktopStageWindow(
             g2.fill(RoundRectangle2D.Float(pillX, pillY + 2f, pillW, pillH, 22f, 22f))
             g2.paint = GradientPaint(pillX, pillY, Color(0x1F, 0x2A, 0x40, 220), pillX, pillY + pillH, Color(0x0D, 0x14, 0x24, 240))
             g2.fill(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
-            val borderColor = if (credits > 0) Color(0xFF, 0xD7, 0x00) else if (isBlinking) Color(0xE5, 0x39, 0x35) else Color(0xFF, 0x98, 0x00)
+            val borderColor = if (!state.isCoinMode) Color(0x00, 0xF5, 0xFF) else if (credits > 0) Color(0xFF, 0xD7, 0x00) else if (isBlinking) Color(0xE5, 0x39, 0x35) else Color(0xFF, 0x98, 0x00)
             g2.color = borderColor
             g2.stroke = BasicStroke(2f)
             g2.draw(RoundRectangle2D.Float(pillX, pillY, pillW, pillH, 22f, 22f))
 
-            g2.font = Font("Segoe UI", Font.BOLD, 13)
-            g2.color = if (credits > 0) Color(0xFF, 0xD7, 0x00) else Color.WHITE
+            g2.font = Font("Segoe UI", Font.BOLD, 12)
+            g2.color = if (!state.isCoinMode) Color(0x00, 0xF5, 0xFF) else if (credits > 0) Color(0xFF, 0xD7, 0x00) else Color.WHITE
             val tw = g2.fontMetrics.stringWidth(badgeText)
             g2.drawString(badgeText, pillX + (pillW - tw) / 2, pillY + 28)
         }
@@ -1952,6 +2619,10 @@ class DesktopStageWindow(
                                 else -> Color(0xFF, 0x98, 0x00)
                             }
 
+                            if (ageMs < 50L && (pt.rating == "PERFECT" || pt.rating == "GOOD")) {
+                                spawnPitchSparkles(playheadX, py, pt.rating == "PERFECT")
+                            }
+
                             ribbonG2.color = ptColor
                             ribbonG2.fill(Ellipse2D.Float(px - 3f, py - 3f, 6f, 6f))
 
@@ -1965,6 +2636,9 @@ class DesktopStageWindow(
                         }
                     }
                 }
+
+                // 5. Draw 60 FPS Pitch Note Particle Sparkles
+                updateAndDrawPitchParticles(ribbonG2)
             } finally {
                 ribbonG2.dispose() // 100% clean restoration of parent g2 context
             }
@@ -2080,27 +2754,27 @@ class DesktopStageWindow(
             val isEvenActive = (activeIdx % 2 == 0)
 
             // Determine Top Line (Line 1) and Bottom Line (Line 2) text
-            val activeText = activeLine?.text ?: "♪ ♪ ♪"
+            val activeText = activeLine?.text ?: "~ ~ ~"
             val nextText = nextLine?.text ?: ""
 
-            val topTextRaw = if (isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "♪ ♪ ♪"
-            val botTextRaw = if (!isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "♪ ♪ ♪"
+            val topTextRaw = if (isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "~ ~ ~"
+            val botTextRaw = if (!isEvenActive) activeText else if (nextText.isNotBlank()) nextText else "~ ~ ~"
 
-            val topText = if (topTextRaw.isBlank()) "♪ ♪ ♪" else topTextRaw
-            val botText = if (botTextRaw.isBlank()) "♪ ♪ ♪" else botTextRaw
+            val topText = if (topTextRaw.isBlank()) "~ ~ ~" else topTextRaw
+            val botText = if (botTextRaw.isBlank()) "~ ~ ~" else botTextRaw
 
-            val baseSize = (h * 0.058f).coerceIn(22f, 48f)
-            val desiredSize = (baseSize * stageSettings.lyricFontScale).coerceIn(18f, 68f)
+            val baseSize = (h * 0.055f).coerceIn(20f, 44f)
+            val desiredSize = (baseSize * stageSettings.lyricFontScale).coerceIn(18f, 62f)
 
             // Dynamic Font Bounds Protection to prevent overlapping or clipping
-            val maxSpaceH = (h * 0.30f).toInt()
+            val maxSpaceH = (h * 0.28f).toInt()
+            val maxLineWidth = (w - 90f).coerceAtLeast(300f)
             var font = Font("Segoe UI", Font.BOLD, desiredSize.toInt())
             g2.font = font
             var fm = g2.fontMetrics
 
-            if (fm.height * 2 + 24 > maxSpaceH) {
-                val clampedSize = (maxSpaceH / 2.6f).coerceIn(18f, 54f)
-                font = Font("Segoe UI", Font.BOLD, clampedSize.toInt())
+            while ((fm.stringWidth(topText) > maxLineWidth || fm.stringWidth(botText) > maxLineWidth || fm.height * 2 + 28 > maxSpaceH) && font.size > 16) {
+                font = Font("Segoe UI", Font.BOLD, font.size - 2)
                 g2.font = font
                 fm = g2.fontMetrics
             }
@@ -2109,9 +2783,9 @@ class DesktopStageWindow(
             val botW = fm.stringWidth(botText)
 
             val topX = (w - topW) / 2
-            val topY = (h * 0.62f).toInt()
+            val topY = (h * 0.64f).toInt()
 
-            val lineSpacing = (fm.height * 1.28f).toInt().coerceAtLeast(36)
+            val lineSpacing = (fm.height * 1.32f).toInt().coerceAtLeast(38)
             val botX = (w - botW) / 2
             val botY = topY + lineSpacing
 
@@ -2359,10 +3033,10 @@ class DesktopStageWindow(
             val gapY = 6f
 
             val labels = arrayOf(
-                arrayOf("1", "2", "3", "🎤 CHEER"),
-                arrayOf("4", "5", "6", "📋 RSV List"),
-                arrayOf("7", "8", "9", "🎥 BGV"),
-                arrayOf("▶ RESERVE", "0", "⌫ CANCEL", "⭐ Priority RSV")
+                arrayOf("1", "2", "3", "CHEER ♪"),
+                arrayOf("4", "5", "6", "RSV LIST ≡"),
+                arrayOf("7", "8", "9", "BGV 🎬"),
+                arrayOf("▶ RESERVE", "0", "CANCEL ✕", "PRIORITY ★")
             )
 
             for (r in 0..3) {
@@ -2373,11 +3047,11 @@ class DesktopStageWindow(
 
                     val (topClr, botClr, rimClr) = when (lbl) {
                         "▶ RESERVE" -> Triple(Color(0x2E, 0x8B, 0x57), Color(0x14, 0x52, 0x2A), Color(0x00, 0xF5, 0xA0))
-                        "⌫ CANCEL" -> Triple(Color(0xF5, 0x7C, 0x00), Color(0xA0, 0x40, 0x00), Color(0xFF, 0xB7, 0x4D))
-                        "🎤 CHEER" -> Triple(Color(0xD8, 0x1B, 0x60), Color(0x88, 0x0E, 0x4F), Color(0xFF, 0x40, 0x81))
-                        "📋 RSV List" -> Triple(Color(0x8E, 0x24, 0xAA), Color(0x4A, 0x14, 0x8C), Color(0xBA, 0x68, 0xC8))
-                        "🎥 BGV" -> Triple(Color(0x00, 0xAC, 0xC1), Color(0x00, 0x60, 0x64), Color(0x00, 0xF5, 0xFF))
-                        "⭐ Priority RSV" -> Triple(Color(0x1E, 0x88, 0xE5), Color(0x0D, 0x47, 0xA1), Color(0x64, 0xB5, 0xF6))
+                        "CANCEL ✕" -> Triple(Color(0xF5, 0x7C, 0x00), Color(0xA0, 0x40, 0x00), Color(0xFF, 0xB7, 0x4D))
+                        "CHEER ♪" -> Triple(Color(0xD8, 0x1B, 0x60), Color(0x88, 0x0E, 0x4F), Color(0xFF, 0x40, 0x81))
+                        "RSV LIST ≡" -> Triple(Color(0x8E, 0x24, 0xAA), Color(0x4A, 0x14, 0x8C), Color(0xBA, 0x68, 0xC8))
+                        "BGV 🎬" -> Triple(Color(0x00, 0xAC, 0xC1), Color(0x00, 0x60, 0x64), Color(0x00, 0xF5, 0xFF))
+                        "PRIORITY ★" -> Triple(Color(0x1E, 0x88, 0xE5), Color(0x0D, 0x47, 0xA1), Color(0x64, 0xB5, 0xF6))
                         else -> Triple(Color(0x26, 0x35, 0x50), Color(0x12, 0x1A, 0x28), Color(0x45, 0x5A, 0x7E))
                     }
 
@@ -2628,7 +3302,7 @@ class DesktopStageWindow(
                     // Subtitle: Artist & Singer Attribution Badge
                     g2.font = Font("Segoe UI", Font.PLAIN, 10)
                     val displayArtist = if (q.artist.isNotBlank() && q.artist != "Unknown") q.artist.take(12) else ""
-                    val subtitle = if (displayArtist.isNotEmpty()) "${displayArtist} • 👤 ${q.singerName.take(10)}" else "👤 ${q.singerName.take(14)}"
+                    val subtitle = if (displayArtist.isNotEmpty()) "${displayArtist} • Singer: ${q.singerName.take(10)}" else "Singer: ${q.singerName.take(14)}"
                     g2.color = Color(160, 180, 205)
                     g2.drawString(subtitle, dx + 54, ry + 34f)
 
@@ -2657,7 +3331,7 @@ class DesktopStageWindow(
                 // 3D Clear All Button at bottom
                 val clearY = 415f
                 draw3DButton(
-                    g2, text = "🗑️ Clear All Reserved Songs", x = dx + 18, y = clearY, w = 364f, h = 34f,
+                    g2, text = "CLEAR ALL RESERVED SONGS", x = dx + 18, y = clearY, w = 364f, h = 34f,
                     topColor = Color(0xB7, 0x1C, 0x1C), bottomColor = Color(0x5F, 0x09, 0x09),
                     rimColor = Color(0xEF, 0x53, 0x50), textColor = Color(0xFF, 0xCD, 0xD2), fontSize = 12, cornerRadius = 8f
                 )
@@ -2671,15 +3345,14 @@ class DesktopStageWindow(
             val catTab = stageSettings.settingsCategoryTab
 
             // 1. Top Sub-Navigation Category Chips at Y = 56f, H = 30f
-            // Chip 0: 📺 Display (Neon Cyan), Chip 1: 🎙️ Audio (Neon Green), Chip 2: 📱 Party (Neon Gold)
             val chipW = 118f
             val chipH = 30f
             val chipY = 56f
 
-            // Chip 0: 📺 Display
+            // Chip 0: DISPLAY
             val isChip0 = (catTab == 0)
             draw3DButton(
-                g2, text = "📺 Display", x = dx + 16f, y = chipY, w = chipW, h = chipH,
+                g2, text = "DISPLAY", x = dx + 16f, y = chipY, w = chipW, h = chipH,
                 topColor = if (isChip0) Color(0x00, 0x60, 0x64) else Color(0x20, 0x2D, 0x44),
                 bottomColor = if (isChip0) Color(0x00, 0x36, 0x3A) else Color(0x12, 0x1A, 0x28),
                 rimColor = if (isChip0) Color(0x00, 0xF5, 0xFF) else Color(0x35, 0x48, 0x6A),
@@ -2687,10 +3360,10 @@ class DesktopStageWindow(
                 fontSize = 11, isPressed = isChip0, cornerRadius = 6f
             )
 
-            // Chip 1: 🎙️ Audio
+            // Chip 1: AUDIO
             val isChip1 = (catTab == 1)
             draw3DButton(
-                g2, text = "🎙️ Audio", x = dx + 140f, y = chipY, w = chipW, h = chipH,
+                g2, text = "AUDIO", x = dx + 140f, y = chipY, w = chipW, h = chipH,
                 topColor = if (isChip1) Color(0x1B, 0x5E, 0x20) else Color(0x20, 0x2D, 0x44),
                 bottomColor = if (isChip1) Color(0x0C, 0x33, 0x10) else Color(0x12, 0x1A, 0x28),
                 rimColor = if (isChip1) Color(0x00, 0xE6, 0x76) else Color(0x35, 0x48, 0x6A),
@@ -2698,10 +3371,10 @@ class DesktopStageWindow(
                 fontSize = 11, isPressed = isChip1, cornerRadius = 6f
             )
 
-            // Chip 2: 📱 Party
+            // Chip 2: PARTY
             val isChip2 = (catTab == 2)
             draw3DButton(
-                g2, text = "📱 Party", x = dx + 264f, y = chipY, w = chipW, h = chipH,
+                g2, text = "PARTY", x = dx + 264f, y = chipY, w = chipW, h = chipH,
                 topColor = if (isChip2) Color(0x7F, 0x6A, 0x00) else Color(0x20, 0x2D, 0x44),
                 bottomColor = if (isChip2) Color(0x4A, 0x3E, 0x00) else Color(0x12, 0x1A, 0x28),
                 rimColor = if (isChip2) Color(0xFF, 0xE6, 0x00) else Color(0x35, 0x48, 0x6A),
