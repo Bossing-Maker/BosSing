@@ -2,7 +2,11 @@ package com.example.midikaraokeplayer.desktop.player
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopArcadeSound
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopButtonVoiceManager
+import com.example.midikaraokeplayer.desktop.audio.DesktopMicFxEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopPerformanceRecorder
 import com.example.midikaraokeplayer.desktop.audio.DesktopPitchScorer
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor
 import com.example.midikaraokeplayer.desktop.lyrics.LrcParser
@@ -60,6 +64,9 @@ class DesktopMidiPlayer(
 
     val crowdRatingManager: DesktopCrowdRatingManager = DesktopCrowdRatingManager()
     val battleVoteManager: DesktopBattleVoteManager = DesktopBattleVoteManager()
+    val micFxEngine: DesktopMicFxEngine = DesktopMicFxEngine()
+    val buttonVoiceManager: DesktopButtonVoiceManager = DesktopButtonVoiceManager()
+    val performanceRecorder: DesktopPerformanceRecorder = DesktopPerformanceRecorder()
 
     private val _playbackState = MutableStateFlow(State())
     val playbackState: StateFlow<State> = _playbackState.asStateFlow()
@@ -187,6 +194,86 @@ class DesktopMidiPlayer(
         applyCurrentChannelVolumes()
     }
 
+    fun setMicMonitorEnabled(enabled: Boolean): Boolean {
+        val active = micFxEngine.setMonitorEnabled(enabled)
+        if (enabled && !pitchScorer.micCapture.isActive) {
+            pitchScorer.start()
+        }
+        showHudMessage("MIC MONITOR: ${if (enabled) "ON" else "OFF"}")
+        return active
+    }
+
+    fun setMicVolume(vol: Float) {
+        micFxEngine.micVolume = vol
+    }
+
+    fun setEchoLevel(level: Float) {
+        micFxEngine.echoLevel = level
+    }
+
+    fun setVocalPreset(preset: DesktopVocalPreset, applyDefaultEcho: Boolean = false) {
+        micFxEngine.setVocalPreset(preset, applyDefaultEcho)
+        showHudMessage("VOCAL PRESET: ${preset.displayName.uppercase()}")
+    }
+
+    fun setVocalPreset(rawPreset: String?, applyDefaultEcho: Boolean = false): DesktopVocalPreset {
+        val resolved = micFxEngine.setVocalPreset(rawPreset, applyDefaultEcho)
+        showHudMessage("VOCAL PRESET: ${resolved.displayName.uppercase()}")
+        return resolved
+    }
+
+    fun setNoiseGateEnabled(enabled: Boolean) {
+        micFxEngine.isNoiseGateEnabled = enabled
+    }
+
+    fun setNoiseGateThreshold(threshold: Float) {
+        micFxEngine.noiseGateThreshold = threshold
+    }
+
+    fun setTonePresenceEnabled(enabled: Boolean) {
+        micFxEngine.isTonePresenceEnabled = enabled
+    }
+
+    fun setKeypadVoiceEnabled(enabled: Boolean) {
+        buttonVoiceManager.isEnabled = enabled
+        scoreEngine.isDigitVoiceEnabled = enabled
+    }
+
+    fun playDigitVoice(digit: Char): Boolean {
+        return buttonVoiceManager.playDigit(digit)
+    }
+
+    fun startRecording(songTitle: String? = _playbackState.value.currentSong?.title): File? {
+        if (!pitchScorer.micCapture.isActive) {
+            pitchScorer.start()
+        }
+        val file = performanceRecorder.startRecording(songTitle)
+        if (file != null) {
+            showHudMessage("RECORDING STARTED: ${file.name}")
+        } else {
+            showHudMessage("RECORDING FAILED TO START")
+        }
+        return file
+    }
+
+    fun stopRecording(): File? {
+        val file = performanceRecorder.stopRecording()
+        if (file != null) {
+            showHudMessage("RECORDING SAVED: ${file.name}")
+        }
+        return file
+    }
+
+    fun toggleRecording(): Boolean {
+        return if (performanceRecorder.isRecording.get()) {
+            stopRecording()
+            false
+        } else {
+            startRecording()
+            performanceRecorder.isRecording.get()
+        }
+    }
+
     fun setMaxPolyphony(voices: Int): Boolean {
         val clamped = voices.coerceIn(16, 512)
         maxPolyphony = clamped
@@ -224,6 +311,17 @@ class DesktopMidiPlayer(
         if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.initialize(44100)
         }
+        pitchScorer.micCapture.onRawPcmBuffer = { samples, sampleCount ->
+            val needRec = performanceRecorder.isRecording.get()
+            val processed = micFxEngine.submitCapturedPcm(
+                samples = samples,
+                sampleCount = sampleCount,
+                returnProcessedCopy = needRec
+            )
+            if (needRec) {
+                performanceRecorder.writePcmData(processed ?: samples, sampleCount)
+            }
+        }
     }
 
     /**
@@ -245,6 +343,14 @@ class DesktopMidiPlayer(
         isVocalDuckingEnabled = settings.isVocalDuckingEnabled
         maxPolyphony = settings.maxPolyphony.coerceIn(16, 512)
         pitchScorer.setScoringDifficulty(settings.scoringDifficulty)
+        micFxEngine.micVolume = settings.micVolume.coerceIn(0f, 1.5f)
+        micFxEngine.echoLevel = settings.echoLevel.coerceIn(0f, 1.0f)
+        micFxEngine.setVocalPreset(settings.vocalPreset, applyDefaultEcho = false)
+        micFxEngine.isNoiseGateEnabled = settings.isNoiseGateEnabled
+        micFxEngine.noiseGateThreshold = settings.noiseGateThreshold.coerceIn(0.001f, 0.20f)
+        micFxEngine.setMonitorEnabled(settings.isMicMonitorEnabled)
+        buttonVoiceManager.isEnabled = settings.isKeypadVoiceEnabled
+        scoreEngine.isDigitVoiceEnabled = settings.isKeypadVoiceEnabled
         globalDuetEnabled = settings.isDuetBattleEnabled
         globalDuetP1 = settings.duetPlayer1Name
         globalDuetP2 = settings.duetPlayer2Name
@@ -855,6 +961,9 @@ class DesktopMidiPlayer(
     }
 
     fun close() {
+        performanceRecorder.close()
+        micFxEngine.close()
+        buttonVoiceManager.close()
         stop()
         DesktopAudioEngine.shutdown()
         pitchScorer.stop()

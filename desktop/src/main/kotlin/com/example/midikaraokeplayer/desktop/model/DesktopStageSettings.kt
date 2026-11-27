@@ -1,5 +1,6 @@
 package com.example.midikaraokeplayer.desktop.model
 
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
 import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.Color
@@ -69,6 +70,13 @@ data class DesktopStageSettings(
     val isRemoteServerEnabled: Boolean = true,
     val remoteAdminPassword: String = "BosSingAdmin",
     val isMicEnabled: Boolean = true,
+    val isMicMonitorEnabled: Boolean = false,
+    val micVolume: Float = 1.0f, // 0.0..1.5
+    val echoLevel: Float = 0.40f, // 0.0..1.0
+    val isNoiseGateEnabled: Boolean = true,
+    val noiseGateThreshold: Float = 0.015f, // 0.001..0.20
+    val vocalPreset: String = DesktopVocalPreset.KARAOKE.name, // DRY, KARAOKE, CONCERT, STUDIO
+    val isKeypadVoiceEnabled: Boolean = true,
     val lyricFontId: String = "SEGOE_UI",
     val lyricFontDisplayName: String = "Segoe UI (Broadcast)",
     val customLyricFontPath: String = "",
@@ -79,6 +87,9 @@ data class DesktopStageSettings(
 
     val resolvedStylePreset: LyricStylePreset
         get() = LyricStylePreset.fromName(lyricStylePreset)
+
+    val resolvedVocalPreset: DesktopVocalPreset
+        get() = DesktopVocalPreset.fromString(vocalPreset)
 
     val highlightColor: Color
         get() = try {
@@ -204,6 +215,18 @@ object DesktopStageSettingsManager {
             val rawGlow = json.optDouble("lyricOutlineGlowIntensity", 1.0).toFloat()
             val sanitizedGlow = if (rawGlow.isNaN()) 1.0f else rawGlow.coerceIn(0.0f, 2.0f)
 
+            val rawMicVol = json.optDouble("micVolume", 1.0).toFloat()
+            val sanitizedMicVol = if (rawMicVol.isNaN()) 1.0f else rawMicVol.coerceIn(0.0f, 1.5f)
+
+            val rawEchoLevel = json.optDouble("echoLevel", 0.40).toFloat()
+            val sanitizedEchoLevel = if (rawEchoLevel.isNaN()) 0.40f else rawEchoLevel.coerceIn(0.0f, 1.0f)
+
+            val rawGateThresh = json.optDouble("noiseGateThreshold", 0.015).toFloat()
+            val sanitizedGateThresh = if (rawGateThresh.isNaN()) 0.015f else rawGateThresh.coerceIn(0.001f, 0.20f)
+
+            val rawVocalPreset = json.optString("vocalPreset", DesktopVocalPreset.KARAOKE.name)
+            val sanitizedVocalPreset = DesktopVocalPreset.fromString(rawVocalPreset).name
+
             val rawPreset = json.optString("lyricStylePreset", LyricStylePreset.BOSSING_CLASSIC.displayName)
             val sanitizedPreset = LyricStylePreset.fromName(rawPreset).displayName
 
@@ -261,6 +284,13 @@ object DesktopStageSettingsManager {
                 isRemoteServerEnabled = json.optBoolean("isRemoteServerEnabled", true),
                 remoteAdminPassword = adminPass,
                 isMicEnabled = json.optBoolean("isMicEnabled", true),
+                isMicMonitorEnabled = json.optBoolean("isMicMonitorEnabled", false),
+                micVolume = sanitizedMicVol,
+                echoLevel = sanitizedEchoLevel,
+                isNoiseGateEnabled = json.optBoolean("isNoiseGateEnabled", true),
+                noiseGateThreshold = sanitizedGateThresh,
+                vocalPreset = sanitizedVocalPreset,
+                isKeypadVoiceEnabled = json.optBoolean("isKeypadVoiceEnabled", true),
                 lyricFontId = json.optString("lyricFontId", "SEGOE_UI").trim().ifBlank { "SEGOE_UI" },
                 lyricFontDisplayName = json.optString("lyricFontDisplayName", "Segoe UI (Broadcast)").trim().ifBlank { "Segoe UI (Broadcast)" },
                 customLyricFontPath = json.optString("customLyricFontPath", "").trim(),
@@ -310,6 +340,13 @@ object DesktopStageSettingsManager {
                 put("isRemoteServerEnabled", settings.isRemoteServerEnabled)
                 put("remoteAdminPassword", settings.remoteAdminPassword.trim().ifBlank { "BosSingAdmin" })
                 put("isMicEnabled", settings.isMicEnabled)
+                put("isMicMonitorEnabled", settings.isMicMonitorEnabled)
+                put("micVolume", settings.micVolume.coerceIn(0.0f, 1.5f))
+                put("echoLevel", settings.echoLevel.coerceIn(0.0f, 1.0f))
+                put("isNoiseGateEnabled", settings.isNoiseGateEnabled)
+                put("noiseGateThreshold", settings.noiseGateThreshold.coerceIn(0.001f, 0.20f))
+                put("vocalPreset", DesktopVocalPreset.fromString(settings.vocalPreset).name)
+                put("isKeypadVoiceEnabled", settings.isKeypadVoiceEnabled)
                 put("lyricFontId", settings.lyricFontId.trim().ifBlank { "SEGOE_UI" })
                 put("lyricFontDisplayName", settings.lyricFontDisplayName.trim().ifBlank { "Segoe UI (Broadcast)" })
                 put("customLyricFontPath", settings.customLyricFontPath.trim())

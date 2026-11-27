@@ -371,6 +371,12 @@ class DesktopStageWindow(
         }
     }
 
+    private var prevRecorderStateCallback: (() -> Unit)? = null
+    private val recorderStateCallback: () -> Unit = {
+        prevRecorderStateCallback?.invoke()
+        runOnEdtAndRequestRender()
+    }
+
     private fun submitPlaybackTask(task: () -> Unit): Boolean {
         if (isWindowDisposed.get() || playbackExecutor.isShutdown) return false
         return try {
@@ -723,6 +729,13 @@ class DesktopStageWindow(
         if (midiPlayer.onSongFinished === songFinishedCallback) {
             midiPlayer.onSongFinished = null
         }
+        try {
+            midiPlayer.performanceRecorder.close()
+        } catch (_: Throwable) {}
+        if (midiPlayer.performanceRecorder.onStateChanged === recorderStateCallback) {
+            midiPlayer.performanceRecorder.onStateChanged = prevRecorderStateCallback
+        }
+        prevRecorderStateCallback = null
         playbackExecutor.shutdownNow()
         val bgv = currentBgvPlayer
         currentBgvPlayer = null
@@ -878,6 +891,10 @@ class DesktopStageWindow(
                 srv.onGreetingReceived = { _ -> runOnEdtAndRequestRender() }
             }
         }
+
+        // Wire Performance Recorder live state refresh
+        prevRecorderStateCallback = midiPlayer.performanceRecorder.onStateChanged
+        midiPlayer.performanceRecorder.onStateChanged = recorderStateCallback
 
         // Wire Hall of Fame callbacks
         midiPlayer.onGetActiveSingerName = { midiPlayer.playbackState.value.currentSinger ?: activeSingerName }
@@ -1158,7 +1175,7 @@ class DesktopStageWindow(
                         isDrawerOpen = true
                         if (dialBuffer.length < 6) {
                             dialBuffer += e.keyChar
-                            midiPlayer.scoreEngine.playDigitVoice(e.keyChar)
+                            midiPlayer.playDigitVoice(e.keyChar)
                             stageCanvas.repaint()
                         }
                     }
@@ -1663,7 +1680,7 @@ class DesktopStageWindow(
                             else -> {
                                 if (dialBuffer.length < 6 && lbl.length == 1 && lbl[0] in '0'..'9') {
                                     dialBuffer += lbl
-                                    midiPlayer.scoreEngine.playDigitVoice(lbl[0])
+                                    midiPlayer.playDigitVoice(lbl[0])
                                 }
                             }
                         }
@@ -1983,6 +2000,18 @@ class DesktopStageWindow(
                 val db = (frac * 12.0f).coerceIn(0f, 12.0f)
                 midiPlayer.setBassBoostDb(db)
                 updateStageSettings { it.copy(bassBoostDb = db) }
+                return
+            }
+            "MIC_VOL" -> {
+                val vol = (frac * 1.5f).coerceIn(0f, 1.5f)
+                midiPlayer.setMicVolume(vol)
+                updateStageSettings { it.copy(micVolume = vol) }
+                return
+            }
+            "ECHO_LEVEL" -> {
+                val echo = frac.coerceIn(0f, 1.0f)
+                midiPlayer.setEchoLevel(echo)
+                updateStageSettings { it.copy(echoLevel = echo) }
                 return
             }
         }
@@ -2313,6 +2342,24 @@ class DesktopStageWindow(
                         midiPlayer.restartAudioStream()
                         javax.swing.SwingUtilities.invokeLater { renderStageFrame() }
                     }
+                    return
+                }
+                if (DesktopStageAudioExtrasDrawer.handleAudioExtrasClick(
+                        x = x,
+                        cy = cy,
+                        isLeft = isLeft,
+                        isRight = isRight,
+                        isAction = isAction,
+                        stageSettings = stageSettings,
+                        midiPlayer = midiPlayer,
+                        updateSettings = { transform -> updateStageSettings(transform = transform) },
+                        onStartSliderDrag = { sliderId, dragX ->
+                            activeSettingsSlider = sliderId
+                            handleSettingsSliderDrag(dragX)
+                        },
+                        onRenderNeeded = { renderStageFrame() }
+                    )
+                ) {
                     return
                 }
             }
@@ -4444,7 +4491,13 @@ class DesktopStageWindow(
             val diffPillX = coinPillX - pillSpacing - diffPillW
             drawDifficultyBadge(g2, diffPillX, pillY, diffPillW, pillH, difficulty, label, starCount, starSize, starGap, iconTextGap)
 
-            return diffPillX
+            return DesktopStageAudioExtrasDrawer.drawRecStatusPill(
+                g2 = g2,
+                rightAnchorX = diffPillX,
+                pillY = pillY,
+                pillH = pillH,
+                recorder = midiPlayer.performanceRecorder
+            )
         }
 
         private fun drawDifficultyBadge(
@@ -6258,7 +6311,7 @@ class DesktopStageWindow(
             val t0Layout = computeTab0Layout()
             val contentTotalBottom = when (catTab) {
                 0 -> t0Layout.totalBottom
-                1 -> 836
+                1 -> DesktopStageAudioExtrasDrawer.computeAudioTabTotalBottom(midiPlayer.performanceRecorder)
                 else -> 808
             }
             settingsMaxScroll = (contentTotalBottom - (viewTop + viewH)).coerceAtLeast(0)
@@ -6574,6 +6627,43 @@ class DesktopStageWindow(
                         val streamText = if (telemetry.isStreamRunning) "RESTART (${telemetry.sampleRateHz}Hz)" else "START STREAM"
                         val streamClr = if (telemetry.isStreamRunning) Color(0x00, 0xF5, 0xFF) else Color(0xFF, 0xB3, 0x00)
                         draw3DActionSettingRow(scrollG2, dx, 776f, "WASAPI Stream", streamText, streamClr)
+
+                        DesktopStageAudioExtrasDrawer.drawAudioExtrasCards(
+                            g2 = scrollG2,
+                            dx = dx,
+                            stageSettings = stageSettings,
+                            midiPlayer = midiPlayer,
+                            drawSectionCard = { x, y, w, h, title, accent, iconDrawer ->
+                                drawSettingsSectionCard(scrollG2, x, y, w, h, title, accent, iconDrawer)
+                            },
+                            drawSliderRow = { y, title, valueText, fraction, accent ->
+                                draw3DSliderSettingRow(scrollG2, dx, y, title, valueText, fraction, accent)
+                            },
+                            drawCompactRow = { y, title, valueText, valueColor ->
+                                draw3DCompactSettingRow(scrollG2, dx, y, title, valueText, valueColor)
+                            },
+                            drawActionRow = { y, title, actionText, accent ->
+                                draw3DActionSettingRow(scrollG2, dx, y, title, actionText, accent)
+                            },
+                            drawButton = { text, x, y, w, h, topColor, bottomColor, rimColor, textColor, fontSize, cornerRadius, iconSize, iconDrawer ->
+                                draw3DButton(
+                                    scrollG2,
+                                    text = text,
+                                    x = x,
+                                    y = y,
+                                    w = w,
+                                    h = h,
+                                    topColor = topColor,
+                                    bottomColor = bottomColor,
+                                    rimColor = rimColor,
+                                    textColor = textColor,
+                                    fontSize = fontSize,
+                                    cornerRadius = cornerRadius,
+                                    iconSize = iconSize,
+                                    iconDrawer = iconDrawer
+                                )
+                            }
+                        )
                     }
                     2 -> { // PARTY & SYSTEM
                         drawSettingsSectionCard(scrollG2, dx + 10f, 98f, 380f, 300f, "DUET BATTLE & SCORING", Color(0xFF, 0x52, 0x52)) { ix, iy ->

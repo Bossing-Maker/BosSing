@@ -61,6 +61,8 @@ object DesktopIcons {
     const val PATH_WHEEL = "M 10 2 A 8 8 0 1 0 18 10 A 8 8 0 0 0 10 2 Z M 10 7 A 3 3 0 1 1 7 10 A 3 3 0 0 1 10 7 Z M 10 2 V 7 M 10 13 V 18 M 2 10 H 7 M 13 10 H 18 M 4.3 4.3 L 7.9 7.9 M 12.1 12.1 L 15.7 15.7 M 15.7 4.3 L 12.1 7.9 M 7.9 12.1 L 4.3 15.7"
     const val PATH_SWORDS = "M 3 17 L 16 4 L 17 3 L 16 6 L 6 16 Z M 17 17 L 4 4 L 3 3 L 6 4 L 16 14 Z M 4 13 L 7 16 M 16 13 L 13 16"
     const val PATH_SHIELD = "M 10 2 L 17 5 V 10 C 17 14.5 13.8 17.5 10 19 C 6.2 17.5 3 14.5 3 10 V 5 Z"
+    const val PATH_RECORD = "M 10 3 A 7 7 0 1 0 10 17 A 7 7 0 1 0 10 3 Z"
+    const val PATH_TRASH = "M 4 5 H 16 M 7 5 V 3 H 13 V 5 M 6 5 L 7 17 H 13 L 14 5"
 
     fun createSvgIcon(pathData: String, size: Double = 16.0, color: FxColor = FxColor.WHITE): SVGPath {
         return SVGPath().apply {
@@ -108,6 +110,8 @@ object DesktopIcons {
     fun createWheelIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_WHEEL, size, color)
     fun createSwordsIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_SWORDS, size, color)
     fun createShieldIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_SHIELD, size, color)
+    fun createRecordIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_RECORD, size, color)
+    fun createTrashIcon(size: Double = 16.0, color: FxColor = FxColor.WHITE) = createSvgIcon(PATH_TRASH, size, color)
 
     // =========================================================================
     // GRAPHICS2D AWT VECTOR DRAWING PRIMITIVES (FOR STAGE & ARCADE CONSOLE)
@@ -755,6 +759,38 @@ object DesktopIcons {
         p.lineTo(cx - r * 0.85f, cy - r * 0.6f)
         p.closePath()
         g2.fill(p)
+        g2.color = origColor
+        g2.stroke = origStroke
+        g2.setRenderingHints(origHints)
+    }
+
+    fun drawRecordDotIcon(g2: Graphics2D, cx: Float, cy: Float, radius: Float, color: AwtColor) {
+        val origColor = g2.color
+        val origHints = g2.renderingHints
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.color = color
+        g2.fill(Ellipse2D.Float(cx - radius, cy - radius, radius * 2f, radius * 2f))
+        g2.color = origColor
+        g2.setRenderingHints(origHints)
+    }
+
+    fun drawTrashIcon(g2: Graphics2D, x: Float, y: Float, size: Float, color: AwtColor) {
+        val origColor = g2.color
+        val origStroke = g2.stroke
+        val origHints = g2.renderingHints
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        g2.color = color
+        g2.stroke = BasicStroke((size * 0.13f).coerceAtLeast(1.3f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        g2.drawLine((x + size * 0.15f).toInt(), (y + size * 0.25f).toInt(), (x + size * 0.85f).toInt(), (y + size * 0.25f).toInt())
+        g2.draw(RoundRectangle2D.Float(x + size * 0.35f, y + size * 0.10f, size * 0.30f, size * 0.15f, 1.5f, 1.5f))
+        val body = Path2D.Float()
+        body.moveTo(x + size * 0.25f, y + size * 0.28f)
+        body.lineTo(x + size * 0.32f, y + size * 0.90f)
+        body.lineTo(x + size * 0.68f, y + size * 0.90f)
+        body.lineTo(x + size * 0.75f, y + size * 0.28f)
+        g2.draw(body)
+        g2.drawLine((x + size * 0.43f).toInt(), (y + size * 0.42f).toInt(), (x + size * 0.45f).toInt(), (y + size * 0.78f).toInt())
+        g2.drawLine((x + size * 0.57f).toInt(), (y + size * 0.42f).toInt(), (x + size * 0.55f).toInt(), (y + size * 0.78f).toInt())
         g2.color = origColor
         g2.stroke = origStroke
         g2.setRenderingHints(origHints)
