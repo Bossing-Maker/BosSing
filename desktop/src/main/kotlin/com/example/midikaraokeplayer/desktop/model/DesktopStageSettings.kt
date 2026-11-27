@@ -68,7 +68,11 @@ data class DesktopStageSettings(
     val isLyricScrimEnabled: Boolean = false,
     val isRemoteServerEnabled: Boolean = true,
     val remoteAdminPassword: String = "BosSingAdmin",
-    val isMicEnabled: Boolean = true
+    val isMicEnabled: Boolean = true,
+    val lyricFontId: String = "SEGOE_UI",
+    val lyricFontDisplayName: String = "Segoe UI (Broadcast)",
+    val customLyricFontPath: String = "",
+    val selectedBgvName: String = ""
 ) {
     val effectiveSoundFontPath: String
         get() = selectedSoundFontPath.ifBlank { customSoundFontPath }
@@ -256,7 +260,11 @@ object DesktopStageSettingsManager {
                 isLyricScrimEnabled = json.optBoolean("isLyricScrimEnabled", false),
                 isRemoteServerEnabled = json.optBoolean("isRemoteServerEnabled", true),
                 remoteAdminPassword = adminPass,
-                isMicEnabled = json.optBoolean("isMicEnabled", true)
+                isMicEnabled = json.optBoolean("isMicEnabled", true),
+                lyricFontId = json.optString("lyricFontId", "SEGOE_UI").trim().ifBlank { "SEGOE_UI" },
+                lyricFontDisplayName = json.optString("lyricFontDisplayName", "Segoe UI (Broadcast)").trim().ifBlank { "Segoe UI (Broadcast)" },
+                customLyricFontPath = json.optString("customLyricFontPath", "").trim(),
+                selectedBgvName = json.optString("selectedBgvName", "").trim()
             )
         } catch (_: Exception) {
             DesktopStageSettings()
@@ -302,6 +310,10 @@ object DesktopStageSettingsManager {
                 put("isRemoteServerEnabled", settings.isRemoteServerEnabled)
                 put("remoteAdminPassword", settings.remoteAdminPassword.trim().ifBlank { "BosSingAdmin" })
                 put("isMicEnabled", settings.isMicEnabled)
+                put("lyricFontId", settings.lyricFontId.trim().ifBlank { "SEGOE_UI" })
+                put("lyricFontDisplayName", settings.lyricFontDisplayName.trim().ifBlank { "Segoe UI (Broadcast)" })
+                put("customLyricFontPath", settings.customLyricFontPath.trim())
+                put("selectedBgvName", settings.selectedBgvName.trim())
             }
             file.writeText(json.toString(2), StandardCharsets.UTF_8)
         } catch (_: Exception) {}

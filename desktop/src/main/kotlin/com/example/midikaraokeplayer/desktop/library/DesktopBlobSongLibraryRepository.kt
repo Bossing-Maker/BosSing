@@ -1,6 +1,7 @@
 package com.example.midikaraokeplayer.desktop.library
 
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
+import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricFontManager
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -21,10 +22,15 @@ import java.util.zip.Inflater
  * - C:\BosSing\Songs\ (or Documents\BosSing\Songs\)
  * - C:\BosSing\SoundFonts\
  * - C:\BosSing\BGV\
+ * - C:\BosSing\Lyrics\
+ * - C:\BosSing\LyricFont\
  */
-class DesktopBlobSongLibraryRepository(
+class DesktopBlobSongLibraryRepository @JvmOverloads constructor(
     private val customLibraryDir: File? = null,
-    private val scanGlobalDirectories: Boolean = (customLibraryDir == null)
+    private val scanGlobalDirectories: Boolean = (customLibraryDir == null),
+    val metadataStore: DesktopLibraryMetadataStore = DesktopLibraryMetadataStore(
+        customLibraryDir?.let { File(it, "song_hub.db") }
+    )
 ) {
 
     companion object {
@@ -222,10 +228,14 @@ class DesktopBlobSongLibraryRepository(
         val songsDir = File(root, "Songs")
         val sfDir = File(root, "SoundFonts")
         val bgvDir = File(root, "BGV")
+        val lyricsDir = File(root, "Lyrics")
+        val lyricFontDir = File(root, "LyricFont")
 
         songsDir.mkdirs()
         sfDir.mkdirs()
         bgvDir.mkdirs()
+        lyricsDir.mkdirs()
+        lyricFontDir.mkdirs()
 
         ensureReadme(
             songsDir,
@@ -238,7 +248,7 @@ class DesktopBlobSongLibraryRepository(
             2. Standard: "Dancing Queen - ABBA.mid" -> Auto-assigned 800001 series!
             3. Master Pack: Place songs.idx and songs.blob in the parent BosSing folder.
 
-            Enjoy singing with BosSing Karaoke Player! 🎤
+            Enjoy singing with BosSing Karaoke Player!
             """.trimIndent()
         )
 
@@ -256,6 +266,22 @@ class DesktopBlobSongLibraryRepository(
             """
             === BOS-SING KARAOKE — BACKGROUND VIDEO (BGV) FOLDER ===
             Drop looping MP4 background videoke videos (.mp4) here!
+            """.trimIndent()
+        )
+
+        ensureReadme(
+            lyricsDir,
+            """
+            === BOS-SING KARAOKE — EXTERNAL .LRC LYRICS FOLDER ===
+            Drop timed .lrc files here (named matching the MIDI file, song number, or title).
+            """.trimIndent()
+        )
+
+        ensureReadme(
+            lyricFontDir,
+            """
+            === BOS-SING KARAOKE — LYRIC FONT FOLDER ===
+            Drop custom .ttf or .otf fonts here to use them for karaoke stage lyrics!
             """.trimIndent()
         )
     }
@@ -567,7 +593,8 @@ class DesktopBlobSongLibraryRepository(
     }
 
     /**
-     * Instant search across both packed blob entries and loose MIDI songs.
+     * Instant search across both packed blob entries and loose MIDI songs,
+     * respecting persistent hidden flags and custom title/artist overrides.
      */
     fun searchSongs(query: String, limit: Int = 50): List<DesktopSongItem> {
         val q = query.trim().lowercase()
@@ -575,7 +602,9 @@ class DesktopBlobSongLibraryRepository(
         val numQuery = q.toIntOrNull()
 
         // 1. Search loose user songs first (high priority for recently added files)
-        for (item in looseEntries) {
+        for (rawItem in looseEntries) {
+            if (metadataStore.isHidden(rawItem.songNumber)) continue
+            val item = metadataStore.applyOverrides(rawItem)
             val numMatch = (numQuery != null && item.songNumber == numQuery) || item.songNumber.toString().contains(q)
             val titleMatch = q.isEmpty() || item.title.lowercase().contains(q)
             val artistMatch = q.isEmpty() || item.artist.lowercase().contains(q)
@@ -587,7 +616,8 @@ class DesktopBlobSongLibraryRepository(
         }
 
         // 2. High-speed native Rust SIMD fuzzy search over pre-initialized catalog index
-        if (DesktopRustBridge.isRustLoaded &&
+        if (q.isNotEmpty() &&
+            DesktopRustBridge.isRustLoaded &&
             DesktopRustBridge.isSearchIndexInitialized()
         ) {
             val rustIds = runCatching {
@@ -595,28 +625,32 @@ class DesktopBlobSongLibraryRepository(
             }.getOrNull()
 
             if (rustIds != null && rustIds.isNotEmpty()) {
-                val mapped = rustIds.map { findSongByNumber(it) }.filterNotNull()
+                val mapped = rustIds
+                    .filter { !metadataStore.isHidden(it) }
+                    .mapNotNull { findSongByNumber(it) }
                 if (mapped.isNotEmpty()) return mapped
             }
         }
 
         // 3. Fallback Kotlin search over packed binary blob entries
         for (e in blobEntries) {
-            val numMatch = (numQuery != null && e.songId == numQuery) || e.songId.toString().contains(q)
-            val titleMatch = q.isEmpty() || e.title.lowercase().contains(q)
-            val artistMatch = q.isEmpty() || e.artist.lowercase().contains(q)
+            if (metadataStore.isHidden(e.songId)) continue
+            val item = metadataStore.applyOverrides(
+                DesktopSongItem(
+                    id = "blob_${e.songId}",
+                    title = e.title,
+                    artist = e.artist,
+                    songNumber = e.songId,
+                    blobOffset = e.blobOffset,
+                    blobLength = e.blobLength
+                )
+            )
+            val numMatch = (numQuery != null && item.songNumber == numQuery) || item.songNumber.toString().contains(q)
+            val titleMatch = q.isEmpty() || item.title.lowercase().contains(q)
+            val artistMatch = q.isEmpty() || item.artist.lowercase().contains(q)
 
             if (numMatch || titleMatch || artistMatch) {
-                results.add(
-                    DesktopSongItem(
-                        id = "blob_${e.songId}",
-                        title = e.title,
-                        artist = e.artist,
-                        songNumber = e.songId,
-                        blobOffset = e.blobOffset,
-                        blobLength = e.blobLength
-                    )
-                )
+                results.add(item)
                 if (results.size >= limit) break
             }
         }
@@ -624,19 +658,150 @@ class DesktopBlobSongLibraryRepository(
         return results
     }
 
+    /**
+     * Returns all catalog songs (loose + packed blob), with persistent metadata overrides applied.
+     */
+    fun getAllSongs(includeHidden: Boolean = false): List<DesktopSongItem> {
+        val seen = HashSet<Int>(looseEntries.size + blobEntries.size)
+        val out = ArrayList<DesktopSongItem>(looseEntries.size + blobEntries.size)
+        for (rawItem in looseEntries) {
+            if (!includeHidden && metadataStore.isHidden(rawItem.songNumber)) continue
+            if (seen.add(rawItem.songNumber)) {
+                out.add(metadataStore.applyOverrides(rawItem))
+            }
+        }
+        for (e in blobEntries) {
+            if (!includeHidden && metadataStore.isHidden(e.songId)) continue
+            if (seen.add(e.songId)) {
+                out.add(
+                    metadataStore.applyOverrides(
+                        DesktopSongItem(
+                            id = "blob_${e.songId}",
+                            title = e.title,
+                            artist = e.artist,
+                            songNumber = e.songId,
+                            blobOffset = e.blobOffset,
+                            blobLength = e.blobLength
+                        )
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    /**
+     * Queries the song catalog with category filtering, A-Z letter filtering,
+     * metadata filter modes (`ALL`, `FAVORITES`, `RECENT`, `HIDDEN`), keyword search, and paging.
+     */
+    fun getCatalogPage(
+        query: String = "",
+        letter: String = "ALL",
+        category: String = "",
+        filterMode: String = "ALL",
+        page: Int = 0,
+        limit: Int = 50,
+        includeHidden: Boolean = false
+    ): List<DesktopSongItem> {
+        val safePage = page.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 200)
+        val normFilter = filterMode.trim().uppercase().ifBlank { "ALL" }
+        val normLetter = letter.trim().uppercase().ifBlank { "ALL" }
+        val normCategory = category.trim()
+        val rawQuery = query.trim()
+
+        val sourceSongs: List<DesktopSongItem> = when (normFilter) {
+            "RECENT" -> metadataStore.getRecentlyPlayedSongNumbers(500).mapNotNull { num ->
+                if (!includeHidden && metadataStore.isHidden(num)) null else findSongByNumber(num)
+            }
+            "FAVORITES" -> {
+                val favSet = metadataStore.getFavoriteSongNumbers()
+                getAllSongs(includeHidden = includeHidden).filter { it.songNumber in favSet }
+            }
+            "HIDDEN" -> {
+                val hiddenSet = metadataStore.getHiddenSongNumbers()
+                getAllSongs(includeHidden = true).filter { it.songNumber in hiddenSet }
+            }
+            else -> getAllSongs(includeHidden = includeHidden)
+        }
+
+        val isCatSelfQuery = normCategory.isNotBlank() && CategoryFilterMatchers.isCategorySelfQuery(normCategory, rawQuery)
+        val effectiveQuery = if (isCatSelfQuery) "" else rawQuery
+        val queryTokens = effectiveQuery.lowercase()
+            .split(REGEX_MULTIPLE_SPACES)
+            .filter { it.isNotBlank() }
+
+        val filtered = ArrayList<DesktopSongItem>()
+        for (item in sourceSongs) {
+            if (normCategory.isNotBlank() && !normCategory.equals("ALL", ignoreCase = true)) {
+                if (!CategoryFilterMatchers.matchesCategory(normCategory, item.title, item.artist)) {
+                    continue
+                }
+            }
+            if (normLetter != "ALL") {
+                val first = item.title.trim().firstOrNull()?.uppercaseChar()
+                val matchesLetter = if (normLetter == "#") {
+                    first == null || first !in 'A'..'Z'
+                } else {
+                    first != null && first == normLetter[0]
+                }
+                if (!matchesLetter) continue
+            }
+            if (queryTokens.isNotEmpty()) {
+                val searchable = "${item.songNumber} ${item.songNumber.toString().padStart(6, '0')} ${item.title} ${item.artist}".lowercase()
+                if (!queryTokens.all { token -> searchable.contains(token) }) {
+                    continue
+                }
+            }
+            filtered.add(item)
+        }
+
+        val ordered = if (normFilter == "RECENT" && normLetter == "ALL" && effectiveQuery.isBlank() && normCategory.isBlank()) {
+            filtered
+        } else {
+            filtered.sortedWith(
+                compareBy<DesktopSongItem, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.artist }
+                    .thenBy { it.songNumber }
+            )
+        }
+
+        val startIndex = safePage * safeLimit
+        if (startIndex >= ordered.size) return emptyList()
+        return ordered.subList(startIndex, (startIndex + safeLimit).coerceAtMost(ordered.size))
+    }
+
+    fun toggleFavorite(songNumber: Int): Boolean = metadataStore.toggleFavorite(songNumber)
+
+    fun isFavorite(songNumber: Int): Boolean = metadataStore.isFavorite(songNumber)
+
+    fun setHidden(songNumber: Int, hidden: Boolean) = metadataStore.setHidden(songNumber, hidden)
+
+    fun isHidden(songNumber: Int): Boolean = metadataStore.isHidden(songNumber)
+
+    fun updateSongMetadata(songNumber: Int, customTitle: String?, customArtist: String?) {
+        metadataStore.updateSongMetadata(songNumber, customTitle, customArtist)
+    }
+
+    fun recordSongPlayed(songNumber: Int): Int = metadataStore.recordPlay(songNumber)
+
+    fun getPlayCount(songNumber: Int): Int = metadataStore.getPlayCount(songNumber)
+
     fun findSongByNumber(number: Int): DesktopSongItem? {
         val fromLoose = looseMap[number]
-        if (fromLoose != null) return fromLoose
+        if (fromLoose != null) return metadataStore.applyOverrides(fromLoose)
 
         val fromBlob = blobMap[number]
         if (fromBlob != null) {
-            return DesktopSongItem(
-                id = "blob_${fromBlob.songId}",
-                title = fromBlob.title,
-                artist = fromBlob.artist,
-                songNumber = fromBlob.songId,
-                blobOffset = fromBlob.blobOffset,
-                blobLength = fromBlob.blobLength
+            return metadataStore.applyOverrides(
+                DesktopSongItem(
+                    id = "blob_${fromBlob.songId}",
+                    title = fromBlob.title,
+                    artist = fromBlob.artist,
+                    songNumber = fromBlob.songId,
+                    blobOffset = fromBlob.blobOffset,
+                    blobLength = fromBlob.blobLength
+                )
             )
         }
         return null
@@ -927,6 +1092,50 @@ class DesktopBlobSongLibraryRepository(
         if (videos.isEmpty()) return null
         activeBgvIndex = (activeBgvIndex + 1) % videos.size
         return videos[activeBgvIndex]
+    }
+
+    fun selectBgvByIndex(index: Int): File? {
+        val videos = findBgvVideos()
+        if (videos.isEmpty()) return null
+        activeBgvIndex = index.coerceIn(0, videos.lastIndex)
+        return videos[activeBgvIndex]
+    }
+
+    fun selectBgvByName(name: String): File? {
+        if (name.isBlank()) return null
+        val videos = findBgvVideos()
+        val idx = videos.indexOfFirst { it.name.equals(name.trim(), ignoreCase = true) }
+        if (idx >= 0) {
+            activeBgvIndex = idx
+            return videos[idx]
+        }
+        return null
+    }
+
+    /**
+     * Discovers folders containing external `.lrc` lyrics files.
+     */
+    fun findLyricsDirectories(): List<File> {
+        val root = activeBosSingDirectory ?: resolveBosSingDirectory()
+        val appBaseDir = com.example.midikaraokeplayer.desktop.DesktopAppDirectoryResolver.resolveAppRootDir()
+        val userHome = System.getProperty("user.home") ?: ""
+        return listOf(
+            File(root, "Assets/Lyrics"),
+            File(root, "Lyrics"),
+            File(root, "Songs"),
+            File(appBaseDir, "Assets/Lyrics"),
+            File(appBaseDir, "Lyrics"),
+            File(userHome, "Documents/BosSing/Assets/Lyrics"),
+            File(userHome, "Documents/BosSing/Lyrics")
+        ).distinctBy { it.absolutePath.lowercase().replace('\\', '/') }
+    }
+
+    /**
+     * Discovers folders containing custom `.ttf`/`.otf` lyric fonts.
+     */
+    fun findLyricFontDirectories(): List<File> {
+        val root = activeBosSingDirectory ?: resolveBosSingDirectory()
+        return DesktopLyricFontManager.resolveLyricFontDirectories(root)
     }
 
     /**

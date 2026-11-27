@@ -5,6 +5,7 @@ import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
 import com.example.midikaraokeplayer.desktop.audio.DesktopPitchScorer
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor
+import com.example.midikaraokeplayer.desktop.lyrics.LrcParser
 import com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopDareEvaluation
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricLine
@@ -101,6 +102,8 @@ class DesktopMidiPlayer(
     var onSongFinished: (() -> Unit)? = null
     var onGetActiveSingerName: (() -> String?)? = null
     var onPerformanceCompleted: ((songNumber: Int, title: String, singerName: String?, score: Int) -> Unit)? = null
+    var onResolveLyricsDirs: (() -> List<File>)? = null
+    var onSongStarted: ((DesktopSongItem) -> Unit)? = null
 
     var scoreCelebrationDurationMs: Long = 7500L
 
@@ -412,9 +415,13 @@ class DesktopMidiPlayer(
             crowdRatingManager.resetForNewSong()
             battleVoteManager.resetForNewSong()
 
-            // Extract synchronized lyrics and melody notes from MIDI bytes
-            val parsedLyrics = DesktopLyricsExtractor.parseMidiBytes(midiBytes)
+            // Extract synchronized lyrics (or companion .lrc) and melody notes
+            val lyricsDirs = onResolveLyricsDirs?.invoke() ?: emptyList()
+            val parsedLyrics = DesktopLyricsExtractor.loadLyricsForTrack(midiBytes, songItem, lyricsDirs)
             activeMelodyChannel = parsedLyrics.melodyChannel
+            if (songItem != null) {
+                onSongStarted?.invoke(songItem)
+            }
 
             var durMs = 0L
             var rustPlayOk = false
@@ -568,6 +575,38 @@ class DesktopMidiPlayer(
             countdownRemaining = countdown,
             upcomingLineIndex = upcomingIdx
         )
+    }
+
+    /**
+     * Loads an external `.lrc` file for the currently active song while preserving MIDI melody notes.
+     */
+    fun loadExternalLrc(file: File): Result<DesktopLyricsData> {
+        return runCatching {
+            val parsed = LrcParser.parseFile(file)
+            if (!parsed.hasLyrics) {
+                throw IllegalArgumentException("The selected .lrc file does not contain valid synchronized lyrics.")
+            }
+            val current = _playbackState.value
+            val merged = parsed.copy(
+                melodyNotes = current.lyricsData.melodyNotes,
+                melodyChannel = current.lyricsData.melodyChannel
+            )
+            val posMs = current.currentPositionMs
+            val (active, next) = merged.getActiveAndNextLines(posMs)
+            val sweep = active?.getSweepProgress(posMs) ?: 0f
+            val (countdown, upcomingIdx) = computePreLyricCountdown(posMs, merged, isCountdownEnabled)
+            pitchScorer.updatePlaybackContext(posMs, merged, current.currentKey)
+            _playbackState.value = current.copy(
+                lyricsData = merged,
+                activeLine = active,
+                nextLine = next,
+                sweepProgress = sweep,
+                countdownRemaining = countdown,
+                upcomingLineIndex = upcomingIdx
+            )
+            showHudMessage("LOADED .LRC: ${file.name}")
+            merged
+        }
     }
 
     private fun stopSequencerForCelebration() {

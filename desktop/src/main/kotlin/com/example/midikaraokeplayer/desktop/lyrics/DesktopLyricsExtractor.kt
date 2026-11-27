@@ -4,8 +4,11 @@ import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricLine
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricsData
+import com.example.midikaraokeplayer.desktop.model.DesktopLyricsSource
 import com.example.midikaraokeplayer.desktop.model.DesktopMelodyNote
+import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
@@ -92,7 +95,8 @@ object DesktopLyricsExtractor {
             return DesktopLyricsData(
                 lines = assembledLines,
                 melodyNotes = melodyNotes,
-                melodyChannel = melodyCh
+                melodyChannel = melodyCh,
+                source = if (assembledLines.isNotEmpty()) DesktopLyricsSource.EMBEDDED_MIDI else DesktopLyricsSource.NONE
             )
         }
 
@@ -110,7 +114,104 @@ object DesktopLyricsExtractor {
             }
         }
 
-        return DesktopLyricsData()
+        val (melodyCh, melodyNotes) = if (rawNotes.isNotEmpty()) {
+            extractMelodyNotes(rawNotes, emptyList(), timeDivision, tempoChanges)
+        } else {
+            0 to emptyList()
+        }
+        return DesktopLyricsData(
+            melodyNotes = melodyNotes,
+            melodyChannel = melodyCh,
+            source = DesktopLyricsSource.NONE
+        )
+    }
+
+    /**
+     * Loads synchronized lyrics for a MIDI/KAR track:
+     * Checks for a matching external `.lrc` file beside the MIDI file or inside [lyricsDirs],
+     * falling back to embedded MIDI lyrics (0x05 / 0x01) while always preserving MIDI melody notes.
+     */
+    fun loadLyricsForTrack(
+        midiBytes: ByteArray,
+        songItem: DesktopSongItem? = null,
+        lyricsDirs: List<File> = emptyList()
+    ): DesktopLyricsData {
+        val midiLyrics = parseMidiBytes(midiBytes)
+        val songFile = songItem?.filePath?.takeIf { it.isNotBlank() }?.let { File(it) }
+        val lrcFile = findCompanionLrcFile(
+            songFile = songFile,
+            songNumber = songItem?.songNumber ?: 0,
+            title = songItem?.title,
+            lyricsDirs = lyricsDirs
+        )
+        if (lrcFile != null) {
+            val lrcData = runCatching { LrcParser.parseFile(lrcFile) }.getOrNull()
+            if (lrcData != null && lrcData.hasLyrics) {
+                return lrcData.copy(
+                    melodyNotes = midiLyrics.melodyNotes,
+                    melodyChannel = midiLyrics.melodyChannel,
+                    source = DesktopLyricsSource.EXTERNAL_LRC
+                )
+            }
+        }
+        return midiLyrics
+    }
+
+    /**
+     * Finds a matching `.lrc` file beside [songFile] or inside [lyricsDirs] by filename,
+     * song number (e.g. `1001.lrc` / `001001.lrc`), or sanitized title.
+     */
+    fun findCompanionLrcFile(
+        songFile: File? = null,
+        songNumber: Int = 0,
+        title: String? = null,
+        lyricsDirs: List<File> = emptyList()
+    ): File? {
+        val candidateBaseNames = linkedSetOf<String>()
+        if (songFile != null) {
+            val base = songFile.nameWithoutExtension.trim()
+            if (base.isNotEmpty()) candidateBaseNames.add(base)
+        }
+        if (songNumber > 0) {
+            candidateBaseNames.add(songNumber.toString().padStart(6, '0'))
+            candidateBaseNames.add(songNumber.toString())
+        }
+        if (!title.isNullOrBlank()) {
+            val cleanTitle = title.trim()
+            candidateBaseNames.add(cleanTitle)
+            val safeTitle = cleanTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+            if (safeTitle.isNotEmpty()) candidateBaseNames.add(safeTitle)
+        }
+
+        // 1. Check beside the .mid/.kar file first
+        val parent = songFile?.parentFile
+        if (parent != null && parent.exists() && parent.isDirectory) {
+            val base = songFile.nameWithoutExtension
+            val directCandidates = listOf(
+                File(parent, "$base.lrc"),
+                File(parent, "$base.LRC")
+            )
+            for (c in directCandidates) {
+                if (c.exists() && c.isFile && c.length() > 0L) return c
+            }
+        }
+
+        // 2. Check configured Lyrics/ directories
+        if (candidateBaseNames.isEmpty()) return null
+        val lowerTargets = candidateBaseNames.map { it.lowercase() }.toSet()
+        for (dir in lyricsDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            for (base in candidateBaseNames) {
+                val exact = File(dir, "$base.lrc")
+                if (exact.exists() && exact.isFile && exact.length() > 0L) return exact
+            }
+            val matched = dir.listFiles { f ->
+                f.isFile && f.extension.equals("lrc", ignoreCase = true) && f.length() > 0L &&
+                    f.nameWithoutExtension.trim().lowercase() in lowerTargets
+            }?.firstOrNull()
+            if (matched != null) return matched
+        }
+        return null
     }
 
     internal fun parseRustLyricsPayload(
@@ -176,7 +277,8 @@ object DesktopLyricsExtractor {
         return DesktopLyricsData(
             lines = assembledLines,
             melodyNotes = melodyNotes,
-            melodyChannel = melodyCh
+            melodyChannel = melodyCh,
+            source = if (assembledLines.isNotEmpty()) DesktopLyricsSource.EMBEDDED_MIDI else DesktopLyricsSource.NONE
         )
     }
 

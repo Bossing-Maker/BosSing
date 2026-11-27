@@ -6007,4 +6007,289 @@ class DesktopCoreEngineTest {
             stageWin.dispose()
         }
     }
+
+    @Test
+    fun testParityPhase4LibrarySongbookFontsAndBgvPicker() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("bossing_phase4_test").toFile()
+        val songsDir = File(tempRoot, "Songs").apply { mkdirs() }
+        val lyricsDir = File(tempRoot, "Lyrics").apply { mkdirs() }
+        val lyricFontDir = File(tempRoot, "LyricFont").apply { mkdirs() }
+        val bgvDir = File(tempRoot, "BGV").apply { mkdirs() }
+        val exportDir = File(tempRoot, "Exports").apply { mkdirs() }
+        val dbFile = File(tempRoot, "song_hub.db")
+        val settingsFile = File(tempRoot, "stage_settings.json")
+
+        val midiBytes = buildSyntheticKaraokeMidiBytes()
+        File(songsDir, "1001 Anak - Freddie Aguilar.mid").writeBytes(midiBytes)
+        File(songsDir, "1002 Halik - Aegis.mid").writeBytes(midiBytes)
+        File(songsDir, "1003 Endless Love - Lionel Richie & Diana Ross.mid").writeBytes(midiBytes)
+        File(songsDir, "1004 Bohemian Rhapsody - Queen.mid").writeBytes(midiBytes)
+        File(songsDir, "1005 Always - Bon Jovi.mid").writeBytes(midiBytes)
+        File(songsDir, "1006 214 - Rivermaya.mid").writeBytes(midiBytes)
+
+        // Companion external .lrc beside 1004 Bohemian Rhapsody AND in Lyrics/ for 1005
+        File(songsDir, "1004 Bohemian Rhapsody - Queen.lrc").writeText(
+            """
+            [ti:BOHEMIAN RHAPSODY]
+            [ar:Queen]
+            [offset:250]
+            [00:02.00]IS THIS THE REAL LIFE
+            [00:05.00]IS THIS JUST FANTASY
+            [00:06.00][00:07.00]CAUGHT IN A LANDSLIDE
+            """.trimIndent(),
+            StandardCharsets.UTF_8
+        )
+        File(lyricsDir, "1005 Always - Bon Jovi.lrc").writeText(
+            "[00:04.00]THIS ROMEO IS BLEEDING\n",
+            StandardCharsets.UTF_8
+        )
+
+        // Custom LyricFont placeholder + BGV videos
+        val customFontFile = File(lyricFontDir, "Arcade_Stage_Bold.ttf").apply {
+            writeBytes(byteArrayOf(0x00, 0x01, 0x00, 0x00))
+        }
+        val customOtfFile = File(lyricFontDir, "Neon_Lyrics.otf").apply {
+            writeBytes(byteArrayOf(0x4F, 0x54, 0x54, 0x4F))
+        }
+        File(bgvDir, "01_Neon_Stage.mp4").writeBytes(ByteArray(2048) { 0x11 })
+        File(bgvDir, "02_Ocean_Waves.mp4").writeBytes(ByteArray(2048) { 0x22 })
+
+        val store1 = com.example.midikaraokeplayer.desktop.library.DesktopLibraryMetadataStore(dbFile)
+        val repo1 = DesktopBlobSongLibraryRepository(tempRoot, metadataStore = store1)
+        assertTrue(repo1.initialize())
+
+        val player = DesktopMidiPlayer()
+        player.onResolveLyricsDirs = { repo1.findLyricsDirectories() }
+        player.onSongStarted = { song -> repo1.recordSongPlayed(song.songNumber) }
+
+        val httpServer = DesktopKaraokeHttpServer(port = 0, repository = repo1, midiPlayer = player)
+        httpServer.start()
+
+        val baseUrl = "http://127.0.0.1:${httpServer.activePort}"
+        fun httpGet(path: String): Pair<Int, String> {
+            val conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            val code = conn.responseCode
+            val stream = if (code < 400) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.readText() ?: ""
+            return code to body
+        }
+
+        fun httpPost(path: String, json: String): Pair<Int, String> {
+            val conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            conn.outputStream.use { it.write(json.toByteArray(StandardCharsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code < 400) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.readText() ?: ""
+            return code to body
+        }
+
+        try {
+            // 1. Category Filter Matchers & /api/songs Category + A-Z Letter Paging
+            assertTrue(
+                com.example.midikaraokeplayer.desktop.library.CategoryFilterMatchers.matchesCategory(
+                    "opm", "anak", "freddie aguilar"
+                )
+            )
+            assertTrue(
+                com.example.midikaraokeplayer.desktop.library.CategoryFilterMatchers.matchesCategory(
+                    "duet", "endless love", "lionel richie & diana ross"
+                )
+            )
+
+            val (opmCode, opmBody) = httpGet("/api/songs?category=opm&limit=50")
+            assertEquals(200, opmCode)
+            val opmArr = org.json.JSONArray(opmBody)
+            val opmNumbers = (0 until opmArr.length()).map { opmArr.getJSONObject(it).getInt("number") }.toSet()
+            assertTrue("OPM filter should include Anak (1001) & Halik (1002)", 1001 in opmNumbers && 1002 in opmNumbers)
+            assertFalse("OPM filter should exclude Bohemian Rhapsody (1004)", 1004 in opmNumbers)
+
+            val (duetCode, duetBody) = httpGet("/api/songs?category=duet")
+            assertEquals(200, duetCode)
+            val duetArr = org.json.JSONArray(duetBody)
+            assertEquals(1, duetArr.length())
+            assertEquals(1003, duetArr.getJSONObject(0).getInt("number"))
+
+            // A-Z paging: letter A has Always (1005) and Anak (1001) -> page 0 & page 1 with limit=1
+            val (a0Code, a0Body) = httpGet("/api/songs?letter=A&page=0&limit=1")
+            val (a1Code, a1Body) = httpGet("/api/songs?letter=A&page=1&limit=1")
+            assertEquals(200, a0Code)
+            assertEquals(200, a1Code)
+            val a0Arr = org.json.JSONArray(a0Body)
+            val a1Arr = org.json.JSONArray(a1Body)
+            assertEquals(1, a0Arr.length())
+            assertEquals(1, a1Arr.length())
+            val pagedATitles = setOf(a0Arr.getJSONObject(0).getString("title"), a1Arr.getJSONObject(0).getString("title"))
+            assertEquals(setOf("Always", "Anak"), pagedATitles)
+
+            // Non-letter '#' filter returns 214 (1006)
+            val (hashCode, hashBody) = httpGet("/api/songs?letter=%23")
+            assertEquals(200, hashCode)
+            val hashArr = org.json.JSONArray(hashBody)
+            assertEquals(1, hashArr.length())
+            assertEquals(1006, hashArr.getJSONObject(0).getInt("number"))
+
+            // 2. Persistent Library Metadata: Favorites, Play Count, Custom Metadata Override, Hidden Songs
+            val (favCode, favResp) = httpPost("/api/songs/favorite", """{"songNumber":1001}""")
+            assertEquals(200, favCode)
+            assertTrue(org.json.JSONObject(favResp).getBoolean("isFavorite"))
+
+            val (favListCode, favListBody) = httpGet("/api/songs?filter=FAVORITES")
+            assertEquals(200, favListCode)
+            val favArr = org.json.JSONArray(favListBody)
+            assertEquals(1, favArr.length())
+            assertEquals(1001, favArr.getJSONObject(0).getInt("number"))
+
+            val (metaCode, _) = httpPost(
+                "/api/songs/metadata",
+                """{"songNumber":1005,"title":"Always (Acoustic)","artist":"Bon Jovi Live"}"""
+            )
+            assertEquals(200, metaCode)
+
+            val (hideCode, _) = httpPost("/api/songs/hide", """{"songNumber":1002,"hidden":true}""")
+            assertEquals(200, hideCode)
+            assertTrue(repo1.searchSongs("Halik", limit = 50).isEmpty())
+
+            // Record plays on 1004 via playMidi (which also loads external .lrc!)
+            val song1004 = repo1.findSongByNumber(1004)!!
+            assertTrue(player.playMidi(midiBytes, song1004, singerName = "Host"))
+            assertEquals(1, repo1.getPlayCount(1004))
+
+            // Verify reload persistence via a brand-new MetadataStore + Repository backed by the same SQLite DB
+            val store2 = com.example.midikaraokeplayer.desktop.library.DesktopLibraryMetadataStore(dbFile)
+            val repo2 = DesktopBlobSongLibraryRepository(tempRoot, metadataStore = store2)
+            assertTrue(repo2.initialize())
+            assertTrue("Favorite must persist across reload", repo2.isFavorite(1001))
+            assertEquals("Play count must persist across reload", 1, repo2.getPlayCount(1004))
+            assertTrue("Hidden flag must persist across reload", repo2.isHidden(1002))
+            assertTrue("Hidden song must stay excluded after reload", repo2.searchSongs("Halik", limit = 50).isEmpty())
+            val reloaded1005 = repo2.findSongByNumber(1005)
+            assertEquals("Always (Acoustic)", reloaded1005?.title)
+            assertEquals("Bon Jovi Live", reloaded1005?.artist)
+
+            // 3. LrcParser, Companion .lrc Loading & LyricSentenceCaseFormatter
+            val parsedLrc = com.example.midikaraokeplayer.desktop.lyrics.LrcParser.parseString(
+                """
+                [ti:TEST SONG]
+                [ar:Test Artist]
+                [offset:500]
+                [00:05.50]I WILL ALWAYS LOVE YOU
+                [00:10.25]NEVER GONNA GIVE YOU UP
+                """.trimIndent()
+            )
+            assertEquals("TEST SONG", parsedLrc.title)
+            assertEquals("Test Artist", parsedLrc.artist)
+            assertEquals(2, parsedLrc.lines.size)
+            assertEquals(6000L, parsedLrc.lines[0].timestampMs) // 5500 + 500ms offset
+            assertEquals(10750L, parsedLrc.lines[1].timestampMs)
+
+            val loadedLrcFromLyricsFolder = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.loadLyricsForTrack(
+                midiBytes = midiBytes,
+                songItem = reloaded1005!!,
+                lyricsDirs = listOf(lyricsDir)
+            )
+            assertEquals(com.example.midikaraokeplayer.desktop.model.DesktopLyricsSource.EXTERNAL_LRC, loadedLrcFromLyricsFolder.source)
+            assertEquals("THIS ROMEO IS BLEEDING", loadedLrcFromLyricsFolder.lines.first().text)
+
+            val loadedLrc = player.playbackState.value.lyricsData
+            assertEquals(com.example.midikaraokeplayer.desktop.model.DesktopLyricsSource.EXTERNAL_LRC, loadedLrc.source)
+            assertEquals(4, loadedLrc.lines.size) // includes expanded multi-timestamp line [00:12.00], [00:22.00], [00:32.00]
+            assertEquals(2250L, loadedLrc.lines[0].timestampMs) // 2000 + 250ms offset
+            assertTrue("MIDI melody notes should still be preserved with external .lrc", loadedLrc.hasMelody)
+
+            val rawAllCaps = "I WILL ALWAYS LOVE YOU TONIGHT"
+            val formattedCaps = com.example.midikaraokeplayer.desktop.lyrics.LyricSentenceCaseFormatter.formatText(rawAllCaps)
+            assertEquals("I will always love you tonight", formattedCaps)
+            assertEquals(rawAllCaps.length, formattedCaps.length)
+
+            val (apiLyrCode, apiLyrBody) = httpGet("/api/lyrics")
+            assertEquals(200, apiLyrCode)
+            val apiLyrArr = org.json.JSONArray(apiLyrBody)
+            assertEquals("Is this the real life", apiLyrArr.getJSONObject(0).getString("text"))
+
+            // 4. Printable / Digital Songbook Exporter (/songbook & /api/songbook.html)
+            val (sbPageCode, sbPageHtml) = httpGet("/songbook")
+            assertEquals(200, sbPageCode)
+            assertTrue(sbPageHtml.contains("Bohemian Rhapsody"))
+            assertTrue(sbPageHtml.contains("Endless Love"))
+
+            val (sbCatCode, sbCatHtml) = httpGet("/api/songbook.html?group=category")
+            assertEquals(200, sbCatCode)
+            assertTrue(sbCatHtml.contains("OPM"))
+            assertTrue(sbCatHtml.contains("1001"))
+            assertTrue(sbCatHtml.contains("Anak"))
+
+            val exported = com.example.midikaraokeplayer.desktop.library.SongbookExporter.exportSongbook(
+                songs = repo2.getAllSongs(),
+                targetDir = exportDir,
+                groupBy = com.example.midikaraokeplayer.desktop.library.SongbookGrouping.ALPHABETICAL
+            ).getOrThrow()
+            assertTrue(exported.htmlFile.exists())
+            assertTrue(exported.textFile.exists())
+            assertTrue(exported.totalSongCount >= 5)
+
+            // 5. Custom Lyric Fonts (LyricFont/), Stage Settings Persistence, BGV Picker & Full Lyrics Preview Seek
+            val scannedFonts = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricFontManager.scanAvailableFonts(
+                listOf(lyricFontDir)
+            )
+            val customFontOption = scannedFonts.firstOrNull { it.filePath == customFontFile.absolutePath }
+            assertNotNull("Arcade_Stage_Bold.ttf should be discovered in LyricFont/", customFontOption)
+            assertTrue("Neon_Lyrics.otf should be discovered in LyricFont/", scannedFonts.any { it.filePath == customOtfFile.absolutePath })
+
+            val savedSettings = DesktopStageSettings(
+                lyricFontId = customFontOption!!.id,
+                lyricFontDisplayName = customFontOption.displayName,
+                customLyricFontPath = customFontOption.filePath ?: "",
+                selectedBgvName = "02_Ocean_Waves.mp4"
+            )
+            DesktopStageSettingsManager.saveSettings(savedSettings, settingsFile)
+            val reloadedSettings = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(customFontOption.id, reloadedSettings.lyricFontId)
+            assertEquals(customFontOption.filePath, reloadedSettings.customLyricFontPath)
+            assertEquals("02_Ocean_Waves.mp4", reloadedSettings.selectedBgvName)
+
+            val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo2, player, httpServer)
+            try {
+                stageWin.contentPane.setSize(1280, 720)
+                val bgvs = stageWin.refreshBgvVideos(autoLoad = false)
+                val oceanIdx = bgvs.indexOfFirst { it.name == "02_Ocean_Waves.mp4" }
+                assertTrue("01_Neon_Stage.mp4 must be listed in BGV picker", bgvs.any { it.name == "01_Neon_Stage.mp4" })
+                assertTrue("02_Ocean_Waves.mp4 must be listed in BGV picker", oceanIdx >= 0)
+                val selectedBgvName = stageWin.selectBgvVideo(oceanIdx)
+                assertEquals("02_Ocean_Waves", selectedBgvName)
+                assertEquals("02_Ocean_Waves.mp4", stageWin.stageSettings.selectedBgvName)
+
+                stageWin.selectLyricFont(customFontOption)
+                assertEquals(customFontOption.id, stageWin.stageSettings.lyricFontId)
+
+                // Open Full Lyrics Preview and click row index 1 ([00:05.25] "Is this just fantasy") to seek
+                stageWin.openLyricsPreviewModal()
+                assertTrue(stageWin.isLyricsPreviewModalOpen)
+                // Row 1 renders around y ~ 192 on 1280x720 canvas
+                stageWin.handleCanvasClick(640, 192)
+                assertTrue(
+                    "Clicking a line in Full Lyrics Preview must seek playback position (>= 5000ms), was ${player.playbackState.value.currentPositionMs}",
+                    player.playbackState.value.currentPositionMs >= 5000L
+                )
+                stageWin.closeLyricsPreviewModal()
+                assertFalse(stageWin.isLyricsPreviewModalOpen)
+            } finally {
+                stageWin.dispose()
+            }
+        } finally {
+            player.stop()
+            httpServer.stop()
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
 }
