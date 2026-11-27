@@ -41,7 +41,12 @@ object DesktopRustBridge {
 
         val candidatePaths = mutableListOf<File>()
 
-        // 1. Application installation / executable directory & bin subdirectories
+        // 1. Fresh development build path (prioritizing freshly compiled release DLL)
+        candidatePaths.add(File(workDir, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(workDir.parentFile ?: workDir, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(appRoot, "rust_core/target/release/$libName"))
+
+        // 2. Application installation / executable directory & bin subdirectories
         candidatePaths.add(File(workDir, libName))
         candidatePaths.add(File(workDir, "bin/$libName"))
         if (jarDir != null) {
@@ -53,11 +58,8 @@ object DesktopRustBridge {
         candidatePaths.add(File(appRoot, libName))
         candidatePaths.add(File(appRoot, "bin/$libName"))
         candidatePaths.add(File(appRoot, "lib/$libName"))
-
-        // 2. Development build path
-        candidatePaths.add(File(workDir, "rust_core/target/release/$libName"))
-        candidatePaths.add(File(workDir.parentFile ?: workDir, "rust_core/target/release/$libName"))
-        candidatePaths.add(File(appRoot, "rust_core/target/release/$libName"))
+        candidatePaths.add(File(workDir, "build/install/desktop/$libName"))
+        candidatePaths.add(File(workDir, "build/install/desktop/bin/$libName"))
         candidatePaths.add(File(workDir, "build/install/desktop/$libName"))
         candidatePaths.add(File(workDir, "build/install/desktop/bin/$libName"))
 
@@ -183,6 +185,8 @@ object DesktopRustBridge {
 
     @JvmStatic external fun nativeStopRustAudioStream(): Boolean
 
+    @JvmStatic external fun nativeRestartRustAudioStream(): Boolean
+
     @JvmStatic external fun nativeIsRustAudioStreamRunning(): Boolean
 
     @JvmStatic external fun nativeSetRustAudioVolume(volume: Float): Boolean
@@ -209,6 +213,42 @@ object DesktopRustBridge {
 
     @JvmStatic external fun nativeIsRustSequencerPlaying(): Boolean
 
+    @JvmStatic external fun nativeSetMasterMusicVolume(gain: Float): Boolean
+
+    @JvmStatic external fun nativeGetMasterMusicVolume(): Float
+
+    @JvmStatic external fun nativeSetGuideMelodyVolume(gain: Float): Boolean
+
+    @JvmStatic external fun nativeGetGuideMelodyVolume(): Float
+
+    @JvmStatic external fun nativeSetMusicReverb(amount: Float): Boolean
+
+    @JvmStatic external fun nativeGetMusicReverb(): Float
+
+    @JvmStatic external fun nativeSetBassBoostDb(db: Float): Boolean
+
+    @JvmStatic external fun nativeGetBassBoostDb(): Float
+
+    @JvmStatic external fun nativeSetVocalDuckingEnabled(enabled: Boolean): Boolean
+
+    @JvmStatic external fun nativeIsVocalDuckingEnabled(): Boolean
+
+    @JvmStatic external fun nativeUpdateMicActivityLevel(rms: Float): Boolean
+
+    @JvmStatic external fun nativeGetCurrentDuckingGain(): Float
+
+    @JvmStatic external fun nativeGetCurrentMelodyDuckingGain(): Float
+
+    @JvmStatic external fun nativeSetMaxPolyphony(voices: Int): Boolean
+
+    @JvmStatic external fun nativeGetMaxPolyphony(): Int
+
+    @JvmStatic external fun nativeGetSampleRate(): Int
+
+    @JvmStatic external fun nativeGetActiveSoundFontPath(): String
+
+    @JvmStatic external fun nativeTriggerAudioPanic(): Boolean
+
     fun initRustSynth(sampleRate: Int): Boolean {
         if (!isRustLoaded) return false
         return runCatching { nativeInitRustSynth(sampleRate) }.getOrDefault(false)
@@ -220,6 +260,11 @@ object DesktopRustBridge {
     }
 
     fun loadRustSoundFont(sf2Data: ByteArray): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeLoadRustSoundFontBytes(sf2Data) }.getOrDefault(false)
+    }
+
+    fun loadRustSoundFontBytes(sf2Data: ByteArray): Boolean {
         if (!isRustLoaded) return false
         return runCatching { nativeLoadRustSoundFontBytes(sf2Data) }.getOrDefault(false)
     }
@@ -252,6 +297,11 @@ object DesktopRustBridge {
     fun stopRustAudioStream(): Boolean {
         if (!isRustLoaded) return false
         return runCatching { nativeStopRustAudioStream() }.getOrDefault(false)
+    }
+
+    fun restartRustAudioStream(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeRestartRustAudioStream() }.getOrDefault(false)
     }
 
     fun isRustAudioStreamRunning(): Boolean {
@@ -317,6 +367,96 @@ object DesktopRustBridge {
     fun isRustSequencerPlaying(): Boolean {
         if (!isRustLoaded) return false
         return runCatching { nativeIsRustSequencerPlaying() }.getOrDefault(false)
+    }
+
+    fun setMasterMusicVolume(gain: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetMasterMusicVolume(gain) }.getOrDefault(false)
+    }
+
+    fun getMasterMusicVolume(): Float {
+        if (!isRustLoaded) return 1.0f
+        return runCatching { nativeGetMasterMusicVolume() }.getOrDefault(1.0f)
+    }
+
+    fun setGuideMelodyVolume(gain: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetGuideMelodyVolume(gain) }.getOrDefault(false)
+    }
+
+    fun getGuideMelodyVolume(): Float {
+        if (!isRustLoaded) return 1.0f
+        return runCatching { nativeGetGuideMelodyVolume() }.getOrDefault(1.0f)
+    }
+
+    fun setMusicReverb(amount: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetMusicReverb(amount) }.getOrDefault(false)
+    }
+
+    fun getMusicReverb(): Float {
+        if (!isRustLoaded) return 0.35f
+        return runCatching { nativeGetMusicReverb() }.getOrDefault(0.35f)
+    }
+
+    fun setBassBoostDb(db: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetBassBoostDb(db) }.getOrDefault(false)
+    }
+
+    fun getBassBoostDb(): Float {
+        if (!isRustLoaded) return 0.0f
+        return runCatching { nativeGetBassBoostDb() }.getOrDefault(0.0f)
+    }
+
+    fun setVocalDuckingEnabled(enabled: Boolean): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetVocalDuckingEnabled(enabled) }.getOrDefault(false)
+    }
+
+    fun isVocalDuckingEnabled(): Boolean {
+        if (!isRustLoaded) return true
+        return runCatching { nativeIsVocalDuckingEnabled() }.getOrDefault(true)
+    }
+
+    fun updateMicActivityLevel(rms: Float): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeUpdateMicActivityLevel(rms) }.getOrDefault(false)
+    }
+
+    fun getCurrentDuckingGain(): Float {
+        if (!isRustLoaded) return 1.0f
+        return runCatching { nativeGetCurrentDuckingGain() }.getOrDefault(1.0f)
+    }
+
+    fun getCurrentMelodyDuckingGain(): Float {
+        if (!isRustLoaded) return 1.0f
+        return runCatching { nativeGetCurrentMelodyDuckingGain() }.getOrDefault(1.0f)
+    }
+
+    fun setMaxPolyphony(voices: Int): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetMaxPolyphony(voices) }.getOrDefault(false)
+    }
+
+    fun getMaxPolyphony(): Int {
+        if (!isRustLoaded) return 64
+        return runCatching { nativeGetMaxPolyphony() }.getOrDefault(64)
+    }
+
+    fun getSampleRate(): Int {
+        if (!isRustLoaded) return 44100
+        return runCatching { nativeGetSampleRate() }.getOrDefault(44100)
+    }
+
+    fun getActiveSoundFontPath(): String {
+        if (!isRustLoaded) return ""
+        return runCatching { nativeGetActiveSoundFontPath() }.getOrDefault("")
+    }
+
+    fun triggerAudioPanic(): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeTriggerAudioPanic() }.getOrDefault(false)
     }
 }
 

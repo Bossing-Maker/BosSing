@@ -1,9 +1,36 @@
 package com.example.midikaraokeplayer.desktop.model
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.Color
 import java.io.File
 import java.nio.charset.StandardCharsets
+
+/**
+ * Broadcast-grade lyric style presets ported from :app KaraokeLyricLineView / Color.kt.
+ */
+enum class LyricStylePreset(
+    val displayName: String,
+    val activeHex: String,
+    val singingHex: String,
+    val unsungHex: String,
+    val outlineHex: String,
+    val glowHex: String
+) {
+    BOSSING_CLASSIC("BosSing Classic", "#0000FF", "#2979FF", "#FFFFFF", "#000000", "#2979FF"),
+    NEON_CYAN("Neon Cyan", "#00F5FF", "#80FFFF", "#FFFFFF", "#001824", "#00F5FF"),
+    GOLD_STAGE("Gold Stage", "#FFD700", "#FFF59D", "#FFFFFF", "#2A1600", "#FFD700"),
+    HIGH_CONTRAST("High Contrast", "#00FF88", "#FFFFFF", "#FFFFFF", "#000000", "#00FF88");
+
+    companion object {
+        fun fromName(raw: String?): LyricStylePreset {
+            val clean = raw?.trim() ?: ""
+            return entries.firstOrNull {
+                it.displayName.equals(clean, ignoreCase = true) || it.name.equals(clean, ignoreCase = true)
+            } ?: BOSSING_CLASSIC
+        }
+    }
+}
 
 /**
  * Persistent display, lyric, and stage settings for BosSingKaraokePC.
@@ -21,12 +48,34 @@ data class DesktopStageSettings(
     val settingsCategoryTab: Int = 0, // 0: DISPLAY & VIDEO, 1: AUDIO & VOCALS, 2: PARTY & SYSTEM
     val melodyGuideMode: String = "AUTO", // OFF, SOFT, FULL, AUTO
     val softGuideVolume: Float = 0.35f, // 0.15, 0.25, 0.35, 0.50, 0.65
-    val masterVolume: Float = 0.80f, // 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00
-    val midiReverbLevel: Float = 0.35f, // 0.0, 0.15, 0.35, 0.55, 0.75
+    val guideMelodyVolume: Float = 1.0f, // 0.0..1.0
+    val masterVolume: Float = 0.80f, // 0.0..1.5
+    val midiReverbLevel: Float = 0.35f, // 0.0..1.0
+    val bassBoostDb: Float = 0.0f, // 0.0..12.0 dB
     val isVocalDuckingEnabled: Boolean = true,
     val synthEngine: String = "BASSMIDI HD",
-    val customSoundFontPath: String = ""
+    val customSoundFontPath: String = "",
+    val selectedSoundFontPath: String = "",
+    val maxPolyphony: Int = 64,
+    val importedSoundFontPaths: List<String> = emptyList(),
+    val lyricStylePreset: String = LyricStylePreset.BOSSING_CLASSIC.displayName,
+    val lyricOutlineGlowIntensity: Float = 1.0f, // 0.0..2.0
+    val isCountdownEnabled: Boolean = true,
+    val isDuetBattleEnabled: Boolean = false,
+    val duetPlayer1Name: String = "Player 1",
+    val duetPlayer2Name: String = "Player 2",
+    val isBgvEnabled: Boolean = true,
+    val isLyricScrimEnabled: Boolean = false,
+    val isRemoteServerEnabled: Boolean = true,
+    val remoteAdminPassword: String = "BosSingAdmin",
+    val isMicEnabled: Boolean = true
 ) {
+    val effectiveSoundFontPath: String
+        get() = selectedSoundFontPath.ifBlank { customSoundFontPath }
+
+    val resolvedStylePreset: LyricStylePreset
+        get() = LyricStylePreset.fromName(lyricStylePreset)
+
     val highlightColor: Color
         get() = try {
             val c = lyricHighlightColorHex.removePrefix("#")
@@ -130,17 +179,50 @@ object DesktopStageSettingsManager {
             val rawSoftVol = json.optDouble("softGuideVolume", 0.35).toFloat()
             val sanitizedSoftVol = if (rawSoftVol.isNaN()) 0.35f else rawSoftVol.coerceIn(0.0f, 1.0f)
 
+            val rawGuideVol = json.optDouble("guideMelodyVolume", 1.0).toFloat()
+            val sanitizedGuideVol = if (rawGuideVol.isNaN()) 1.0f else rawGuideVol.coerceIn(0.0f, 1.0f)
+
             val rawMasterVol = json.optDouble("masterVolume", 0.80).toFloat()
             val sanitizedMasterVol = if (rawMasterVol.isNaN()) 0.80f else rawMasterVol.coerceIn(0.0f, 1.5f)
 
             val rawReverb = json.optDouble("midiReverbLevel", 0.35).toFloat()
             val sanitizedReverb = if (rawReverb.isNaN()) 0.35f else rawReverb.coerceIn(0.0f, 1.0f)
 
+            val rawBassBoost = json.optDouble("bassBoostDb", 0.0).toFloat()
+            val sanitizedBassBoost = if (rawBassBoost.isNaN()) 0.0f else rawBassBoost.coerceIn(0.0f, 12.0f)
+
             val rawDimmer = json.optDouble("bgvDimmerLevel", 0.40).toFloat()
             val sanitizedDimmer = if (rawDimmer.isNaN()) 0.40f else rawDimmer.coerceIn(0.0f, 1.0f)
 
             val rawScale = json.optDouble("lyricFontScale", 1.0).toFloat()
             val sanitizedScale = if (rawScale.isNaN()) 1.0f else rawScale.coerceIn(0.5f, 3.0f)
+
+            val rawGlow = json.optDouble("lyricOutlineGlowIntensity", 1.0).toFloat()
+            val sanitizedGlow = if (rawGlow.isNaN()) 1.0f else rawGlow.coerceIn(0.0f, 2.0f)
+
+            val rawPreset = json.optString("lyricStylePreset", LyricStylePreset.BOSSING_CLASSIC.displayName)
+            val sanitizedPreset = LyricStylePreset.fromName(rawPreset).displayName
+
+            val p1Name = json.optString("duetPlayer1Name", "Player 1").trim().ifBlank { "Player 1" }
+            val p2Name = json.optString("duetPlayer2Name", "Player 2").trim().ifBlank { "Player 2" }
+            val adminPass = json.optString("remoteAdminPassword", "BosSingAdmin").trim().ifBlank { "BosSingAdmin" }
+
+            val rawCustomSf = json.optString("customSoundFontPath", "")
+            val rawSelectedSf = json.optString("selectedSoundFontPath", rawCustomSf)
+            val resolvedSelectedSf = rawSelectedSf.ifBlank { rawCustomSf }
+            val resolvedCustomSf = rawCustomSf.ifBlank { resolvedSelectedSf }
+
+            val rawPoly = json.optInt("maxPolyphony", 64).coerceIn(16, 512)
+            val importedArr = json.optJSONArray("importedSoundFontPaths")
+            val importedList = mutableListOf<String>()
+            if (importedArr != null) {
+                for (i in 0 until importedArr.length()) {
+                    val p = importedArr.optString(i, "").trim()
+                    if (p.isNotEmpty() && p !in importedList) {
+                        importedList.add(p)
+                    }
+                }
+            }
 
             DesktopStageSettings(
                 lyricHighlightColorHex = json.optString("lyricHighlightColorHex", "#FFD700"),
@@ -154,11 +236,27 @@ object DesktopStageSettingsManager {
                 settingsCategoryTab = json.optInt("settingsCategoryTab", 0).coerceIn(0, 2),
                 melodyGuideMode = sanitizedGuideMode,
                 softGuideVolume = sanitizedSoftVol,
+                guideMelodyVolume = sanitizedGuideVol,
                 masterVolume = sanitizedMasterVol,
                 midiReverbLevel = sanitizedReverb,
+                bassBoostDb = sanitizedBassBoost,
                 isVocalDuckingEnabled = json.optBoolean("isVocalDuckingEnabled", true),
                 synthEngine = json.optString("synthEngine", "BASSMIDI HD"),
-                customSoundFontPath = json.optString("customSoundFontPath", "")
+                customSoundFontPath = resolvedCustomSf,
+                selectedSoundFontPath = resolvedSelectedSf,
+                maxPolyphony = rawPoly,
+                importedSoundFontPaths = importedList,
+                lyricStylePreset = sanitizedPreset,
+                lyricOutlineGlowIntensity = sanitizedGlow,
+                isCountdownEnabled = json.optBoolean("isCountdownEnabled", true),
+                isDuetBattleEnabled = json.optBoolean("isDuetBattleEnabled", false),
+                duetPlayer1Name = p1Name,
+                duetPlayer2Name = p2Name,
+                isBgvEnabled = json.optBoolean("isBgvEnabled", true),
+                isLyricScrimEnabled = json.optBoolean("isLyricScrimEnabled", false),
+                isRemoteServerEnabled = json.optBoolean("isRemoteServerEnabled", true),
+                remoteAdminPassword = adminPass,
+                isMicEnabled = json.optBoolean("isMicEnabled", true)
             )
         } catch (_: Exception) {
             DesktopStageSettings()
@@ -168,6 +266,9 @@ object DesktopStageSettingsManager {
     fun saveSettings(settings: DesktopStageSettings, targetFile: File? = null) {
         try {
             val file = targetFile ?: resolveSettingsFile()
+            file.parentFile?.mkdirs()
+            val syncedSelected = settings.selectedSoundFontPath.ifBlank { settings.customSoundFontPath }
+            val syncedCustom = settings.customSoundFontPath.ifBlank { syncedSelected }
             val json = JSONObject().apply {
                 put("lyricHighlightColorHex", settings.lyricHighlightColorHex)
                 put("lyricOutlineThickness", settings.lyricOutlineThickness)
@@ -180,11 +281,27 @@ object DesktopStageSettingsManager {
                 put("settingsCategoryTab", settings.settingsCategoryTab)
                 put("melodyGuideMode", settings.melodyGuideMode)
                 put("softGuideVolume", settings.softGuideVolume)
+                put("guideMelodyVolume", settings.guideMelodyVolume)
                 put("masterVolume", settings.masterVolume)
                 put("midiReverbLevel", settings.midiReverbLevel)
+                put("bassBoostDb", settings.bassBoostDb)
                 put("isVocalDuckingEnabled", settings.isVocalDuckingEnabled)
                 put("synthEngine", settings.synthEngine)
-                put("customSoundFontPath", settings.customSoundFontPath)
+                put("customSoundFontPath", syncedCustom)
+                put("selectedSoundFontPath", syncedSelected)
+                put("maxPolyphony", settings.maxPolyphony.coerceIn(16, 512))
+                put("importedSoundFontPaths", JSONArray(settings.importedSoundFontPaths.distinct()))
+                put("lyricStylePreset", LyricStylePreset.fromName(settings.lyricStylePreset).displayName)
+                put("lyricOutlineGlowIntensity", settings.lyricOutlineGlowIntensity.coerceIn(0.0f, 2.0f))
+                put("isCountdownEnabled", settings.isCountdownEnabled)
+                put("isDuetBattleEnabled", settings.isDuetBattleEnabled)
+                put("duetPlayer1Name", settings.duetPlayer1Name.trim().ifBlank { "Player 1" })
+                put("duetPlayer2Name", settings.duetPlayer2Name.trim().ifBlank { "Player 2" })
+                put("isBgvEnabled", settings.isBgvEnabled)
+                put("isLyricScrimEnabled", settings.isLyricScrimEnabled)
+                put("isRemoteServerEnabled", settings.isRemoteServerEnabled)
+                put("remoteAdminPassword", settings.remoteAdminPassword.trim().ifBlank { "BosSingAdmin" })
+                put("isMicEnabled", settings.isMicEnabled)
             }
             file.writeText(json.toString(2), StandardCharsets.UTF_8)
         } catch (_: Exception) {}

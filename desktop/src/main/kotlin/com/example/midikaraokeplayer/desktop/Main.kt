@@ -121,8 +121,9 @@ fun main(args: Array<String>) {
     val midiPlayer = DesktopMidiPlayer()
     val sf = repository.findSoundFontFile()
     if (sf != null) {
-        val ok = midiPlayer.loadSoundFont(sf)
-        if (ok) println("🎹 SoundFont bank loaded: ${sf.name} (${sf.length() / 1024 / 1024} MB)")
+        midiPlayer.loadSoundFontAsync(sf) { ok ->
+            if (ok) println("🎹 SoundFont bank loaded: ${sf.name} (${sf.length() / 1024 / 1024} MB)")
+        }
     }
 
     val server = DesktopKaraokeHttpServer(port = 8080, repository = repository, midiPlayer = midiPlayer)

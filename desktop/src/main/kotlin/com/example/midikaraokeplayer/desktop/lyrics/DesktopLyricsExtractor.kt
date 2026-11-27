@@ -421,15 +421,11 @@ object DesktopLyricsExtractor {
                     finalizedSyllables.add(syl.copy(durationMs = dur))
                 }
 
-                val lastSylEnd = finalizedSyllables.lastOrNull()?.let { it.startMs + it.durationMs } ?: (lineStartMs + 2000L)
-                val lineDuration = (lastSylEnd - lineStartMs).coerceAtLeast(1000L)
-
-                lines.add(
-                    DesktopLyricLine(
-                        timestampMs = lineStartMs,
-                        text = lineText,
-                        durationMs = lineDuration,
-                        syllables = finalizedSyllables
+                lines.addAll(
+                    splitPhraseIntoBalancedLines(
+                        phraseStartMs = lineStartMs,
+                        finalizedSyllables = finalizedSyllables,
+                        maxWordsPerLine = DesktopLyricLine.TARGET_MAX_WORDS_PER_LINE
                     )
                 )
             }
@@ -482,6 +478,182 @@ object DesktopLyricsExtractor {
 
         flushLine()
         return lines
+    }
+
+    /**
+     * Splits a single natural MIDI phrase into balanced lyric lines targeting 4-5 words max per line,
+     * never splitting a word across syllables and preserving exact per-syllable timestamps.
+     */
+    internal fun splitPhraseIntoBalancedLines(
+        phraseStartMs: Long,
+        finalizedSyllables: List<DesktopLyricSyllable>,
+        maxWordsPerLine: Int = DesktopLyricLine.TARGET_MAX_WORDS_PER_LINE
+    ): List<DesktopLyricLine> {
+        if (finalizedSyllables.isEmpty()) return emptyList()
+
+        // Expand any single token that itself contains multiple space-separated words
+        val expandedSyllables = mutableListOf<DesktopLyricSyllable>()
+        for (syl in finalizedSyllables) {
+            val trimmed = syl.text.trim()
+            if (trimmed.isNotEmpty() && trimmed.any { it.isWhitespace() }) {
+                val leadingWs = syl.text.takeWhile { it.isWhitespace() }
+                val trailingWs = syl.text.takeLastWhile { it.isWhitespace() }
+                val parts = mutableListOf<String>()
+                var idx = 0
+                val raw = trimmed
+                while (idx < raw.length) {
+                    var end = idx
+                    while (end < raw.length && !raw[end].isWhitespace()) end++
+                    while (end < raw.length && raw[end].isWhitespace()) end++
+                    parts.add(raw.substring(idx, end))
+                    idx = end
+                }
+                if (parts.size <= 1) {
+                    expandedSyllables.add(syl)
+                } else {
+                    val totalChars = parts.sumOf { it.length }.coerceAtLeast(1)
+                    var elapsedMs = 0L
+                    for (pIdx in parts.indices) {
+                        val partText = buildString {
+                            if (pIdx == 0) append(leadingWs)
+                            append(parts[pIdx])
+                            if (pIdx == parts.lastIndex) append(trailingWs)
+                        }
+                        val partStart = syl.startMs + elapsedMs
+                        val partDur = if (pIdx == parts.lastIndex) {
+                            (syl.durationMs - elapsedMs).coerceAtLeast(1L)
+                        } else {
+                            ((syl.durationMs * parts[pIdx].length) / totalChars).coerceAtLeast(1L)
+                        }
+                        expandedSyllables.add(
+                            DesktopLyricSyllable(
+                                text = partText,
+                                startMs = partStart,
+                                durationMs = partDur
+                            )
+                        )
+                        elapsedMs += partDur
+                    }
+                }
+            } else {
+                expandedSyllables.add(syl)
+            }
+        }
+
+        // Group syllables into indivisible word units so a word is never split across lines
+        val wordUnits = mutableListOf<List<DesktopLyricSyllable>>()
+        var currentWord = mutableListOf<DesktopLyricSyllable>()
+
+        for (syl in expandedSyllables) {
+            if (syl.text.isBlank()) {
+                if (currentWord.isNotEmpty()) {
+                    currentWord.add(syl)
+                    wordUnits.add(currentWord)
+                    currentWord = mutableListOf()
+                }
+                continue
+            }
+            if (syl.text.first().isWhitespace() && currentWord.isNotEmpty()) {
+                wordUnits.add(currentWord)
+                currentWord = mutableListOf()
+            }
+            currentWord.add(syl)
+            if (syl.text.last().isWhitespace()) {
+                wordUnits.add(currentWord)
+                currentWord = mutableListOf()
+            }
+        }
+        if (currentWord.isNotEmpty()) {
+            wordUnits.add(currentWord)
+        }
+
+        if (wordUnits.isEmpty()) return emptyList()
+
+        val totalWords = wordUnits.size
+        if (totalWords <= maxWordsPerLine) {
+            val cleaned = trimChunkBoundaries(expandedSyllables)
+            if (cleaned.isEmpty()) return emptyList()
+            val text = cleaned.joinToString("") { it.text }
+            val startMs = minOf(phraseStartMs, cleaned.first().startMs)
+            val lastEnd = cleaned.last().let { it.startMs + it.durationMs }
+            val duration = (lastEnd - startMs).coerceAtLeast(1000L)
+            return listOf(
+                DesktopLyricLine(
+                    timestampMs = startMs,
+                    text = text,
+                    durationMs = duration,
+                    syllables = cleaned
+                )
+            )
+        }
+
+        // Balanced chunking: ceil(N / 5.0) chunks produces 4-5 words per line for N >= 8 (and balanced 3-4 for 6-7)
+        val numChunks = kotlin.math.ceil(totalWords / maxWordsPerLine.toDouble()).toInt().coerceAtLeast(2)
+        val baseSize = totalWords / numChunks
+        val remainder = totalWords % numChunks
+
+        val result = mutableListOf<DesktopLyricLine>()
+        var wordCursor = 0
+        for (c in 0 until numChunks) {
+            val count = baseSize + if (c < remainder) 1 else 0
+            if (count <= 0 || wordCursor >= totalWords) break
+            val chunkWords = wordUnits.subList(wordCursor, (wordCursor + count).coerceAtMost(totalWords))
+            wordCursor += count
+
+            val rawChunkSyls = chunkWords.flatten()
+            val cleanedSyls = trimChunkBoundaries(rawChunkSyls)
+            if (cleanedSyls.isEmpty()) continue
+
+            val chunkText = cleanedSyls.joinToString("") { it.text }
+            val chunkStartMs = cleanedSyls.first().startMs
+            val chunkEndMs = cleanedSyls.last().let { it.startMs + it.durationMs }
+            val isLastChunk = (c == numChunks - 1)
+            val minDuration = if (isLastChunk) 400L else 150L
+            val chunkDuration = (chunkEndMs - chunkStartMs).coerceAtLeast(minDuration)
+
+            result.add(
+                DesktopLyricLine(
+                    timestampMs = chunkStartMs,
+                    text = chunkText,
+                    durationMs = chunkDuration,
+                    syllables = cleanedSyls
+                )
+            )
+        }
+
+        return result
+    }
+
+    private fun trimChunkBoundaries(syllables: List<DesktopLyricSyllable>): List<DesktopLyricSyllable> {
+        if (syllables.isEmpty()) return emptyList()
+        val mutable = syllables.toMutableList()
+
+        // Trim leading whitespace on first non-blank syllable
+        while (mutable.isNotEmpty() && mutable.first().text.isBlank()) {
+            mutable.removeAt(0)
+        }
+        if (mutable.isEmpty()) return emptyList()
+        val first = mutable[0]
+        val trimmedStart = first.text.trimStart()
+        if (trimmedStart != first.text) {
+            mutable[0] = first.copy(text = trimmedStart)
+        }
+
+        // Trim trailing whitespace on last non-blank syllable while preserving its duration
+        while (mutable.size > 1 && mutable.last().text.isBlank()) {
+            val removed = mutable.removeAt(mutable.lastIndex)
+            val prev = mutable[mutable.lastIndex]
+            val mergedEnd = maxOf(prev.startMs + prev.durationMs, removed.startMs + removed.durationMs)
+            mutable[mutable.lastIndex] = prev.copy(durationMs = (mergedEnd - prev.startMs).coerceAtLeast(prev.durationMs))
+        }
+        val lastIdx = mutable.lastIndex
+        val last = mutable[lastIdx]
+        val trimmedEnd = last.text.trimEnd()
+        if (trimmedEnd != last.text) {
+            mutable[lastIdx] = last.copy(text = trimmedEnd)
+        }
+
+        return mutable.filter { it.text.isNotEmpty() }
     }
 
     private fun tickToMs(tick: Long, timeDivision: Int, tempoChanges: List<TempoChange>): Long {

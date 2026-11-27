@@ -1,4 +1,5 @@
 pub mod audio_out;
+pub mod dsp;
 pub mod midi;
 pub mod pitch;
 pub mod search;
@@ -1048,6 +1049,15 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeRestartRustAudioStream(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    let ok = audio_out::restart_audio_stream();
+    if ok { 1 } else { 0 }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeIsRustAudioStreamRunning(
     _env: JNIEnv,
     _class: JClass,
@@ -1293,6 +1303,14 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeIsRus
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeRestartRustAudioStream(
+    env: JNIEnv,
+    class: JClass,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeRestartRustAudioStream(env, class)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetRustAudioVolume(
     env: JNIEnv,
     class: JClass,
@@ -1440,6 +1458,165 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
     midi_bytes: JByteArray,
 ) -> jstring {
     Java_com_example_midikaraokeplayer_RustBridge_extractLyricsRaw(env, class, midi_bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMasterMusicVolume(
+    _env: JNIEnv,
+    _class: JClass,
+    gain: jfloat,
+) -> jboolean {
+    if dsp::set_master_music_volume(gain) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetMasterMusicVolume(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_master_music_volume()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetGuideMelodyVolume(
+    _env: JNIEnv,
+    _class: JClass,
+    gain: jfloat,
+) -> jboolean {
+    let ok = dsp::set_guide_melody_volume(gain);
+    sequencer::sync_global_melody_gain();
+    if ok { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetGuideMelodyVolume(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_guide_melody_volume()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMusicReverb(
+    _env: JNIEnv,
+    _class: JClass,
+    amount: jfloat,
+) -> jboolean {
+    if dsp::set_music_reverb(amount) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetMusicReverb(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_music_reverb()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetBassBoostDb(
+    _env: JNIEnv,
+    _class: JClass,
+    db: jfloat,
+) -> jboolean {
+    if dsp::set_bass_boost_db(db) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetBassBoostDb(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_bass_boost_db()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetVocalDuckingEnabled(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) -> jboolean {
+    let ok = dsp::set_vocal_ducking_enabled(enabled != 0);
+    sequencer::sync_global_melody_gain();
+    if ok { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeIsVocalDuckingEnabled(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if dsp::is_vocal_ducking_enabled() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeUpdateMicActivityLevel(
+    _env: JNIEnv,
+    _class: JClass,
+    rms: jfloat,
+) -> jboolean {
+    if dsp::update_mic_activity_level(rms) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetCurrentDuckingGain(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_current_duck_music_gain()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetCurrentMelodyDuckingGain(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jfloat {
+    dsp::get_current_duck_melody_gain()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMaxPolyphony(
+    _env: JNIEnv,
+    _class: JClass,
+    voices: jint,
+) -> jboolean {
+    if synth::set_global_max_polyphony(voices as i32) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetMaxPolyphony(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    synth::get_global_max_polyphony() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetSampleRate(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    synth::get_global_sample_rate() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetActiveSoundFontPath(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let sf_path = synth::get_global_soundfont_path();
+    match env.new_string(&sf_path) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeTriggerAudioPanic(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if synth::trigger_audio_panic_global() { 1 } else { 0 }
 }
 
 #[cfg(test)]

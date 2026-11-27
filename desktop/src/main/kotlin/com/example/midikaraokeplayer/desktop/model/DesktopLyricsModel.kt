@@ -7,7 +7,9 @@ data class DesktopLyricSyllable(
     val text: String,
     val startMs: Long,
     val durationMs: Long = 0L
-)
+) {
+    val endMs: Long get() = startMs + durationMs
+}
 
 /**
  * A single synchronized lyric line with timestamp in milliseconds, total duration,
@@ -19,34 +21,78 @@ data class DesktopLyricLine(
     val durationMs: Long = 0L,
     val syllables: List<DesktopLyricSyllable> = emptyList()
 ) {
-    val endTimestampMs: Long get() = timestampMs + durationMs
+    val endTimestampMs: Long
+        get() = if (durationMs > 0L) {
+            timestampMs + durationMs
+        } else if (syllables.isNotEmpty()) {
+            resolveSyllableEndMs(syllables.lastIndex).coerceAtLeast(timestampMs)
+        } else {
+            timestampMs + DEFAULT_FALLBACK_LINE_DURATION_MS
+        }
+
+    fun resolveSyllableEndMs(index: Int): Long {
+        val syl = syllables.getOrNull(index) ?: return timestampMs
+        if (syl.durationMs > 0L) {
+            return syl.startMs + syl.durationMs
+        }
+        val nextSyl = syllables.getOrNull(index + 1)
+        if (nextSyl != null && nextSyl.startMs > syl.startMs) {
+            return nextSyl.startMs
+        }
+        if (durationMs > 0L) {
+            val lineEnd = timestampMs + durationMs
+            if (lineEnd > syl.startMs) return lineEnd
+        }
+        return syl.startMs + DEFAULT_FALLBACK_SYLLABLE_DURATION_MS
+    }
+
+    fun getWordCount(): Int {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return 0
+        return trimmed.split(WHITESPACE_REGEX).size
+    }
 
     fun getSweepProgress(currentMs: Long): Float {
-        if (currentMs <= timestampMs) return 0f
-        if (currentMs >= endTimestampMs) return 1f
+        val effectiveStartMs = if (syllables.isNotEmpty()) {
+            minOf(timestampMs, syllables.first().startMs)
+        } else {
+            timestampMs
+        }
+        if (currentMs <= effectiveStartMs) return 0f
+        val effectiveEndMs = endTimestampMs
+        if (currentMs >= effectiveEndMs) return 1f
+
         if (syllables.isEmpty()) {
-            val total = durationMs.coerceAtLeast(1L)
+            val total = (effectiveEndMs - timestampMs).coerceAtLeast(1L)
             return ((currentMs - timestampMs).toFloat() / total).coerceIn(0f, 1f)
         }
 
-        val totalLength = text.length.coerceAtLeast(1)
+        val syllableCharSum = syllables.sumOf { it.text.length }
+        val totalLength = (if (syllableCharSum > 0) syllableCharSum else text.length).coerceAtLeast(1)
         var cumulativeLength = 0f
 
-        for (syl in syllables) {
-            val sylEnd = syl.startMs + syl.durationMs
+        for (i in syllables.indices) {
+            val syl = syllables[i]
+            val sylEnd = resolveSyllableEndMs(i)
+            val sylDur = (sylEnd - syl.startMs).coerceAtLeast(1L)
             val sylLen = syl.text.length.toFloat()
 
             if (currentMs < syl.startMs) {
                 return (cumulativeLength / totalLength).coerceIn(0f, 1f)
-            } else if (currentMs in syl.startMs..sylEnd) {
-                val frac = if (syl.durationMs > 0) {
-                    ((currentMs - syl.startMs).toFloat() / syl.durationMs).coerceIn(0f, 1f)
-                } else 1f
+            } else if (currentMs <= sylEnd) {
+                val frac = ((currentMs - syl.startMs).toFloat() / sylDur).coerceIn(0f, 1f)
                 return ((cumulativeLength + (sylLen * frac)) / totalLength).coerceIn(0f, 1f)
             }
             cumulativeLength += sylLen
         }
         return 1f
+    }
+
+    companion object {
+        const val DEFAULT_FALLBACK_SYLLABLE_DURATION_MS = 400L
+        const val DEFAULT_FALLBACK_LINE_DURATION_MS = 2000L
+        const val TARGET_MAX_WORDS_PER_LINE = 5
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }
 

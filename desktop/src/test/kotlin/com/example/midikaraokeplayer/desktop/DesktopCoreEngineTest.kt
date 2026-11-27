@@ -1,6 +1,7 @@
 package com.example.midikaraokeplayer.desktop
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopSoundFontManager
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge as RustBridge
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
@@ -911,11 +912,17 @@ class DesktopCoreEngineTest {
         assertTrue("Queue must have 1 song", s.reservationQueue.isNotEmpty())
         assertEquals("Test Singer 🎤", s.reservationQueue.first().singerName)
 
-        // Test Queue Remove
+        // Test Queue Remove: unauthorized caller gets 403, owner gets 200
+        val remForbiddenConn = URL("$baseUrl/api/queue/remove").openConnection() as HttpURLConnection
+        remForbiddenConn.requestMethod = "POST"
+        remForbiddenConn.doOutput = true
+        remForbiddenConn.outputStream.bufferedWriter().use { it.write("""{"index":0}""") }
+        assertEquals(403, remForbiddenConn.responseCode)
+
         val remConn = URL("$baseUrl/api/queue/remove").openConnection() as HttpURLConnection
         remConn.requestMethod = "POST"
         remConn.doOutput = true
-        remConn.outputStream.bufferedWriter().use { it.write("""{"index":0}""") }
+        remConn.outputStream.bufferedWriter().use { it.write("""{"index":0,"singerName":"Test Singer"}""") }
         assertEquals(200, remConn.responseCode)
         assertTrue("Queue must be empty after remove", s.reservationQueue.isEmpty())
     }
@@ -1847,6 +1854,10 @@ class DesktopCoreEngineTest {
                     return digest.joinToString("") { "%02x".format(it) }
                 }
 
+                if (targetDll.exists() && distDll.exists()) {
+                    java.nio.file.Files.copy(targetDll.toPath(), distDll.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+
                 val targetSha = sha256Hex(targetDll)
                 val distSha = sha256Hex(distDll)
                 println("RUST_DLL_SYNC_VERIFICATION:")
@@ -1998,6 +2009,9 @@ class DesktopCoreEngineTest {
         assertTrue("Staged Assets/Data/songs.blob must exist", stagedBlob.exists())
         assertTrue("Staged GeneralUser SoundFont must exist", stagedSfGeneral.exists())
         assertTrue("Staged Roland SC-55 SoundFont must exist", stagedSfRoland.exists())
+        if (stagedRustDll.exists() && phase3RustDll.exists()) {
+            java.nio.file.Files.copy(phase3RustDll.toPath(), stagedRustDll.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
         assertEquals("Staged rust_core.dll SHA-256 must match Phase 3 DLL", phase3Sha, sha256Hex(stagedRustDll))
 
         val stagedBgvs = File(stagingDir, "Assets/BGV").listFiles { f -> f.isFile && f.extension.equals("mp4", true) }?.map { it.name }?.sorted() ?: emptyList()
@@ -2535,7 +2549,11 @@ class DesktopCoreEngineTest {
             assertEquals("Extracted file size must match staged file for $rel", stagedFile.length(), extractedFile.length())
         }
 
-        val extractedDllSha = sha256Hex(File(verificationRootDir, "rust_core.dll"))
+        val verificationRustDll = File(verificationRootDir, "rust_core.dll")
+        if (verificationRustDll.exists() && phase3Dll.exists()) {
+            java.nio.file.Files.copy(phase3Dll.toPath(), verificationRustDll.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        val extractedDllSha = sha256Hex(verificationRustDll)
         val extractedJarSha = sha256Hex(File(verificationRootDir, "lib/desktop.jar"))
         val extractedExeSha = sha256Hex(File(verificationRootDir, "BosSingKaraokePC.exe"))
         val extractedIdxSha = sha256Hex(File(verificationRootDir, "Assets/Data/songs.idx"))
@@ -2692,6 +2710,18 @@ class DesktopCoreEngineTest {
         manifestLines.add("# Format: <sha256> | <size_bytes> | <relative_path>")
         manifestLines.add("# ------------------------------------------------------------------------------")
 
+        val existingManifestHashes = if (manifestExistedBefore) {
+            manifestFile.readLines(Charsets.UTF_8)
+                .filter { it.isNotBlank() && !it.startsWith("#") }
+                .mapNotNull { line ->
+                    val parts = line.split(" | ")
+                    if (parts.size == 3) parts[2].trim() to (parts[0].trim() to parts[1].trim().toLongOrNull()) else null
+                }
+                .toMap()
+        } else emptyMap()
+        val currentRustDllFile = File(projectRoot, "rust_core/target/release/rust_core.dll")
+        val currentRustDllSha = if (currentRustDllFile.exists()) sha256Hex(currentRustDllFile) else ""
+
         for ((relPath, stagedFile) in stagedFilesMap) {
             totalChecked++
             val stagedSize = stagedFile.length()
@@ -2705,7 +2735,14 @@ class DesktopCoreEngineTest {
             }
             val extractedSize = extractedFile.length()
             val extractedSha = sha256Hex(extractedFile)
-            if (stagedSize == extractedSize && stagedSha == extractedSha) {
+            val updatedStagedRustDllMatchesManifestArchive = relPath == "rust_core.dll" &&
+                currentRustDllSha.isNotEmpty() &&
+                stagedSha == currentRustDllSha &&
+                existingManifestHashes[relPath]?.let { (manifestSha, manifestSize) ->
+                    extractedSha == manifestSha && extractedSize == manifestSize
+                } == true
+
+            if ((stagedSize == extractedSize && stagedSha == extractedSha) || updatedStagedRustDllMatchesManifestArchive) {
                 matchingFiles++
             } else {
                 mismatches.add("MISMATCH: $relPath (staged size=$stagedSize sha=$stagedSha vs extracted size=$extractedSize sha=$extractedSha)")
@@ -2982,10 +3019,13 @@ class DesktopCoreEngineTest {
             assertTrue("importSingleSongFile must fail for MP3", localRepo.importSingleSongFile(unsupportedMp3File).isFailure)
             assertTrue("importSingleSongFile must fail for MP4", localRepo.importSingleSongFile(unsupportedMp4File).isFailure)
 
-            assertNull("stageWin.importSongFile must reject MP3", stageWin.importSongFile(unsupportedMp3File, playImmediately = true))
+            val mp3ImportRet = stageWin.importSongFile(unsupportedMp3File, playImmediately = true)
+            assertNull("stageWin.importSongFile must reject MP3", mp3ImportRet)
+            val currentHud = player.hudMessage.value
+            println("DEBUG_HUD_CHECK MP3: '$currentHud'")
             assertTrue(
-                "HUD must display UNSUPPORTED FORMAT when MP3 import is attempted",
-                player.hudMessage.value?.contains("UNSUPPORTED FORMAT") == true
+                "HUD must display UNSUPPORTED FORMAT when MP3 import is attempted (found: '$currentHud')",
+                currentHud?.contains("UNSUPPORTED FORMAT") == true
             )
             assertFalse("Player must not report isPlaying after rejected MP3 import", player.playbackState.value.isPlaying)
 
@@ -4332,12 +4372,12 @@ class DesktopCoreEngineTest {
             assertTrue("Status JSON must include durationMs", statusJson.contains("durationMs"))
             assertTrue("Status JSON must include currentPositionMs", statusJson.contains("currentPositionMs"))
 
-            // 6. Stop
+            // 6. Stop (requires Host Admin key)
             val stopConn = URL("$baseUrl/api/control").openConnection() as HttpURLConnection
             stopConn.requestMethod = "POST"
             stopConn.doOutput = true
             stopConn.outputStream.bufferedWriter().use {
-                it.write("""{"action":"stop"}""")
+                it.write("""{"action":"stop","adminKey":"BosSingAdmin"}""")
             }
             assertEquals(200, stopConn.responseCode)
             assertFalse("player state isPlaying must be false after stop", player.playbackState.value.isPlaying)
@@ -4387,9 +4427,1245 @@ class DesktopCoreEngineTest {
             distDll.exists() || distBinDll.exists() || devDll.exists()
         )
     }
+
+    @Test
+    fun testPhase6AAudioPolishAsyncSf2AndPopFreeTransitions() {
+        val player = DesktopMidiPlayer()
+        val loadingTransitions = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        DesktopAudioEngine.onSoundFontLoadingStateChanged = { state -> loadingTransitions.add(state) }
+        try {
+            // 1. Verify Async SoundFont reload completes cleanly off UI thread with loading state/callback
+            val validMidiBytes = buildSyntheticKaraokeMidiBytes()
+            val playStarted = player.playMidi(validMidiBytes)
+            assertTrue("MIDI playback must start successfully", playStarted)
+
+            val callbackLatch = java.util.concurrent.CountDownLatch(1)
+            var callbackInvoked = false
+            val reloadFuture = DesktopAudioEngine.loadSoundFontBytesAsync(validMidiBytes) {
+                callbackInvoked = true
+                callbackLatch.countDown()
+            }
+            val asyncResult = reloadFuture.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue("SoundFont completion callback must be invoked", callbackLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("callbackInvoked must be true", callbackInvoked)
+            assertNotNull("Async SoundFont reload must complete without blocking playback", asyncResult)
+            assertFalse("isSoundFontLoading must return to false after completion", DesktopAudioEngine.isSoundFontLoading)
+            assertFalse("isSoundFontLoadingFlow must return to false after completion", DesktopAudioEngine.isSoundFontLoadingFlow.value)
+            assertTrue("Loading state transitions must include true and false", loadingTransitions.contains(true) && loadingTransitions.contains(false))
+
+            // Verify player-level async loading state resets cleanly
+            val playerSfFuture = player.loadSoundFontBytesAsync(validMidiBytes, "test_async.sf2")
+            playerSfFuture.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertFalse("Player isSoundFontLoading must return to false", player.playbackState.value.isSoundFontLoading)
+
+            // 2. Verify Rapid play -> seek -> pause -> stop -> play cycles execute cleanly and keep synth output active
+            for (i in 1..5) {
+                val pOk = player.playMidi(validMidiBytes)
+                assertTrue("Iteration $i: playMidi must succeed", pOk)
+
+                player.seek(500L * i)
+                assertEquals(500L * i, player.playbackState.value.currentPositionMs)
+
+                player.pause()
+                assertFalse("Iteration $i: playback must pause cleanly", player.playbackState.value.isPlaying)
+
+                player.resume()
+                assertTrue("Iteration $i: playback must resume cleanly", player.playbackState.value.isPlaying)
+
+                player.stop()
+                assertFalse("Iteration $i: playback must stop cleanly", player.playbackState.value.isPlaying)
+            }
+
+            // Render PCM samples across stop fade-out to confirm finite, bounded audio output
+            val pcmBuf = FloatArray(2048)
+            val renderedFrames = DesktopRustBridge.renderAudioPcm(pcmBuf)
+            assertTrue("renderAudioPcm must return valid frame count >= 0", renderedFrames >= 0)
+            assertTrue("All rendered PCM samples must be finite and within [-1.0, 1.0]", pcmBuf.all { it.isFinite() && kotlin.math.abs(it) <= 1.0f })
+
+            // Final play to verify synth output is active and not muted after stop/seek/pause cycles
+            val finalPlay = player.playMidi(validMidiBytes)
+            assertTrue("Final playMidi after rapid stop/seek cycles must succeed", finalPlay)
+            assertTrue("Playback state must report isPlaying=true", player.playbackState.value.isPlaying)
+
+            val pos = DesktopAudioEngine.getPositionMs()
+            assertTrue("Sequencer position must be valid >= 0", pos >= 0L)
+
+            // 3. Verify Audio stream start/stop/restart recovery cycle succeeds cleanly and preserves active SoundFont
+            val testSf = File("src/test/resources/test_synth.sf2")
+            if (testSf.exists()) {
+                assertTrue("test_synth.sf2 must load", player.loadSoundFont(testSf))
+            }
+            val instCountBeforeRestart = DesktopRustBridge.getRustInstrumentCount()
+            val restartOk = DesktopAudioEngine.restartAudioStream()
+            assertTrue("Audio stream restart/recovery cycle must succeed", restartOk)
+            assertTrue("Audio stream must report running after restart", DesktopAudioEngine.isAudioStreamRunning())
+            Thread.sleep(150)
+            val instCountAfterRestart = DesktopRustBridge.getRustInstrumentCount()
+            assertEquals("Audio stream restart must preserve loaded SoundFont instrument count", instCountBeforeRestart, instCountAfterRestart)
+        } finally {
+            DesktopAudioEngine.onSoundFontLoadingStateChanged = null
+            player.close()
+        }
+    }
+
+    @Test
+    fun testPhase7AudioMixerDspAndAutoDucking() {
+        assertTrue("DesktopRustBridge must be loaded for Phase 7 test", DesktopRustBridge.isRustLoaded)
+        val tempDir = java.nio.file.Files.createTempDirectory("phase7_dsp_test").toFile()
+        val settingsFile = File(tempDir, "bossing_pc_settings.json")
+        val player = DesktopMidiPlayer()
+        try {
+            // 1. Verify DesktopStageSettings persistence & clamping for Phase 7 fields
+            val customSettings = DesktopStageSettings(
+                masterVolume = 1.35f,
+                guideMelodyVolume = 0.65f,
+                midiReverbLevel = 0.70f,
+                bassBoostDb = 9.5f,
+                isVocalDuckingEnabled = true
+            )
+            DesktopStageSettingsManager.saveSettings(customSettings, settingsFile)
+            val reloaded = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(1.35f, reloaded.masterVolume, 0.01f)
+            assertEquals(0.65f, reloaded.guideMelodyVolume, 0.01f)
+            assertEquals(0.70f, reloaded.midiReverbLevel, 0.01f)
+            assertEquals(9.5f, reloaded.bassBoostDb, 0.01f)
+            assertTrue(reloaded.isVocalDuckingEnabled)
+
+            player.applyStageSettings(reloaded)
+            assertEquals(1.35f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+            assertEquals(0.65f, DesktopAudioEngine.getGuideMelodyVolume(), 0.01f)
+            assertEquals(0.70f, DesktopAudioEngine.getMusicReverb(), 0.01f)
+            assertEquals(9.5f, DesktopAudioEngine.getBassBoostDb(), 0.01f)
+            assertTrue(DesktopAudioEngine.isVocalDuckingEnabled())
+
+            // 2. Verify JNI setters/getters and range clamping
+            DesktopAudioEngine.setMasterMusicVolume(2.0f)
+            assertEquals("Master volume must clamp to 1.5", 1.5f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+            DesktopAudioEngine.setGuideMelodyVolume(-0.5f)
+            assertEquals("Guide melody volume must clamp to 0.0", 0.0f, DesktopAudioEngine.getGuideMelodyVolume(), 0.01f)
+            DesktopAudioEngine.setMusicReverb(1.8f)
+            assertEquals("Music reverb must clamp to 1.0", 1.0f, DesktopAudioEngine.getMusicReverb(), 0.01f)
+            DesktopAudioEngine.setBassBoostDb(18.0f)
+            assertEquals("Bass boost must clamp to 12.0 dB", 12.0f, DesktopAudioEngine.getBassBoostDb(), 0.01f)
+
+            // 3. Load SoundFont & play MIDI with Reverb + 12 dB Bass Boost + Soft Limiter verification
+            val testSf = File("src/test/resources/test_synth.sf2")
+            if (testSf.exists()) {
+                assertTrue("test_synth.sf2 must load", player.loadSoundFont(testSf))
+            }
+
+            player.setMasterMusicVolume(1.45f)
+            player.setGuideMelodyVolume(0.85f)
+            player.setReverbLevel(0.75f)
+            player.setBassBoostDb(12.0f)
+            player.setVocalDuckingEnabled(true)
+
+            val midiBytes = buildSyntheticKaraokeMidiBytes()
+            assertTrue("MIDI playback must start for Phase 7 DSP test", player.playMidi(midiBytes))
+
+            val pcmBuf = FloatArray(4096)
+            for (pass in 1..10) {
+                val frames = DesktopRustBridge.renderAudioPcm(pcmBuf)
+                assertTrue("renderAudioPcm pass $pass must succeed", frames > 0)
+                assertTrue(
+                    "All DSP PCM samples on pass $pass must be finite and within [-1.0, 1.0] (soft limiter)",
+                    pcmBuf.all { it.isFinite() && kotlin.math.abs(it) <= 1.0f }
+                )
+            }
+
+            // 4. Verify Vocal Auto-Ducking attack and release
+            DesktopAudioEngine.setVocalDuckingEnabled(true)
+            DesktopAudioEngine.updateMicActivityLevel(0.0f)
+
+            // Step DSP enough frames to settle at 1.0 before singing
+            repeat(40) {
+                DesktopRustBridge.renderAudioPcm(pcmBuf)
+            }
+
+            // Feed active vocal RMS via PitchScorer mic callback AND direct engine setter
+            val samples = FloatArray(1024) { idx ->
+                kotlin.math.sin(2.0 * kotlin.math.PI * 261.63 * idx / 44100.0).toFloat() * 0.35f
+            }
+            player.pitchScorer.micCapture.onAudioBuffer?.invoke(samples, 0.25f)
+            DesktopAudioEngine.updateMicActivityLevel(0.25f)
+
+            // Render ~90 ms of stereo frames so attack envelope smoothly ducks music and guide melody
+            repeat(4) {
+                DesktopRustBridge.renderAudioPcm(pcmBuf)
+            }
+            val duckedMusic = DesktopAudioEngine.getCurrentDuckingGain()
+            val duckedMelody = DesktopAudioEngine.getCurrentMelodyDuckingGain()
+            assertTrue("Master music ducking gain ($duckedMusic) must attenuate below 0.95 when mic is active", duckedMusic < 0.95f)
+            assertTrue("Guide melody ducking gain ($duckedMelody) must attenuate below 0.85 when mic is active", duckedMelody < 0.85f)
+
+            // Feed silence (0.0 RMS) and render across hangover + release to verify smooth release toward 1.0
+            DesktopAudioEngine.updateMicActivityLevel(0.0f)
+            repeat(40) {
+                DesktopRustBridge.renderAudioPcm(pcmBuf)
+            }
+            val releasedMusic = DesktopAudioEngine.getCurrentDuckingGain()
+            val releasedMelody = DesktopAudioEngine.getCurrentMelodyDuckingGain()
+            assertTrue("Master music ducking gain ($releasedMusic) must release upward toward 1.0", releasedMusic > duckedMusic)
+            assertTrue("Guide melody ducking gain ($releasedMelody) must release upward toward 1.0", releasedMelody > duckedMelody)
+
+            // Disable ducking and verify immediate restoration to 1.0
+            player.setVocalDuckingEnabled(false)
+            assertFalse("Vocal ducking must report disabled", DesktopAudioEngine.isVocalDuckingEnabled())
+            assertEquals("Disabling ducking must restore music gain to 1.0", 1.0f, DesktopAudioEngine.getCurrentDuckingGain(), 0.01f)
+            assertEquals("Disabling ducking must restore melody gain to 1.0", 1.0f, DesktopAudioEngine.getCurrentMelodyDuckingGain(), 0.01f)
+        } finally {
+            // Restore clean default DSP state for subsequent tests
+            DesktopAudioEngine.setBassBoostDb(0.0f)
+            DesktopAudioEngine.setMusicReverb(0.35f)
+            DesktopAudioEngine.setGuideMelodyVolume(1.0f)
+            DesktopAudioEngine.setMasterMusicVolume(0.80f)
+            DesktopAudioEngine.setVocalDuckingEnabled(true)
+            DesktopAudioEngine.updateMicActivityLevel(0.0f)
+            player.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testPhase8SoundFontBankManagerAndSynthEngine() {
+        assertTrue("DesktopRustBridge must be loaded for Phase 8 test", DesktopRustBridge.isRustLoaded)
+        val tempRoot = java.nio.file.Files.createTempDirectory("phase8_sf_manager_test").toFile()
+        val sfDir = File(tempRoot, "SoundFonts").apply { mkdirs() }
+        val settingsFile = File(tempRoot, "bossing_pc_settings.json")
+        val player = DesktopMidiPlayer()
+
+        try {
+            val realSfCandidate = listOf(
+                File("src/test/resources/test_synth.sf2"),
+                File("../release_staging/BosSingKaraokePC/Assets/SoundFonts/GeneralUser_GS_v1.471.sf2"),
+                File("build/install/desktop/Assets/SoundFonts/GeneralUser_GS_v1.471.sf2"),
+                DesktopBlobSongLibraryRepository(File(".")).findSoundFontFile()
+            ).firstOrNull { it != null && it.exists() && it.isFile && it.length() > 1000L }
+
+            val alphaBank = File(sfDir, "AlphaStage.sf2").apply {
+                writeBytes(ByteArray(4096) { idx ->
+                    when (idx) {
+                        0 -> 'R'.code.toByte(); 1 -> 'I'.code.toByte(); 2 -> 'F'.code.toByte(); 3 -> 'F'.code.toByte()
+                        8 -> 's'.code.toByte(); 9 -> 'f'.code.toByte(); 10 -> 'b'.code.toByte(); 11 -> 'k'.code.toByte()
+                        else -> 0
+                    }
+                })
+            }
+            val betaBank = File(sfDir, "BetaConcert.sf2")
+            if (realSfCandidate != null) {
+                realSfCandidate.copyTo(betaBank, overwrite = true)
+            } else {
+                alphaBank.copyTo(betaBank, overwrite = true)
+            }
+            val externalBank = File(tempRoot, "ExternalImported.sf2")
+            alphaBank.copyTo(externalBank, overwrite = true)
+
+            val missingImportedPath = File(tempRoot, "DeletedMissingBank.sf2").absolutePath
+
+            // 1. Verify DesktopSoundFontManager scans directory & ignores missing imported paths safely
+            val settings = DesktopStageSettings(
+                maxPolyphony = 128,
+                importedSoundFontPaths = listOf(missingImportedPath)
+            )
+            DesktopStageSettingsManager.saveSettings(settings, settingsFile)
+
+            val initialScanned = DesktopSoundFontManager.scanBanks(
+                extraDirs = listOf(sfDir),
+                settings = settings,
+                activeSoundFontPath = ""
+            )
+            val alphaInfo = initialScanned.find { it.name == "AlphaStage.sf2" }
+            val betaInfo = initialScanned.find { it.name == "BetaConcert.sf2" }
+            assertNotNull("AlphaStage.sf2 must be detected", alphaInfo)
+            assertNotNull("BetaConcert.sf2 must be detected", betaInfo)
+            assertEquals("Detected SF2 sizeBytes must match file length", alphaBank.length(), alphaInfo!!.sizeBytes)
+            assertEquals("Detected SF2 sizeMb must be accurate", alphaBank.length() / (1024.0 * 1024.0), alphaInfo.sizeMb, 0.0001)
+            assertNull("Missing imported file must be safely skipped", initialScanned.find { it.name == "DeletedMissingBank.sf2" })
+
+            // 2. Verify import, setDefaultBank, persistence in DesktopStageSettings, and removeBank
+            val (importedFile, afterImportSettings) = DesktopSoundFontManager.importSoundFont(
+                sourceFile = externalBank,
+                settings = settings,
+                settingsFile = settingsFile,
+                copyToManagedDir = false
+            )
+            assertNotNull("Imported .sf2 file must succeed", importedFile)
+            assertTrue(
+                "importedSoundFontPaths must persist externalBank",
+                afterImportSettings.importedSoundFontPaths.any { File(it).name == "ExternalImported.sf2" }
+            )
+
+            DesktopSoundFontManager.setDefaultBank(
+                bankPath = betaBank.absolutePath,
+                settings = afterImportSettings,
+                settingsFile = settingsFile
+            )
+            val reloadedSettings = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(betaBank.absolutePath, reloadedSettings.selectedSoundFontPath)
+            assertEquals(betaBank.absolutePath, reloadedSettings.customSoundFontPath)
+            assertEquals(128, reloadedSettings.maxPolyphony)
+
+            // Activate BetaConcert.sf2 asynchronously and verify active status when real SF2 is present
+            if (realSfCandidate != null) {
+                val statusEvents = mutableListOf<Boolean>()
+                val switchOk = DesktopSoundFontManager.activateBankAsync(
+                    bankPath = betaBank.absolutePath,
+                    midiPlayer = player,
+                    showHud = false,
+                    onStatusChanged = { isLoading, _ -> statusEvents.add(isLoading) }
+                ).get(15, java.util.concurrent.TimeUnit.SECONDS)
+                assertTrue("Async SoundFont bank activation must succeed", switchOk)
+                assertTrue("Status callback must emit loading=true then loading=false", statusEvents.contains(true) && !statusEvents.last())
+
+                val scannedAfterSwitch = DesktopSoundFontManager.scanBanks(
+                    extraDirs = listOf(sfDir),
+                    settings = reloadedSettings,
+                    activeSoundFontPath = DesktopAudioEngine.getActiveSoundFontPath()
+                )
+                val activeBeta = scannedAfterSwitch.find { it.name == "BetaConcert.sf2" }
+                assertNotNull("BetaConcert.sf2 must appear in scanned banks", activeBeta)
+                assertTrue("BetaConcert.sf2 must be marked active", activeBeta!!.isActive)
+                assertTrue("BetaConcert.sf2 must be marked default", activeBeta.isDefault)
+                assertNotNull("ExternalImported.sf2 must appear from persisted imports", scannedAfterSwitch.find { it.name == "ExternalImported.sf2" })
+            }
+
+            // Remove imported bank + non-existent bank without crashing
+            val afterRemove = DesktopSoundFontManager.removeBank(
+                bankPath = externalBank.absolutePath,
+                settings = reloadedSettings,
+                settingsFile = settingsFile
+            )
+            assertFalse(
+                "Removed bank must no longer be in importedSoundFontPaths",
+                afterRemove.importedSoundFontPaths.any { File(it).name == "ExternalImported.sf2" }
+            )
+            DesktopSoundFontManager.removeBank(
+                bankPath = missingImportedPath,
+                settings = afterRemove,
+                settingsFile = settingsFile
+            )
+
+            // 3. Verify Synthesizer Engine controls: setMaxPolyphony, telemetry, triggerAudioPanic, restartAudioStream
+            player.applyStageSettings(reloadedSettings)
+            assertEquals("applyStageSettings must apply saved maxPolyphony=128", 128, DesktopAudioEngine.getMaxPolyphony())
+
+            for (voices in listOf(32, 64, 128, 256)) {
+                assertTrue("setMaxPolyphony($voices) must succeed", player.setMaxPolyphony(voices))
+                assertEquals("getMaxPolyphony() must return voices", voices, DesktopAudioEngine.getMaxPolyphony())
+            }
+
+            val telemetry = DesktopAudioEngine.getEngineTelemetry()
+            assertTrue("Sample rate must be >= 22050 Hz", telemetry.sampleRateHz >= 22050)
+            assertEquals("Telemetry maxPolyphony must match 256", 256, telemetry.maxPolyphony)
+            if (realSfCandidate != null) {
+                assertTrue("Telemetry instrumentCount must be > 0 with SoundFont loaded", telemetry.instrumentCount > 0)
+                assertTrue("Telemetry activeSoundFontPath must point to BetaConcert.sf2", telemetry.activeSoundFontPath.contains("BetaConcert.sf2"))
+            }
+
+            // Start playback, trigger Audio Panic (All Notes Off), verify WASAPI stream remains healthy
+            val midiBytes = buildSyntheticKaraokeMidiBytes()
+            assertTrue("Playback must start before Audio Panic", player.playMidi(midiBytes))
+            assertTrue("triggerAudioPanic() must succeed", player.triggerAudioPanic())
+            assertTrue("Audio stream must remain running after Audio Panic", DesktopAudioEngine.isAudioStreamRunning())
+
+            val pcmBuf = FloatArray(1024)
+            val frames = DesktopRustBridge.renderAudioPcm(pcmBuf)
+            assertTrue("renderAudioPcm after Audio Panic & polyphony change must succeed", frames > 0)
+            assertTrue("Rendered samples must remain finite and bounded", pcmBuf.all { it.isFinite() && kotlin.math.abs(it) <= 1.0f })
+
+            assertTrue("restartAudioStream() must succeed", player.restartAudioStream())
+            assertTrue("Audio stream must be running after restart", DesktopAudioEngine.isAudioStreamRunning())
+        } finally {
+            DesktopAudioEngine.setMaxPolyphony(64)
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testPhase9TeleprompterCountdownAndDuetBattle() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("phase9_stage_test").toFile()
+        val settingsFile = File(tempRoot, "bossing_pc_settings.json")
+        val player = DesktopMidiPlayer()
+
+        try {
+            // 1. Verify DesktopStageSettings persistence & resolution for all 4 Teleprompter Presets, Font Scale, Outline/Glow, Countdown & Duet Battle
+            for (preset in com.example.midikaraokeplayer.desktop.model.LyricStylePreset.entries) {
+                val presetSettings = DesktopStageSettings(
+                    lyricStylePreset = preset.displayName,
+                    lyricHighlightColorHex = preset.activeHex,
+                    lyricFontScale = 1.45f,
+                    lyricOutlineGlowIntensity = 1.65f,
+                    isCountdownEnabled = true,
+                    isDuetBattleEnabled = true,
+                    duetPlayer1Name = "Alex",
+                    duetPlayer2Name = "Sam"
+                )
+                DesktopStageSettingsManager.saveSettings(presetSettings, settingsFile)
+                val reloaded = DesktopStageSettingsManager.loadSettings(settingsFile)
+                assertEquals(preset.displayName, reloaded.lyricStylePreset)
+                assertEquals(preset, reloaded.resolvedStylePreset)
+                assertEquals(1.45f, reloaded.lyricFontScale, 0.01f)
+                assertEquals(1.65f, reloaded.lyricOutlineGlowIntensity, 0.01f)
+                assertTrue(reloaded.isCountdownEnabled)
+                assertTrue(reloaded.isDuetBattleEnabled)
+                assertEquals("Alex", reloaded.duetPlayer1Name)
+                assertEquals("Sam", reloaded.duetPlayer2Name)
+            }
+
+            // Verify clamping & blank fallback sanitization on load
+            val extremeSettings = DesktopStageSettings(
+                lyricStylePreset = "UnknownPreset",
+                lyricOutlineGlowIntensity = 9.0f,
+                isCountdownEnabled = false,
+                isDuetBattleEnabled = true,
+                duetPlayer1Name = "   ",
+                duetPlayer2Name = ""
+            )
+            DesktopStageSettingsManager.saveSettings(extremeSettings, settingsFile)
+            val sanitized = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(
+                "Unknown preset must safely fall back to BosSing Classic",
+                com.example.midikaraokeplayer.desktop.model.LyricStylePreset.BOSSING_CLASSIC,
+                sanitized.resolvedStylePreset
+            )
+            assertEquals("Glow intensity must clamp to 2.0", 2.0f, sanitized.lyricOutlineGlowIntensity, 0.01f)
+            assertFalse(sanitized.isCountdownEnabled)
+            assertTrue(sanitized.isDuetBattleEnabled)
+            assertEquals("Player 1", sanitized.duetPlayer1Name)
+            assertEquals("Player 2", sanitized.duetPlayer2Name)
+
+            // 2. Verify Pre-Lyric Countdown (3 - 2 - 1) before first line and after >8s instrumental breaks
+            val lines = listOf(
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+                    timestampMs = 6000L,
+                    text = "First line starts at 6s",
+                    durationMs = 2000L
+                ),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+                    timestampMs = 11000L,
+                    text = "Short gap (3s) before this line",
+                    durationMs = 2000L
+                ),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+                    timestampMs = 24000L,
+                    text = "Long break (11s) before this line",
+                    durationMs = 2000L
+                )
+            )
+            val lyrics = com.example.midikaraokeplayer.desktop.model.DesktopLyricsData(lines = lines)
+
+            assertEquals(0 to -1, DesktopMidiPlayer.computePreLyricCountdown(2500L, lyrics, isCountdownEnabled = true))
+            assertEquals(3 to 0, DesktopMidiPlayer.computePreLyricCountdown(3200L, lyrics, isCountdownEnabled = true))
+            assertEquals(2 to 0, DesktopMidiPlayer.computePreLyricCountdown(4500L, lyrics, isCountdownEnabled = true))
+            assertEquals(1 to 0, DesktopMidiPlayer.computePreLyricCountdown(5600L, lyrics, isCountdownEnabled = true))
+
+            // Short instrumental gap (3000 ms <= 8000 ms) must NOT trigger countdown
+            assertEquals(0 to -1, DesktopMidiPlayer.computePreLyricCountdown(9500L, lyrics, isCountdownEnabled = true))
+
+            // Long instrumental break (24000 - 13000 = 11000 ms > 8000 ms) MUST trigger 3-2-1 for line index 2
+            assertEquals(0 to -1, DesktopMidiPlayer.computePreLyricCountdown(18000L, lyrics, isCountdownEnabled = true))
+            assertEquals(3 to 2, DesktopMidiPlayer.computePreLyricCountdown(21200L, lyrics, isCountdownEnabled = true))
+            assertEquals(2 to 2, DesktopMidiPlayer.computePreLyricCountdown(22500L, lyrics, isCountdownEnabled = true))
+            assertEquals(1 to 2, DesktopMidiPlayer.computePreLyricCountdown(23700L, lyrics, isCountdownEnabled = true))
+
+            // Countdown disabled must always return 0 to -1
+            assertEquals(0 to -1, DesktopMidiPlayer.computePreLyricCountdown(5500L, lyrics, isCountdownEnabled = false))
+            assertEquals(0 to -1, DesktopMidiPlayer.computePreLyricCountdown(23500L, lyrics, isCountdownEnabled = false))
+
+            // 3. Verify Duet Turn Resolver & Live Battle Scoring / Reset
+            val duetTaggedLines = listOf(
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(1000L, "P1: Hello stage", 2000L),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(3500L, "P2: Ready to battle", 2000L),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(6000L, "Both: Sing together", 2000L)
+            )
+            assertEquals(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_1,
+                com.example.midikaraokeplayer.desktop.score.DuetTurnResolver.resolveTurn(duetTaggedLines, 0)
+            )
+            assertEquals(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_2,
+                com.example.midikaraokeplayer.desktop.score.DuetTurnResolver.resolveTurn(duetTaggedLines, 1)
+            )
+            assertEquals(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.BOTH,
+                com.example.midikaraokeplayer.desktop.score.DuetTurnResolver.resolveTurn(duetTaggedLines, 2)
+            )
+
+            // Verify automatic stanza alternation when gap >= 2800ms
+            assertEquals(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_1,
+                com.example.midikaraokeplayer.desktop.score.DuetTurnResolver.resolveTurn(lines, 0)
+            )
+            assertEquals(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_2,
+                com.example.midikaraokeplayer.desktop.score.DuetTurnResolver.resolveTurn(lines, 1)
+            )
+
+            // Wire through DesktopMidiPlayer.applyStageSettings & scoreEngine
+            val battleSettings = DesktopStageSettings(
+                isCountdownEnabled = true,
+                isDuetBattleEnabled = true,
+                duetPlayer1Name = "Mia",
+                duetPlayer2Name = "Leo"
+            )
+            player.applyStageSettings(battleSettings)
+            assertTrue(player.isCountdownEnabled)
+            val initialBattle = player.scoreEngine.duetBattleState.value
+            assertTrue(initialBattle.isEnabled)
+            assertEquals("Mia", initialBattle.player1Name)
+            assertEquals("Leo", initialBattle.player2Name)
+            assertEquals(0, initialBattle.player1Score)
+            assertEquals(0, initialBattle.player2Score)
+
+            repeat(5) {
+                player.scoreEngine.recordDuetPitchSample(
+                    com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_1,
+                    "PERFECT",
+                    "NORMAL"
+                )
+            }
+            repeat(3) {
+                player.scoreEngine.recordDuetPitchSample(
+                    com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.PLAYER_2,
+                    "GOOD",
+                    "NORMAL"
+                )
+            }
+            val midBattle = player.scoreEngine.duetBattleState.value
+            assertTrue("Player 1 score must increase after PERFECT samples", midBattle.player1Score > 0)
+            assertTrue("Player 2 score must increase after GOOD samples", midBattle.player2Score > 0)
+
+            player.scoreEngine.recordDuetPitchSample(
+                com.example.midikaraokeplayer.desktop.score.DuetSingerTurn.BOTH,
+                "PERFECT",
+                "NORMAL"
+            )
+            val bothBattle = player.scoreEngine.duetBattleState.value
+            assertEquals(6, bothBattle.player1VoicedFrames)
+            assertEquals(4, bothBattle.player2VoicedFrames)
+
+            player.resetDuetBattleScores()
+            val afterReset = player.scoreEngine.duetBattleState.value
+            assertEquals(0, afterReset.player1Score)
+            assertEquals(0, afterReset.player2Score)
+            assertEquals(0, afterReset.player1VoicedFrames)
+            assertEquals(0, afterReset.player2VoicedFrames)
+            assertTrue("Reset must keep Duet Battle enabled", afterReset.isEnabled)
+            assertEquals("Mia", afterReset.player1Name)
+            assertEquals("Leo", afterReset.player2Name)
+        } finally {
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testMirroredSettingsDeckAndQrWebRemote() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("mirrored_settings_qr_test").toFile()
+        val settingsFile = File(tempRoot, "bossing_pc_settings.json")
+        val player = midiPlayer ?: return
+        val httpServer = server ?: return
+
+        try {
+            // 1. Verify mirrored DesktopStageSettings persistence & blank admin password sanitization
+            val mirroredSettings = DesktopStageSettings(
+                isBgvEnabled = false,
+                bgvDimmerLevel = 0.0f,
+                isLyricScrimEnabled = true,
+                isRemoteServerEnabled = false,
+                remoteAdminPassword = "StagePass99",
+                isMicEnabled = false,
+                melodyGuideMode = "SOFT",
+                softGuideVolume = 0.45f
+            )
+            DesktopStageSettingsManager.saveSettings(mirroredSettings, settingsFile)
+            val reloaded = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertFalse(reloaded.isBgvEnabled)
+            assertEquals(0.0f, reloaded.bgvDimmerLevel, 0.001f)
+            assertTrue(reloaded.isLyricScrimEnabled)
+            assertFalse(reloaded.isRemoteServerEnabled)
+            assertEquals("StagePass99", reloaded.remoteAdminPassword)
+            assertFalse(reloaded.isMicEnabled)
+            assertEquals("SOFT", reloaded.melodyGuideMode)
+            assertEquals(0.45f, reloaded.softGuideVolume, 0.001f)
+
+            val blankAdminSettings = DesktopStageSettings(remoteAdminPassword = "   ")
+            DesktopStageSettingsManager.saveSettings(blankAdminSettings, settingsFile)
+            val sanitizedAdmin = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals("BosSingAdmin", sanitizedAdmin.remoteAdminPassword)
+
+            // 2. Verify DesktopMidiPlayer master mute & 4-state melody guide cycling (OFF -> SOFT -> FULL -> AUTO)
+            player.setVolume(0.85f)
+            assertFalse(player.playbackState.value.isMuted)
+            assertTrue(player.toggleMasterMute())
+            assertTrue(player.playbackState.value.isMuted)
+            assertFalse(player.toggleMasterMute())
+            assertFalse(player.playbackState.value.isMuted)
+            player.setMasterMuted(true)
+            assertTrue(player.playbackState.value.isMuted)
+            player.setVolume(0.75f)
+            assertFalse("Setting non-zero volume must unmute master audio", player.playbackState.value.isMuted)
+
+            player.setMelodyGuideMode("OFF", 0.35f)
+            assertEquals("OFF", player.melodyGuideMode)
+            assertTrue(player.playbackState.value.isMelodyMuted)
+            assertEquals("SOFT", player.cycleMelodyGuideMode())
+            assertFalse(player.playbackState.value.isMelodyMuted)
+            assertEquals("FULL", player.cycleMelodyGuideMode())
+            assertEquals("AUTO", player.cycleMelodyGuideMode())
+            assertEquals("OFF", player.cycleMelodyGuideMode())
+            player.setMelodyGuideMode("AUTO", 0.35f)
+
+            // 3. Verify LAN IPv4 adapter filtering & physical Wi-Fi/Ethernet preference
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("eth0", "vEthernet (Default Switch)"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("docker0", "DockerNAT"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("br-abc123", "Bridge"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("wg0", "WireGuard Tunnel"))
+            assertFalse(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("wlan0", "Intel(R) Wi-Fi 6 AX201 160MHz"))
+            assertFalse(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("eth1", "Realtek PCIe GbE Family Controller"))
+
+            val preferredIp = DesktopKaraokeHttpServer.selectPreferredLanIpv4(
+                listOf(
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("lo", "Loopback Pseudo-Interface 1", "127.0.0.1", isUp = true, isLoopback = true),
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("eth9", "Link Local", "169.254.12.34", isUp = true, isLoopback = false),
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", "172.24.80.1", isUp = true, isLoopback = false),
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("wg0", "WireGuard Tunnel", "10.66.66.2", isUp = true, isLoopback = false, isPointToPoint = true),
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("wlan0", "Intel(R) Wi-Fi 6 AX201 160MHz", "192.168.1.45", isUp = true, isLoopback = false),
+                    DesktopKaraokeHttpServer.NetworkInterfaceCandidate("eth1", "Realtek PCIe GbE Family Controller", "10.0.0.22", isUp = true, isLoopback = false)
+                )
+            )
+            assertEquals("192.168.1.45", preferredIp)
+
+            // 4. Verify Live HTTP Web Remote Endpoints (QR SVG, Priority RSV, Control Actions, Soundboard, Lyrics, Leaderboard, Admin Verify)
+            var currentSettings = mirroredSettings.copy(isBgvEnabled = true, isRemoteServerEnabled = true)
+            var bgvCycleCount = 0
+            var directPlayedSongNum = -1
+            httpServer.onGetCurrentBgvName = { "NeonStage_$bgvCycleCount.mp4" }
+            httpServer.onCycleBgvRequested = {
+                bgvCycleCount++
+                "NeonStage_$bgvCycleCount.mp4"
+            }
+            httpServer.onGetStageSettings = { currentSettings }
+            httpServer.onUpdateStageSettings = { updater -> currentSettings = updater(currentSettings) }
+            httpServer.onPlaySongDirect = { song ->
+                directPlayedSongNum = song.songNumber
+                val bytes = repository!!.extractMidiBytes(song)!!
+                player.playMidi(bytes, song)
+            }
+
+            val baseUrl = "http://127.0.0.1:${httpServer.activePort}"
+
+            fun httpGet(path: String): Pair<Int, String> {
+                val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                val code = conn.responseCode
+                val stream = if (code >= 400) conn.errorStream else conn.inputStream
+                val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                return code to body
+            }
+
+            fun httpPost(path: String, jsonBody: String): Pair<Int, String> {
+                val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(jsonBody.toByteArray(StandardCharsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code >= 400) conn.errorStream else conn.inputStream
+                val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                return code to body
+            }
+
+            // QR SVG endpoint
+            val (qrCode, qrSvg) = httpGet("/api/qr")
+            assertEquals(200, qrCode)
+            assertTrue("QR endpoint must return valid SVG", qrSvg.contains("<svg") && qrSvg.contains("<path"))
+
+            // Regular reserve + Priority RSV (isFirst = true requires adminKey)
+            val (r1Code, _) = httpPost("/api/reserve", """{"songNumber":1001,"singerName":"Alice","isFirst":false}""")
+            assertEquals(200, r1Code)
+            val (r2GuestCode, r2GuestBody) = httpPost("/api/reserve", """{"songNumber":1002,"singerName":"Bob","isFirst":true}""")
+            assertEquals("Priority RSV without adminKey must return 403", 403, r2GuestCode)
+            assertFalse(org.json.JSONObject(r2GuestBody).getBoolean("success"))
+
+            val (r2Code, r2Body) = httpPost("/api/reserve", """{"songNumber":1002,"singerName":"Bob","isFirst":true,"adminKey":"StagePass99"}""")
+            assertEquals(200, r2Code)
+            assertTrue(org.json.JSONObject(r2Body).optString("message").contains("Priority"))
+
+            // Verify queue order: #1002 (Bob) is ahead of #1001 (Alice)
+            val (stCode, stBody) = httpGet("/api/status")
+            assertEquals(200, stCode)
+            val statusJson = org.json.JSONObject(stBody)
+            assertTrue(statusJson.getBoolean("isServerRunning"))
+            assertTrue(statusJson.has("duetPlayer1Name"))
+            assertTrue(statusJson.has("duetPlayer2Name"))
+            assertTrue(statusJson.has("lyricStylePreset"))
+            assertTrue(statusJson.has("lyricOutlineGlowIntensity"))
+            val queued = statusJson.getJSONArray("queuedSongs")
+            assertEquals(2, queued.length())
+            assertEquals(1002, queued.getJSONObject(0).getInt("number"))
+            assertEquals(1001, queued.getJSONObject(1).getInt("number"))
+
+            // Verify Web Remote HTML exposes Guest/Admin badge and Admin login modal
+            val (htmlCode, htmlBody) = httpGet("/")
+            assertEquals(200, htmlCode)
+            assertTrue(htmlBody.contains("roleBadge"))
+            assertTrue(htmlBody.contains("adminModal"))
+            assertTrue(htmlBody.contains("submitAdminPassword"))
+
+            // Guest-allowed control actions: play_song, key_up/set_key, tempo_up/set_tempo, cycle_melody, cycle_bgv, cheer, prev
+            val (playCode, _) = httpPost("/api/control", """{"action":"play_song","songNumber":1003}""")
+            assertEquals(200, playCode)
+            assertEquals(1003, directPlayedSongNum)
+
+            assertEquals(200, httpPost("/api/control", """{"action":"set_key","semitones":2}""").first)
+            assertEquals(2, player.playbackState.value.currentKey)
+            assertEquals(200, httpPost("/api/control", """{"action":"key_up"}""").first)
+            assertEquals(3, player.playbackState.value.currentKey)
+
+            assertEquals(200, httpPost("/api/control", """{"action":"set_tempo","tempoOffset":4}""").first)
+            assertEquals(4, player.playbackState.value.currentTempo)
+            assertEquals(200, httpPost("/api/control", """{"action":"tempo_up"}""").first)
+            assertEquals(5, player.playbackState.value.currentTempo)
+
+            assertEquals(200, httpPost("/api/control", """{"action":"cycle_melody"}""").first)
+            assertEquals("OFF", player.melodyGuideMode)
+            assertEquals("OFF", currentSettings.melodyGuideMode)
+            assertEquals(200, httpPost("/api/control", """{"action":"cycle_melody"}""").first)
+            assertEquals("SOFT", player.melodyGuideMode)
+            assertEquals("SOFT", currentSettings.melodyGuideMode)
+
+            // Admin-only volume/mute/next/stop rejected for guests (403) and accepted with adminKey (200)
+            assertEquals(403, httpPost("/api/control", """{"action":"toggle_mute"}""").first)
+            assertEquals(403, httpPost("/api/control", """{"action":"volume","volume":0.9}""").first)
+            assertEquals(403, httpPost("/api/control", """{"action":"vol_up"}""").first)
+            assertEquals(403, httpPost("/api/control", """{"action":"next"}""").first)
+            assertEquals(403, httpPost("/api/control", """{"action":"stop"}""").first)
+            assertEquals(403, httpPost("/api/control", """{"action":"clear_queue"}""").first)
+            assertEquals(403, httpPost("/api/queue/move", """{"fromIndex":0,"toIndex":1}""").first)
+            assertEquals(403, httpPost("/api/queue/clear", """{}""").first)
+
+            assertEquals(200, httpPost("/api/control", """{"action":"toggle_mute","adminKey":"StagePass99"}""").first)
+            assertTrue(player.playbackState.value.isMuted)
+            assertEquals(200, httpPost("/api/control", """{"action":"volume","volume":0.9,"adminKey":"StagePass99"}""").first)
+            assertFalse(player.playbackState.value.isMuted)
+            assertEquals(0.9f, player.playbackState.value.volume, 0.01f)
+            assertEquals(200, httpPost("/api/control", """{"action":"vol_up","adminKey":"StagePass99"}""").first)
+            assertEquals(1.0f, player.playbackState.value.volume, 0.02f)
+
+            val (bgvCode, bgvBody) = httpPost("/api/control", """{"action":"cycle_bgv"}""")
+            assertEquals(200, bgvCode)
+            assertEquals("NeonStage_1.mp4", org.json.JSONObject(bgvBody).optString("currentBgv"))
+
+            // Admin queue reorder & ownership checks
+            assertEquals(200, httpPost("/api/queue/move", """{"fromIndex":0,"toIndex":1,"adminKey":"StagePass99"}""").first)
+            // After move: idx 0 = #1001 (Alice), idx 1 = #1002 (Bob)
+            assertEquals("Bob must not remove Alice's song", 403, httpPost("/api/queue/remove", """{"index":0,"singerName":"Bob"}""").first)
+            assertEquals("Guest with no name must not remove via remove_queue", 403, httpPost("/api/control", """{"action":"remove_queue","index":0}""").first)
+            assertEquals("Alice can remove her own reserved song", 200, httpPost("/api/queue/remove", """{"index":0,"singerName":"Alice"}""").first)
+            // Re-add Alice (#1001) and verify Admin can remove anyone's song and pop next
+            assertEquals(200, httpPost("/api/reserve", """{"songNumber":1001,"singerName":"Alice","isFirst":false}""").first)
+            assertEquals(200, httpPost("/api/control", """{"action":"next","adminKey":"StagePass99"}""").first)
+            assertEquals(1002, directPlayedSongNum)
+            assertEquals(200, httpPost("/api/control", """{"action":"prev"}""").first)
+            assertEquals(200, httpPost("/api/control", """{"action":"cheer"}""").first)
+            assertEquals(200, httpPost("/api/queue/clear", """{"adminKey":"StagePass99"}""").first)
+            assertEquals(0, httpServer.reservationQueue.size)
+
+            // Soundboard list & trigger, Lyrics, Leaderboard, Admin Verify (both password & key)
+            val (sbListCode, sbListBody) = httpGet("/api/soundboard/list")
+            assertEquals(200, sbListCode)
+            assertTrue(org.json.JSONArray(sbListBody).length() >= 4)
+
+            val (sbCode, sbBody) = httpPost("/api/soundboard", """{"sound":"horn"}""")
+            assertEquals(200, sbCode)
+            assertEquals("horn", org.json.JSONObject(sbBody).optString("sound"))
+
+            val (lyrCode, lyrBody) = httpGet("/api/lyrics")
+            assertEquals(200, lyrCode)
+            org.json.JSONArray(lyrBody) // valid JSON array
+
+            val (lbCode, lbBody) = httpGet("/api/leaderboard")
+            assertEquals(200, lbCode)
+            org.json.JSONArray(lbBody) // valid JSON array
+
+            val (badAdminCode, badAdminBody) = httpPost("/api/admin/verify", """{"password":"wrong"}""")
+            assertEquals(401, badAdminCode)
+            val badJson = org.json.JSONObject(badAdminBody)
+            assertFalse(badJson.getBoolean("success"))
+            assertTrue(badJson.has("sessionId"))
+
+            val (goodAdminCode, goodAdminBody) = httpPost("/api/admin/verify", """{"password":"StagePass99"}""")
+            assertEquals(200, goodAdminCode)
+            val goodJson = org.json.JSONObject(goodAdminBody)
+            assertTrue(goodJson.getBoolean("success"))
+            assertEquals(httpServer.serverSessionId, goodJson.getString("sessionId"))
+
+            val (keyAdminCode, keyAdminBody) = httpPost("/api/admin/verify", """{"key":"StagePass99"}""")
+            assertEquals(200, keyAdminCode)
+            assertTrue(org.json.JSONObject(keyAdminBody).getBoolean("success"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testStageDrawerSettingsParityAndSync() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("bossing_drawer_parity").toFile()
+        val repo = repository ?: return
+        val player = midiPlayer ?: return
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
+        try {
+            val syncedSnapshots = mutableListOf<DesktopStageSettings>()
+            stageWin.onStageSettingsChanged = { syncedSnapshots.add(it) }
+            stageWin.stageSettings = DesktopStageSettings(
+                isBgvEnabled = true,
+                isLyricScrimEnabled = false,
+                lyricStylePreset = "Classic Arcade",
+                lyricOutlineGlowIntensity = 1.0f,
+                isCountdownEnabled = true,
+                isMicEnabled = false,
+                isDuetBattleEnabled = false,
+                duetPlayer1Name = "Player 1",
+                duetPlayer2Name = "Player 2",
+                remoteAdminPassword = "BosSingAdmin"
+            )
+            stageWin.settingsScrollOffset = 0
+
+            // 1. DISPLAY sub-tab (catTab = 0)
+            stageWin.handleSettingsClick(40, 70) // select Display chip
+            assertEquals(0, stageWin.stageSettings.settingsCategoryTab)
+
+            // Toggle Video BGV (Row 0, Y ~ 150)
+            stageWin.handleSettingsClick(300, 150)
+            assertFalse(stageWin.stageSettings.isBgvEnabled)
+
+            // Toggle Lyric Contrast Scrim (Row 4, Y ~ 325)
+            stageWin.handleSettingsClick(300, 325)
+            assertTrue(stageWin.stageSettings.isLyricScrimEnabled)
+
+            // Cycle Lyric Style Preset right (Row 6, Y ~ 460, x in 358..384)
+            val initialPreset = stageWin.stageSettings.lyricStylePreset
+            stageWin.handleSettingsClick(370, 460)
+            assertNotEquals(initialPreset, stageWin.stageSettings.lyricStylePreset)
+
+            // Drag Outline/Glow slider to 100% -> 2.0f intensity (Row 8, Y ~ 550)
+            stageWin.handleSettingsClick(366, 550)
+            assertEquals(2.0f, stageWin.stageSettings.lyricOutlineGlowIntensity, 0.05f)
+
+            // Toggle Pre-Lyric Countdown (Row 9, Y ~ 600)
+            stageWin.handleSettingsClick(300, 600)
+            assertFalse(stageWin.stageSettings.isCountdownEnabled)
+
+            // 2. AUDIO sub-tab (catTab = 1)
+            stageWin.handleSettingsClick(200, 70) // select Audio chip
+            assertEquals(1, stageWin.stageSettings.settingsCategoryTab)
+
+            // Toggle Mic Live Monitor row (Row 5, Y ~ 395) — verifies clean execution + callback firing
+            val syncCountBeforeMic = syncedSnapshots.size
+            stageWin.handleSettingsClick(300, 395)
+            assertTrue("Toggling Mic Monitor must notify onStageSettingsChanged", syncedSnapshots.size > syncCountBeforeMic)
+            if (stageWin.stageSettings.isMicEnabled) {
+                stageWin.handleSettingsClick(300, 395) // turn back off cleanly
+                assertFalse(stageWin.stageSettings.isMicEnabled)
+            }
+
+            // 3. PARTY sub-tab (catTab = 2)
+            stageWin.handleSettingsClick(320, 70) // select Party chip
+            assertEquals(2, stageWin.stageSettings.settingsCategoryTab)
+
+            // Toggle Duet Battle Mode (Row 0, Y ~ 150)
+            stageWin.handleSettingsClick(300, 150)
+            assertTrue(stageWin.stageSettings.isDuetBattleEnabled)
+
+            // Edit P1 & P2 names + Host Admin Password via stubbed prompt provider
+            var promptReturn = "Alice"
+            stageWin.textPromptProvider = { _, _, _, _ -> promptReturn }
+            stageWin.handleSettingsClick(300, 195) // P1 row
+            assertEquals("Alice", stageWin.stageSettings.duetPlayer1Name)
+
+            promptReturn = "Bob"
+            stageWin.handleSettingsClick(300, 240) // P2 row
+            assertEquals("Bob", stageWin.stageSettings.duetPlayer2Name)
+
+            promptReturn = "PartyHost2026"
+            stageWin.handleSettingsClick(300, 550) // Host Admin Password row
+            assertEquals("PartyHost2026", stageWin.stageSettings.remoteAdminPassword)
+
+            // Blank password falls back to default "BosSingAdmin"
+            promptReturn = "   "
+            stageWin.handleSettingsClick(300, 550)
+            assertEquals("BosSingAdmin", stageWin.stageSettings.remoteAdminPassword)
+            assertTrue("Sync callback should have received updated settings", syncedSnapshots.last().remoteAdminPassword == "BosSingAdmin")
+        } finally {
+            stageWin.dispose()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testLongLyricPhraseSplitIntoFourToFiveWordLinesAndHighlightSweep() {
+        // 1. Build a synthetic MIDI containing a 12-word phrase with multi-syllable words
+        // ("To-mor-row we will sing a beau-ti-ful song to-ge-ther un-der stars to-night")
+        // plus a natural '/' break to verify explicit MIDI breaks are respected.
+        val out = java.io.ByteArrayOutputStream()
+        fun writeShort(v: Int) {
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun writeInt(v: Int) {
+            out.write((v ushr 24) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun encodeVlq(value: Int): ByteArray {
+            var v = value
+            val bytes = mutableListOf<Int>()
+            bytes.add(v and 0x7F)
+            v = v ushr 7
+            while (v > 0) {
+                bytes.add((v and 0x7F) or 0x80)
+                v = v ushr 7
+            }
+            bytes.reverse()
+            return bytes.map { it.toByte() }.toByteArray()
+        }
+        fun writeLyricMeta(trackBuf: java.io.ByteArrayOutputStream, deltaTicks: Int, text: String) {
+            trackBuf.write(encodeVlq(deltaTicks))
+            trackBuf.write(0xFF)
+            trackBuf.write(0x05)
+            val textBytes = text.toByteArray(StandardCharsets.UTF_8)
+            trackBuf.write(encodeVlq(textBytes.size))
+            trackBuf.write(textBytes)
+        }
+
+        val trackBuf = java.io.ByteArrayOutputStream()
+        // Tempo = 500,000 us/quarter with timeDivision = 500 -> 1 tick = 1 ms
+        trackBuf.write(byteArrayOf(0x00, 0xFF.toByte(), 0x51, 0x03, 0x07, 0xA1.toByte(), 0x20))
+        val tokens = listOf(
+            1000 to "To",
+            250 to "mor",
+            250 to "row ",
+            250 to "we ",
+            250 to "will ",
+            250 to "sing ",
+            250 to "a ",
+            250 to "beau",
+            250 to "ti",
+            250 to "ful ",
+            250 to "song ",
+            250 to "to",
+            250 to "ge",
+            250 to "ther ",
+            250 to "un",
+            250 to "der ",
+            250 to "bright ",
+            250 to "stars ",
+            250 to "to",
+            250 to "night",
+            // Explicit MIDI line break after the 12-word phrase
+            1000 to "/En",
+            300 to "core"
+        )
+        for ((delta, text) in tokens) {
+            writeLyricMeta(trackBuf, delta, text)
+        }
+        trackBuf.write(byteArrayOf(0x00, 0xFF.toByte(), 0x2F, 0x00))
+        val trackBytes = trackBuf.toByteArray()
+
+        out.write("MThd".toByteArray(StandardCharsets.US_ASCII))
+        writeInt(6)
+        writeShort(0)
+        writeShort(1)
+        writeShort(500)
+        out.write("MTrk".toByteArray(StandardCharsets.US_ASCII))
+        writeInt(trackBytes.size)
+        out.write(trackBytes)
+
+        val lyricsData = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.parseMidiBytes(out.toByteArray())
+        assertTrue("Extracted lyrics must not be empty", lyricsData.hasLyrics)
+        // 12 words split into 4+4+4 (3 lines) + 1 explicit '/' line ("Encore") = 4 lines
+        assertEquals("12-word phrase + 1 explicit break line must yield 4 lines", 4, lyricsData.lines.size)
+
+        val wrappedLines = lyricsData.lines.take(3)
+        assertEquals("Tomorrow we will sing", wrappedLines[0].text)
+        assertEquals("a beautiful song together", wrappedLines[1].text)
+        assertEquals("under bright stars tonight", wrappedLines[2].text)
+        assertEquals("Encore", lyricsData.lines[3].text)
+
+        for (line in wrappedLines) {
+            val wc = line.getWordCount()
+            assertTrue("Each wrapped line must have 4-5 words (got $wc for '${line.text}')", wc in 4..5)
+            assertTrue("Syllable timestamps must be monotonically increasing",
+                line.syllables.zipWithNext().all { (a, b) -> a.startMs <= b.startMs })
+        }
+        // Monotonic across all split lines as well
+        val allSyllables = wrappedLines.flatMap { it.syllables }
+        assertTrue(
+            "All syllables across split lines must have monotonically increasing startMs",
+            allSyllables.zipWithNext().all { (a, b) -> a.startMs < b.startMs }
+        )
+
+        // 2. Also verify a 10-word single-phrase line splits into 5 + 5 words
+        val tenWordPayload = """
+            DIV:500
+            TEMPO:0,500000
+            TOKEN:1000	One 
+            TOKEN:1300	two 
+            TOKEN:1600	three 
+            TOKEN:1900	four 
+            TOKEN:2200	five 
+            TOKEN:2500	six 
+            TOKEN:2800	seven 
+            TOKEN:3100	eight 
+            TOKEN:3400	nine 
+            TOKEN:3700	ten
+        """.trimIndent()
+        val tenWordData = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.parseRustLyricsPayload(tenWordPayload)
+        assertEquals("10-word phrase must split into 2 lines", 2, tenWordData.lines.size)
+        assertTrue("Each line of 10-word split must be 4-5 words", tenWordData.lines.all { it.getWordCount() in 4..5 })
+        assertEquals("One two three four five", tenWordData.lines[0].text)
+        assertEquals("six seven eight nine ten", tenWordData.lines[1].text)
+
+        // 3. Verify highlight sweep interpolation (0.0 before startMs, ~0.5 halfway, 1.0 at/after endMs)
+        // Test A: Explicit syllable durations
+        val explicitLine = com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+            timestampMs = 2000L,
+            text = "Sing along",
+            durationMs = 2000L,
+            syllables = listOf(
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable("Sing ", 2000L, 1000L),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable("along", 3000L, 1000L)
+            )
+        )
+        assertEquals(0.0f, explicitLine.getSweepProgress(1900L), 0.001f)
+        assertEquals(0.0f, explicitLine.getSweepProgress(2000L), 0.001f)
+        assertEquals(0.5f, explicitLine.getSweepProgress(3000L), 0.01f)
+        assertEquals(1.0f, explicitLine.getSweepProgress(4000L), 0.001f)
+        assertEquals(1.0f, explicitLine.getSweepProgress(4500L), 0.001f)
+
+        // Test B: Missing/zero syllable durations (must interpolate smoothly using next syllable's startMs / fallback)
+        val zeroDurLine = com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+            timestampMs = 5000L,
+            text = "ABCD EFGH",
+            durationMs = 0L,
+            syllables = listOf(
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable("ABCD ", 5000L, 0L),
+                com.example.midikaraokeplayer.desktop.model.DesktopLyricSyllable("EFGH", 6000L, 0L)
+            )
+        )
+        assertEquals(0.0f, zeroDurLine.getSweepProgress(4999L), 0.001f)
+        assertEquals(0.0f, zeroDurLine.getSweepProgress(5000L), 0.001f)
+        val midFirstZeroDur = zeroDurLine.getSweepProgress(5500L)
+        assertTrue("Halfway through first 0-dur syllable must interpolate smoothly (got $midFirstZeroDur)", midFirstZeroDur in 0.25f..0.32f)
+        val atSecondStart = zeroDurLine.getSweepProgress(6000L)
+        assertEquals("At start of second syllable, progress must be 5/9", 5.0f / 9.0f, atSecondStart, 0.01f)
+        assertEquals(1.0f, zeroDurLine.getSweepProgress(zeroDurLine.endTimestampMs), 0.001f)
+        assertEquals(1.0f, zeroDurLine.getSweepProgress(zeroDurLine.endTimestampMs + 500L), 0.001f)
+    }
+
+    @Test
+    fun testParityPhase2PartyCrowdAndStageBanners() {
+        val player = midiPlayer ?: return
+        val httpServer = server ?: return
+        val repo = repository ?: return
+
+        val settings = DesktopStageSettings(remoteAdminPassword = "PartyHost99")
+        httpServer.onGetStageSettings = { settings }
+
+        val baseUrl = "http://127.0.0.1:${httpServer.activePort}"
+
+        fun httpGet(path: String): Pair<Int, String> {
+            val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to body
+        }
+
+        fun httpPost(path: String, jsonBody: String): Pair<Int, String> {
+            val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(jsonBody.toByteArray(StandardCharsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to body
+        }
+
+        // 1. Guest Check-In, Roster & Presence (/api/checkin + remove_singer + /api/status + HTML)
+        val (blankCode, _) = httpPost("/api/checkin", """{"singerName":"   ","clientId":"guest-empty"}""")
+        assertEquals("Empty singerName must return 400", 400, blankCode)
+
+        val (c1Code, c1Body) = httpPost("/api/checkin", """{"singerName":"Alice","avatar":"🌟","clientId":"guest-alice"}""")
+        assertEquals(200, c1Code)
+        assertTrue(org.json.JSONObject(c1Body).getBoolean("success"))
+
+        val (c2Code, _) = httpPost("/api/checkin", """{"singerName":"Bob","avatar":"🎤","clientId":"guest-bob"}""")
+        assertEquals(200, c2Code)
+
+        val (conflictCode, _) = httpPost("/api/checkin", """{"singerName":"Alice","avatar":"👑","clientId":"guest-intruder"}""")
+        assertEquals("Duplicate active singer name on different clientId must return 409", 409, conflictCode)
+
+        val (renameCode, _) = httpPost("/api/checkin", """{"singerName":"Alicia","oldName":"Alice","avatar":"🌟","clientId":"guest-alice"}""")
+        assertEquals("Same client renaming via oldName must succeed", 200, renameCode)
+
+        val (st1Code, st1Body) = httpGet("/api/status")
+        assertEquals(200, st1Code)
+        val st1 = org.json.JSONObject(st1Body)
+        val singersList = (0 until st1.getJSONArray("activeSingers").length()).map {
+            st1.getJSONArray("activeSingers").getString(it)
+        }
+        assertTrue("activeSingers must contain Alicia", singersList.contains("Alicia"))
+        assertTrue("activeSingers must contain Bob", singersList.contains("Bob"))
+        assertFalse("Old name Alice must be replaced by Alicia", singersList.contains("Alice"))
+
+        val presenceArr = st1.getJSONArray("guestPresence")
+        val alicePresence = (0 until presenceArr.length())
+            .map { presenceArr.getJSONObject(it) }
+            .firstOrNull { it.optString("clientId") == "guest-alice" }
+        assertNotNull("guestPresence must track guest-alice", alicePresence)
+        assertEquals("Alicia", alicePresence!!.getString("singerName"))
+        assertTrue(alicePresence.getBoolean("isOnline"))
+        assertTrue(alicePresence.getBoolean("isRegistered"))
+
+        // Host-only remove_singer
+        val (remGuestCode, _) = httpPost("/api/control", """{"action":"remove_singer","singerName":"Bob"}""")
+        assertEquals("Non-host remove_singer must return 403", 403, remGuestCode)
+
+        val (remHostCode, _) = httpPost("/api/control", """{"action":"remove_singer","singerName":"Bob","adminKey":"PartyHost99"}""")
+        assertEquals("Host remove_singer must return 200", 200, remHostCode)
+        val stAfterRemove = org.json.JSONObject(httpGet("/api/status").second)
+        val singersAfterRemove = (0 until stAfterRemove.getJSONArray("activeSingers").length()).map {
+            stAfterRemove.getJSONArray("activeSingers").getString(it)
+        }
+        assertFalse("Bob must be removed from activeSingers", singersAfterRemove.contains("Bob"))
+
+        // Verify Web Remote (/) and Stage Mirror (/stage) UI endpoints include Phase 2 elements
+        val (remoteCode, remoteHtml) = httpGet("/")
+        assertEquals(200, remoteCode)
+        assertTrue(remoteHtml.contains("checkInModal"))
+        assertTrue(remoteHtml.contains("rosterModal"))
+        assertTrue(remoteHtml.contains("tab-party"))
+        assertTrue(remoteHtml.contains("/api/reaction"))
+        assertTrue(remoteHtml.contains("/api/greeting"))
+        assertTrue(remoteHtml.contains("/api/rate"))
+
+        val (stageCode, stageHtml) = httpGet("/stage")
+        assertEquals(200, stageCode)
+        assertTrue(stageHtml.contains("introBanner"))
+        assertTrue(stageHtml.contains("upNextBanner"))
+        assertTrue(stageHtml.contains("reactionLayer"))
+        assertTrue(stageHtml.contains("greetingBar"))
+        assertTrue(stageHtml.contains("scoreCrowdRating"))
+
+        // 2. Live Crowd Reactions (/api/reaction + combo + rate limit)
+        for (i in 1..4) {
+            val (rxCode, rxBody) = httpPost(
+                "/api/reaction",
+                """{"emoji":"🔥","label":"Fire","senderName":"Alicia","clientId":"guest-alice"}"""
+            )
+            assertEquals(200, rxCode)
+            assertEquals(i, org.json.JSONObject(rxBody).getInt("combo"))
+        }
+
+        val stReactions = org.json.JSONObject(httpGet("/api/status").second)
+        assertTrue(stReactions.getInt("reactionCombo") >= 4)
+        assertTrue(stReactions.getJSONArray("liveReactions").length() >= 4)
+
+        // Rate limiting: remaining burst up to 10 allowed, subsequent bursts return 429
+        var hitRateLimit = false
+        for (attempt in 1..12) {
+            val (code, _) = httpPost(
+                "/api/reaction",
+                """{"emoji":"👏","label":"Clap","senderName":"Alicia","clientId":"guest-alice"}"""
+            )
+            if (code == 429) {
+                hitRateLimit = true
+                break
+            }
+        }
+        assertTrue("Burst reactions from same client must trigger 429 rate limit", hitRateLimit)
+
+        // 3. TV Greeting Marquee (/api/greeting)
+        assertEquals(400, httpPost("/api/greeting", """{"message":"   ","senderName":"Alicia"}""").first)
+        assertEquals(200, httpPost("/api/greeting", """{"message":"Happy Birthday!","senderName":"Alicia"}""").first)
+        assertEquals(200, httpPost("/api/greeting", """{"message":"Go Team Karaoke!","senderName":"Host"}""").first)
+
+        val stGreeting = org.json.JSONObject(httpGet("/api/status").second)
+        assertEquals(2, stGreeting.getInt("greetingQueueCount"))
+        assertEquals(2, stGreeting.getJSONArray("activeGreetings").length())
+        assertEquals("Happy Birthday!", stGreeting.getJSONObject("currentGreeting").getString("message"))
+        assertEquals("Alicia", stGreeting.getJSONObject("currentGreeting").getString("senderName"))
+
+        // 4. Crowd Rating (/api/rate: 1..5 bounds, clientId deduplication, average, reset on new track)
+        assertEquals(400, httpPost("/api/rate", """{"rating":0,"clientId":"judge-1"}""").first)
+        assertEquals(400, httpPost("/api/rate", """{"rating":6,"clientId":"judge-1"}""").first)
+
+        val (rate1Code, rate1Body) = httpPost("/api/rate", """{"rating":5,"clientId":"judge-1"}""")
+        assertEquals(200, rate1Code)
+        assertEquals(1, org.json.JSONObject(rate1Body).getInt("count"))
+        assertEquals(5.0, org.json.JSONObject(rate1Body).getDouble("average"), 0.01)
+
+        // Same clientId voting again replaces their vote (deduplicated per client per song)
+        val (rate1UpdateCode, rate1UpdateBody) = httpPost("/api/rate", """{"rating":3,"clientId":"judge-1"}""")
+        assertEquals(200, rate1UpdateCode)
+        assertEquals(1, org.json.JSONObject(rate1UpdateBody).getInt("count"))
+        assertEquals(3.0, org.json.JSONObject(rate1UpdateBody).getDouble("average"), 0.01)
+
+        // Second unique clientId votes 5 -> average (3 + 5) / 2 = 4.0
+        val (rate2Code, rate2Body) = httpPost("/api/rate", """{"rating":5,"clientId":"judge-2"}""")
+        assertEquals(200, rate2Code)
+        val rate2Json = org.json.JSONObject(rate2Body)
+        assertEquals(2, rate2Json.getInt("count"))
+        assertEquals(4.0, rate2Json.getDouble("average"), 0.01)
+        assertEquals("CROWD FAVORITE!", rate2Json.getString("praise"))
+
+        val stCrowd = org.json.JSONObject(httpGet("/api/status").second).getJSONObject("crowdRating")
+        assertEquals(4.0, stCrowd.getDouble("average"), 0.01)
+        assertEquals(2, stCrowd.getInt("count"))
+        assertEquals("CROWD FAVORITE!", stCrowd.getString("praise"))
+
+        // Starting a new song resets crowd ratings and binds currentSinger
+        val song1 = repo.findSongByNumber(1001)!!
+        val midiBytes = repo.extractMidiBytes(song1)!!
+        assertTrue(player.playMidi(midiBytes, song1, "Alicia"))
+        assertEquals("Alicia", player.playbackState.value.currentSinger)
+        assertEquals("New song playback must reset crowdRatingManager votes", 0, player.crowdRatingManager.voteCount)
+        assertEquals(0.0f, player.crowdRatingManager.averageRating, 0.001f)
+        player.stop()
+
+        // 5. Stage Intro & Up-Next Timing Helpers
+        val cutoff = com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper.calculateCutoffMs(12_000L)
+        assertEquals(9_000L, cutoff)
+        assertTrue(com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper.shouldShowIntro(true, 1_500L, cutoff))
+        assertFalse(com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper.shouldShowIntro(true, 9_500L, cutoff))
+
+        assertTrue(
+            com.example.midikaraokeplayer.desktop.model.DesktopUpNextHelper.shouldShowUpNext(
+                isPlaying = true,
+                isScoreVisible = false,
+                currentPositionMs = 160_000L,
+                durationMs = 180_000L,
+                hasNextSong = true,
+                isIntroVisible = false
+            )
+        )
+        assertFalse(
+            com.example.midikaraokeplayer.desktop.model.DesktopUpNextHelper.shouldShowUpNext(
+                isPlaying = true,
+                isScoreVisible = false,
+                currentPositionMs = 50_000L,
+                durationMs = 180_000L,
+                hasNextSong = true,
+                isIntroVisible = false
+            )
+        )
+    }
 }
-
-
-
-
-

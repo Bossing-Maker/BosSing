@@ -1,7 +1,15 @@
 package com.example.midikaraokeplayer.desktop.server
 
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
+import com.example.midikaraokeplayer.desktop.model.DesktopHallOfFameManager
+import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreeting
+import com.example.midikaraokeplayer.desktop.model.DesktopLiveGreetingType
+import com.example.midikaraokeplayer.desktop.model.DesktopLiveReaction
+import com.example.midikaraokeplayer.desktop.model.DesktopLiveReactionType
+import com.example.midikaraokeplayer.desktop.model.DesktopSongIntroTimingHelper
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
+import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
+import com.example.midikaraokeplayer.desktop.model.DesktopUpNextHelper
 import com.example.midikaraokeplayer.desktop.model.QueuedSong
 import com.example.midikaraokeplayer.desktop.player.DesktopMidiPlayer
 import com.google.zxing.BarcodeFormat
@@ -19,7 +27,6 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -28,15 +35,91 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Desktop PC / Laptop Web Remote Server.
  * Serves the mobile-optimized BosSing Smartphone Web Remote on port 8080.
- * Guests connect via PC local Wi-Fi / LAN IP to search songs, reserve, and cheer.
+ * Guests connect via PC local Wi-Fi / LAN IP to search songs, reserve, control deck, and cheer.
  */
 class DesktopKaraokeHttpServer(
     val port: Int = 8080,
     private val repository: DesktopBlobSongLibraryRepository,
     private val midiPlayer: DesktopMidiPlayer
 ) {
+    data class NetworkInterfaceCandidate(
+        val name: String,
+        val displayName: String,
+        val ipAddress: String,
+        val isUp: Boolean,
+        val isLoopback: Boolean,
+        val isPointToPoint: Boolean = false
+    )
+
+    data class GuestPresenceSession(
+        val clientId: String,
+        @Volatile var currentSingerTag: String = "",
+        @Volatile var avatar: String = "🎤",
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
+        val clientIp: String = ""
+    )
+
     companion object {
         const val MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024 // 2 MB safety cap
+        const val REACTION_RATE_WINDOW_MS = 2000L
+        const val REACTION_RATE_MAX_BURST = 10
+        const val REACTION_COMBO_WINDOW_MS = 3500L
+        const val REACTION_TTL_MS = 3200L
+        const val PRESENCE_ONLINE_WINDOW_MS = 20_000L
+        const val PRESENCE_RETENTION_WINDOW_MS = 60_000L
+
+        private val VIRTUAL_ADAPTER_KEYWORDS = listOf(
+            "vethernet", "hyper-v", "wsl", "docker", "vmware", "virtualbox", "vbox",
+            "virbr", "tap", "tun", "wg", "wireguard", "tailscale", "zerotier",
+            "hamachi", "openvpn", "teredo", "isatap", "bluetooth", "npcap",
+            "loopback", "virtual", "km-test", "pseudo"
+        )
+
+        fun isVirtualOrIgnoredInterface(name: String, displayName: String): Boolean {
+            val combined = "$name $displayName".lowercase(Locale.US)
+            if (combined.startsWith("br-") || combined.contains(" br-")) return true
+            return VIRTUAL_ADAPTER_KEYWORDS.any { kw -> combined.contains(kw) }
+        }
+
+        fun selectPreferredLanIpv4(candidates: List<NetworkInterfaceCandidate>): String {
+            val validNonLoopback = candidates.filter { c ->
+                c.isUp &&
+                    !c.isLoopback &&
+                    !c.isPointToPoint &&
+                    !c.ipAddress.contains(":") &&
+                    !c.ipAddress.startsWith("127.") &&
+                    !c.ipAddress.startsWith("169.254.") &&
+                    c.ipAddress != "0.0.0.0" &&
+                    c.ipAddress.isNotBlank()
+            }
+            if (validNonLoopback.isEmpty()) return "127.0.0.1"
+
+            val physical = validNonLoopback.filterNot { isVirtualOrIgnoredInterface(it.name, it.displayName) }
+            val pool = if (physical.isNotEmpty()) physical else validNonLoopback
+
+            fun scoreCandidate(c: NetworkInterfaceCandidate): Int {
+                var score = 0
+                val ip = c.ipAddress
+                if (ip.startsWith("192.168.")) score += 100
+                else if (ip.startsWith("10.")) score += 80
+                else if (isRfc1918ClassB(ip)) score += 70
+
+                val label = "${c.name} ${c.displayName}".lowercase(Locale.US)
+                if (label.contains("wi-fi") || label.contains("wifi") || label.contains("wlan")) score += 30
+                else if (label.contains("ethernet") || label.startsWith("eth") || label.startsWith("en")) score += 25
+                return score
+            }
+
+            return pool.maxByOrNull { scoreCandidate(it) }?.ipAddress ?: "127.0.0.1"
+        }
+
+        private fun isRfc1918ClassB(ip: String): Boolean {
+            val parts = ip.split(".")
+            if (parts.size != 4) return false
+            val first = parts[0].toIntOrNull() ?: return false
+            val second = parts[1].toIntOrNull() ?: return false
+            return first == 172 && second in 16..31
+        }
 
         private fun createBoundedThreadPool(): ThreadPoolExecutor {
             val pool = ThreadPoolExecutor(
@@ -60,13 +143,82 @@ class DesktopKaraokeHttpServer(
     val serverSessionId: String = UUID.randomUUID().toString()
     val reservationQueue = Collections.synchronizedList(mutableListOf<QueuedSong>())
     val checkedInSingers = Collections.synchronizedSet(LinkedHashSet<String>())
+    val checkedInAvatars = ConcurrentHashMap<String, String>()
     val guestDeviceSessions = ConcurrentHashMap<String, Long>()
+    val guestPresenceSessions = ConcurrentHashMap<String, GuestPresenceSession>()
+
+    val liveReactionsQueue = Collections.synchronizedList(mutableListOf<DesktopLiveReaction>())
+    private val reactionRateTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    @Volatile
+    var reactionComboCount: Int = 0
+        private set
+    @Volatile
+    private var lastReactionTimestampMs: Long = 0L
+
+    val liveGreetingsQueue = Collections.synchronizedList(mutableListOf<DesktopLiveGreeting>())
+    @Volatile
+    private var activeGreeting: DesktopLiveGreeting? = null
+    @Volatile
+    private var activeGreetingStartMs: Long = 0L
+
+    @Volatile
+    private var cachedLocalIp: String? = null
+
+    var onCycleBgvRequested: (() -> String)? = null
+    var onGetCurrentBgvName: (() -> String)? = null
+    var onPlaySongDirect: ((DesktopSongItem) -> Boolean)? = null
+    var onPlaySongWithSinger: ((DesktopSongItem, String?) -> Boolean)? = null
+    var onGetStageSettings: (() -> DesktopStageSettings)? = null
+    var onUpdateStageSettings: (((DesktopStageSettings) -> DesktopStageSettings) -> Unit)? = null
+    var onReactionReceived: ((DesktopLiveReaction, Int) -> Unit)? = null
+    var onGreetingReceived: ((DesktopLiveGreeting) -> Unit)? = null
 
     val localIpAddress: String
-        get() = detectLocalIpAddress()
+        get() = cachedLocalIp ?: refreshNetworkIp()
 
     val serverUrl: String
         get() = "http://$localIpAddress:$activePort"
+
+    fun refreshNetworkIp(): String {
+        val detected = detectLocalIpAddress()
+        cachedLocalIp = detected
+        return detected
+    }
+
+    fun getConnectedGuestCount(windowMs: Long = 30_000L): Int {
+        val cutoff = System.currentTimeMillis() - windowMs
+        guestDeviceSessions.entries.removeIf { it.value < cutoff }
+        guestPresenceSessions.entries.removeIf { it.value.lastActiveMs < cutoff }
+        return maxOf(guestPresenceSessions.size, guestDeviceSessions.size)
+    }
+
+    fun getActiveLiveReactions(nowMs: Long = System.currentTimeMillis()): Pair<List<DesktopLiveReaction>, Int> {
+        val snapshot = synchronized(liveReactionsQueue) {
+            liveReactionsQueue.removeIf { (nowMs - it.timestampMs) > REACTION_TTL_MS }
+            liveReactionsQueue.toList()
+        }
+        val combo = if (lastReactionTimestampMs > 0L && (nowMs - lastReactionTimestampMs) <= REACTION_COMBO_WINDOW_MS) {
+            reactionComboCount
+        } else {
+            reactionComboCount = 0
+            0
+        }
+        return snapshot to combo
+    }
+
+    fun getActiveGreetingState(nowMs: Long = System.currentTimeMillis()): Pair<DesktopLiveGreeting?, List<DesktopLiveGreeting>> {
+        synchronized(liveGreetingsQueue) {
+            val current = activeGreeting
+            if (current != null && (nowMs - activeGreetingStartMs) >= current.durationMs) {
+                activeGreeting = null
+            }
+            if (activeGreeting == null && liveGreetingsQueue.isNotEmpty()) {
+                activeGreeting = liveGreetingsQueue.removeAt(0)
+                activeGreetingStartMs = nowMs
+            }
+            return activeGreeting to liveGreetingsQueue.toList()
+        }
+    }
 
     fun start(): Result<String> {
         if (isRunning.get()) return Result.success(serverUrl)
@@ -181,22 +333,37 @@ class DesktopKaraokeHttpServer(
             val path = fullPath.substringBefore("?")
             val query = fullPath.substringAfter("?", "")
             val clientIp = client.inetAddress?.hostAddress ?: "127.0.0.1"
-            guestDeviceSessions[clientIp] = System.currentTimeMillis()
+            val queryClientId = extractQueryParam(query, "clientId").trim()
+            val bodyClientId = if (body.startsWith("{")) {
+                try { JSONObject(body).optString("clientId", "").trim() } catch (_: Exception) { "" }
+            } else ""
+            val resolvedClientId = bodyClientId.ifBlank { queryClientId }.ifBlank { clientIp }
+            val querySinger = extractQueryParam(query, "singer").trim()
+            val queryAvatar = extractQueryParam(query, "avatar").trim()
+            recordGuestHeartbeat(resolvedClientId, clientIp, querySinger, queryAvatar)
 
             when {
                 method == "OPTIONS" -> writeResponse(output, "204 No Content", "text/plain", ByteArray(0))
                 path == "/" || path == "/index.html" -> serveRemoteHtml(output)
                 path == "/stage" || path == "/stage.html" -> serveStageHtml(output)
-                path == "/api/status" -> serveStatus(output)
+                path == "/api/status" || path == "/status" -> serveStatus(output)
                 path == "/api/songs" -> serveSongs(output, query)
+                path == "/api/lyrics" -> serveLyrics(output)
+                path == "/api/leaderboard" -> serveLeaderboard(output)
+                path == "/api/soundboard/list" -> serveSoundboardList(output)
                 path == "/api/bgv" || path == "/bgv.mp4" -> serveBgvVideo(output)
+                path == "/api/checkin" && method == "POST" -> handleCheckIn(output, body, clientIp, resolvedClientId)
+                path == "/api/reaction" && method == "POST" -> handleReaction(output, body, resolvedClientId)
+                path == "/api/greeting" && method == "POST" -> handleGreeting(output, body)
+                path == "/api/rate" && method == "POST" -> handleRateSong(output, body, resolvedClientId)
                 path == "/api/reserve" && method == "POST" -> handleReserve(output, body)
                 path == "/api/play_now" && method == "POST" -> handlePlayNow(output, body)
-                path == "/api/control" && method == "POST" -> handleControl(output, body)
-                path == "/api/soundfx" && method == "POST" -> handleSoundFx(output, body)
+                path == "/api/control" && method == "POST" -> handleControl(output, body, resolvedClientId)
+                (path == "/api/soundfx" || path == "/api/soundboard") && method == "POST" -> handleSoundFx(output, body)
                 path == "/api/queue/remove" && method == "POST" -> handleQueueRemove(output, body)
                 path == "/api/queue/move" && method == "POST" -> handleQueueMove(output, body)
-                path == "/api/queue/clear" && method == "POST" -> handleQueueClear(output)
+                path == "/api/queue/clear" && method == "POST" -> handleQueueClear(output, body)
+                path == "/api/admin/verify" && method == "POST" -> handleAdminVerify(output, body)
                 path == "/api/qr" || path == "/api/qr.svg" -> serveQrSvg(output)
                 else -> writeResponse(output, "404 Not Found", "text/plain", "Not Found".toByteArray())
             }
@@ -231,6 +398,18 @@ class DesktopKaraokeHttpServer(
     .logo { font-size: 1.12rem; font-weight: 900; color: var(--accent-blue); letter-spacing: 0.5px; }
     .logo span { color: var(--accent-gold); }
     .host-pill { background: #131A2C; border: 1px solid var(--accent-green); border-radius: 12px; padding: 3px 8px; font-size: 0.72rem; font-weight: 700; color: var(--accent-green); display: flex; align-items: center; gap: 4px; }
+    .role-badge { background: #131A2C; border: 1px solid #455A64; border-radius: 12px; padding: 3px 9px; font-size: 0.72rem; font-weight: 800; color: #CFD8DC; cursor: pointer; display: flex; align-items: center; gap: 4px; }
+    .role-badge.admin { border-color: var(--accent-gold); color: var(--accent-gold); background: rgba(255, 215, 0, 0.14); box-shadow: 0 0 10px rgba(255, 215, 0, 0.25); }
+    .btn-locked { opacity: 0.6; border-style: dashed !important; }
+    .modal-overlay { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(8, 11, 18, 0.88); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); z-index: 250; padding: 14px; align-items: center; justify-content: center; }
+    .modal-overlay.open { display: flex; }
+    .modal-card { background: var(--card-bg); border: 1.5px solid var(--accent-gold); border-radius: 16px; width: 100%; max-width: 360px; overflow: hidden; box-shadow: 0 12px 32px rgba(0,0,0,0.8); }
+    .modal-header { background: linear-gradient(90deg, #1F1808, #131A2C); border-bottom: 1px solid var(--accent-gold); padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; }
+    .modal-header h2 { font-size: 1rem; color: var(--accent-gold); }
+    .btn-close { background: transparent; border: none; color: #FFF; font-size: 1.1rem; cursor: pointer; padding: 2px 6px; }
+    .modal-body { padding: 16px; }
+    .btn-admin-unlock { width: 100%; background: linear-gradient(135deg, #FFD700, #FF9100); color: #080B12; border: none; border-radius: 10px; padding: 11px; font-weight: 900; font-size: 0.88rem; cursor: pointer; }
+    .btn-admin-logout { width: 100%; background: #26161C; color: #FF8A80; border: 1px solid rgba(229,57,53,0.5); border-radius: 10px; padding: 10px; font-weight: 800; font-size: 0.85rem; cursor: pointer; }
     .pulse-dot { width: 7px; height: 7px; background: var(--accent-green); border-radius: 50%; box-shadow: 0 0 8px var(--accent-green); }
 
     /* Now Playing Deck */
@@ -316,6 +495,28 @@ class DesktopKaraokeHttpServer(
     .nav-btn.active { color: var(--accent-blue); }
     .badge-count { position: absolute; top: 1px; right: 18%; background: var(--accent-gold); color: #080B12; font-size: 0.65rem; font-weight: 900; border-radius: 10px; padding: 1px 5px; }
 
+    /* Party Tab, Check-In Bar & Modals */
+    .checkin-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; background: linear-gradient(135deg, rgba(0,191,255,0.08), rgba(0,245,160,0.08)); border: 1.2px solid #2A3F66; border-radius: 10px; padding: 7px 10px; }
+    .checkin-pill { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 800; color: var(--accent-gold); cursor: pointer; }
+    .checkin-actions { display: flex; align-items: center; gap: 6px; }
+    .btn-mini-pill { background: #162035; border: 1px solid var(--accent-blue); color: var(--accent-blue); border-radius: 8px; padding: 4px 8px; font-size: 0.72rem; font-weight: 800; cursor: pointer; }
+    .btn-mini-pill.gold { border-color: var(--accent-gold); color: var(--accent-gold); }
+    .party-card { background: var(--card-bg); border: 1.5px solid var(--card-border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+    .party-title { font-size: 0.84rem; font-weight: 900; color: var(--accent-blue); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+    .react-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+    .btn-react { background: #141B2D; border: 1.2px solid #2A3B5E; border-radius: 10px; padding: 9px 4px; color: #FFF; font-size: 0.72rem; font-weight: 800; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 3px; }
+    .btn-react span { font-size: 1.35rem; }
+    .btn-react:active { transform: scale(0.92); border-color: var(--accent-gold); }
+    .star-row { display: flex; justify-content: center; gap: 8px; margin: 8px 0; }
+    .btn-star { background: #161F33; border: 1.5px solid #2C3D5E; color: #64748B; border-radius: 10px; width: 46px; height: 42px; font-size: 1.4rem; cursor: pointer; }
+    .btn-star.active-star { background: rgba(255,215,0,0.16); border-color: var(--accent-gold); color: var(--accent-gold); box-shadow: 0 0 12px rgba(255,215,0,0.35); }
+    .greet-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .btn-preset { background: #151E32; border: 1px solid #2C4166; color: #E2E8F0; border-radius: 14px; padding: 5px 10px; font-size: 0.72rem; font-weight: 700; cursor: pointer; }
+    .avatar-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 10px; }
+    .avatar-opt { background: #161F33; border: 1.5px solid #2B3B5E; border-radius: 10px; padding: 8px; font-size: 1.3rem; cursor: pointer; text-align: center; }
+    .avatar-opt.selected { border-color: var(--accent-gold); background: rgba(255,215,0,0.16); }
+    .roster-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: #141B2D; border: 1px solid #25334F; border-radius: 10px; margin-bottom: 6px; }
+
     /* Toast Notification */
     .toast { position: fixed; bottom: 82px; left: 50%; transform: translateX(-50%); background: var(--accent-green); color: #080B12; padding: 8px 18px; border-radius: 20px; font-weight: 800; font-size: 0.85rem; opacity: 0; transition: opacity 0.3s; pointer-events: none; z-index: 200; box-shadow: 0 4px 16px rgba(0,245,160,0.5); }
     .toast.show { opacity: 1; }
@@ -326,6 +527,9 @@ class DesktopKaraokeHttpServer(
     <div class="brand">
       <div class="logo">🎤 BOS-SING KARAOKE <span>PC</span></div>
       <div style="display:flex; align-items:center; gap:6px;">
+        <div id="roleBadge" class="role-badge guest" onclick="openAdminModal()" title="Tap to unlock Host Admin">
+          <span id="roleIcon">👤</span><span id="roleText">GUEST</span>
+        </div>
         <div class="host-pill" id="coinStatusPill" onclick="sendCtrl('insert_coin')" style="cursor:pointer; border-color:var(--accent-gold); color:var(--accent-gold);">🪙 Freeplay</div>
         <div class="host-pill"><div class="pulse-dot"></div> CONNECTED</div>
       </div>
@@ -335,27 +539,47 @@ class DesktopKaraokeHttpServer(
       <div class="now-meta" id="nowPlayingArtist">Host: Standby</div>
       <div class="progress-bar-bg"><div class="progress-bar-fill" id="nowProgress"></div></div>
       <div class="deck-controls">
+        <button class="btn-deck" onclick="sendCtrl('prev')">⏮ PREV</button>
         <button class="btn-deck" onclick="sendCtrl('play_pause')">⏯ PLAY</button>
-        <button class="btn-deck btn-stop" onclick="sendCtrl('stop')">⏹ STOP</button>
-        <button class="btn-deck" onclick="sendCtrl('key_down')">- KEY</button>
-        <button class="btn-deck" onclick="sendCtrl('key_up')">+ KEY</button>
+        <button class="btn-deck btn-stop" id="btnStopRemote" onclick="sendCtrl('stop')">🔒 STOP</button>
+        <button class="btn-deck" id="btnSkipRemote" onclick="sendCtrl('next')">🔒 SKIP</button>
       </div>
       <div class="deck-controls" style="margin-top:6px;">
-        <button class="btn-deck" id="btnMelodyRemote" onclick="sendCtrl('toggle_melody')">🎵 Guide: ON</button>
+        <button class="btn-deck" onclick="sendCtrl('key_down')">- KEY</button>
+        <button class="btn-deck" onclick="sendCtrl('key_up')">+ KEY</button>
         <button class="btn-deck" onclick="sendCtrl('tempo_down')">TEM -</button>
         <button class="btn-deck" onclick="sendCtrl('tempo_up')">TEM +</button>
-        <button class="btn-deck" id="btnCoinRemote" onclick="sendCtrl('insert_coin')" style="border-color:var(--accent-gold); color:var(--accent-gold);">🪙 +Coin</button>
+      </div>
+      <div class="deck-controls" style="margin-top:6px;">
+        <button class="btn-deck" id="btnMelodyRemote" onclick="sendCtrl('cycle_melody')" style="grid-column: span 4;">🎵 Guide: AUTO</button>
+        <button class="btn-deck" id="btnMuteRemote" onclick="sendCtrl('toggle_mute')" style="display:none;">🔊 MUTE</button>
+        <button class="btn-deck" id="btnVolDownRemote" onclick="sendCtrl('vol_down')" style="display:none;">🔉 VOL -</button>
+        <button class="btn-deck" id="btnVolUpRemote" onclick="sendCtrl('vol_up')" style="display:none;">🔊 VOL +</button>
+      </div>
+      <div class="deck-controls" style="margin-top:6px;">
+        <button class="btn-deck" onclick="sendCtrl('cycle_bgv')">🎬 BGV</button>
+        <button class="btn-deck" onclick="triggerFx('cheer')">🏆 CHEER</button>
+        <button class="btn-deck" id="btnCoinRemote" onclick="sendCtrl('insert_coin')" style="grid-column: span 2; border-color:var(--accent-gold); color:var(--accent-gold);">🪙 +Coin</button>
       </div>
     </div>
   </header>
 
   <div class="container">
+    <!-- GUEST CHECK-IN BAR (Persistent Across Songbook & Party) -->
+    <div class="checkin-bar">
+      <div class="checkin-pill" onclick="openCheckInModal()">
+        <span id="singerAvatarDisplay">🎤</span>
+        <span id="singerDisplayName">Guest</span>
+        <span style="font-size:0.7rem; color:var(--text-dim); font-weight:600;">(Tap to Check In)</span>
+      </div>
+      <div class="checkin-actions">
+        <button class="btn-mini-pill gold" onclick="openCheckInModal()">Check In</button>
+        <button class="btn-mini-pill" onclick="openRosterModal()">Roster (<span id="rosterCountLabel">0</span>)</button>
+      </div>
+    </div>
+
     <!-- TAB 1: SONGBOOK -->
     <div class="tab-content active" id="tab-songs">
-      <div class="singer-bar">
-        <span>👤 Singer:</span>
-        <input type="text" class="singer-input" id="singerNameInput" placeholder="Enter your name..." value="Guest 📱" onchange="saveSingerName()">
-      </div>
       <input type="text" class="search-box" id="searchBox" placeholder="Search 47,000+ songs, artists, or #..." oninput="onSearch()">
       <div id="songsList"></div>
     </div>
@@ -364,25 +588,73 @@ class DesktopKaraokeHttpServer(
     <div class="tab-content" id="tab-queue">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
         <span style="font-size:0.9rem; font-weight:800; color:var(--accent-gold);">📋 RESERVATION PLAYLIST</span>
-        <button class="btn-act" style="background:#26161C; color:#FF8A80;" onclick="clearAllQueue()">Clear All</button>
+        <div id="adminQueueActions" style="display:none;">
+          <button class="btn-act" style="background:#26161C; color:#FF8A80;" onclick="clearAllQueue()">Clear All</button>
+        </div>
       </div>
       <div id="queueList"></div>
     </div>
 
-    <!-- TAB 3: DJ SOUNDBOARD -->
-    <div class="tab-content" id="tab-drops">
-      <div style="font-size:0.85rem; font-weight:800; color:var(--accent-blue); margin-bottom:6px; text-align:center;">
-        🎛️ PARTY DJ SOUNDBOARD (LIVE PC FX)
+    <!-- TAB 3: PARTY CROWD (Reactions + Rating + TV Greeting + DJ Drops) -->
+    <div class="tab-content" id="tab-party">
+      <div class="party-card">
+        <div class="party-title">
+          <span>🔥 LIVE STAGE REACTIONS</span>
+          <span id="partyComboBadge" style="color:var(--accent-gold); font-size:0.76rem;">Ready</span>
+        </div>
+        <div class="react-grid">
+          <button class="btn-react" onclick="sendReaction('🔥','Fire')"><span>🔥</span>Fire</button>
+          <button class="btn-react" onclick="sendReaction('👏','Clap')"><span>👏</span>Clap</button>
+          <button class="btn-react" onclick="sendReaction('❤️','Heart')"><span>❤️</span>Heart</button>
+          <button class="btn-react" onclick="sendReaction('⭐','Star')"><span>⭐</span>Star</button>
+          <button class="btn-react" onclick="sendReaction('😂','Laugh')"><span>😂</span>Laugh</button>
+          <button class="btn-react" onclick="sendReaction('🎺','Horn')"><span>🎺</span>AirHorn</button>
+          <button class="btn-react" onclick="sendReaction('🎉','Party')"><span>🎉</span>Party</button>
+          <button class="btn-react" onclick="sendReaction('👑','Boss')"><span>👑</span>Boss</button>
+        </div>
       </div>
-      <div class="dj-grid">
-        <div class="dj-pad pad-airhorn" onclick="triggerFx('horn')"><span>🎺</span>AIRHORN</div>
-        <div class="dj-pad pad-applause" onclick="triggerFx('applause')"><span>👏</span>APPLAUSE</div>
-        <div class="dj-pad pad-laugh" onclick="triggerFx('laugh')"><span>😂</span>LAUGH</div>
-        <div class="dj-pad pad-cheer" onclick="triggerFx('cheer')"><span>🏆</span>CHEER</div>
-        <div class="dj-pad pad-buzzer" onclick="triggerFx('buzzer')"><span>🚨</span>BUZZER</div>
-        <div class="dj-pad pad-fahhh" onclick="triggerFx('fahhh')"><span>💥</span>FAHHH</div>
-        <div class="dj-pad pad-buseng" onclick="triggerFx('buseng')"><span>🌟</span>BUSENG</div>
-        <div class="dj-pad pad-2beses" onclick="triggerFx('2beses')"><span>⚡</span>2 BESES</div>
+
+      <div class="party-card">
+        <div class="party-title">
+          <span>⭐ CROWD JUDGE RATING</span>
+          <span id="crowdRatingLiveText" style="color:var(--accent-green); font-size:0.74rem;">No votes yet</span>
+        </div>
+        <div class="star-row">
+          <button class="btn-star" onclick="submitJudgeRating(1)">★</button>
+          <button class="btn-star" onclick="submitJudgeRating(2)">★</button>
+          <button class="btn-star" onclick="submitJudgeRating(3)">★</button>
+          <button class="btn-star" onclick="submitJudgeRating(4)">★</button>
+          <button class="btn-star" onclick="submitJudgeRating(5)">★</button>
+        </div>
+        <div id="judgeFeedback" style="text-align:center; font-size:0.75rem; color:var(--text-dim);">Tap 1-5 stars to rate the current singer!</div>
+      </div>
+
+      <div class="party-card">
+        <div class="party-title"><span>💌 TV GREETING MARQUEE</span></div>
+        <div class="greet-presets">
+          <button class="btn-preset" onclick="sendGreetingMsg('Happy Birthday! 🎉')">🎂 Happy Birthday!</button>
+          <button class="btn-preset" onclick="sendGreetingMsg('Cheers! Tagay na! 🍻')">🍻 Cheers!</button>
+          <button class="btn-preset" onclick="sendGreetingMsg('Encore! One More Song! 🎤')">🎤 Encore!</button>
+          <button class="btn-preset" onclick="sendGreetingMsg('Birit Pa More! 🔥')">🔥 Birit Pa More!</button>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <input type="text" class="search-box" id="greetingInput" placeholder="Send a shoutout to the TV stage..." style="margin-bottom:0; flex:1; padding:8px 12px; font-size:14px;">
+          <button class="btn-act btn-act-rsv" style="padding:0 14px;" onclick="sendGreetingFromInput()">SEND</button>
+        </div>
+      </div>
+
+      <div class="party-card" id="tab-drops">
+        <div class="party-title"><span>🎛️ PARTY DJ SOUNDBOARD</span></div>
+        <div class="dj-grid">
+          <div class="dj-pad pad-airhorn" onclick="triggerFx('horn')"><span>🎺</span>AIRHORN</div>
+          <div class="dj-pad pad-applause" onclick="triggerFx('applause')"><span>👏</span>APPLAUSE</div>
+          <div class="dj-pad pad-laugh" onclick="triggerFx('laugh')"><span>😂</span>LAUGH</div>
+          <div class="dj-pad pad-cheer" onclick="triggerFx('cheer')"><span>🏆</span>CHEER</div>
+          <div class="dj-pad pad-buzzer" onclick="triggerFx('buzzer')"><span>🚨</span>BUZZER</div>
+          <div class="dj-pad pad-fahhh" onclick="triggerFx('fahhh')"><span>💥</span>FAHHH</div>
+          <div class="dj-pad pad-buseng" onclick="triggerFx('buseng')"><span>🌟</span>BUSENG</div>
+          <div class="dj-pad pad-2beses" onclick="triggerFx('2beses')"><span>⚡</span>2 BESES</div>
+        </div>
       </div>
     </div>
 
@@ -439,11 +711,67 @@ class DesktopKaraokeHttpServer(
   <nav>
     <button class="nav-btn active" id="btn-tab-songs" onclick="switchTab('songs')"><span>🎵</span>Songbook</button>
     <button class="nav-btn" id="btn-tab-queue" onclick="switchTab('queue')"><span>📋</span>Queue<div class="badge-count" id="queueBadge" style="display:none;">0</div></button>
-    <button class="nav-btn" id="btn-tab-drops" onclick="switchTab('drops')"><span>🎛️</span>DJ Drops</button>
+    <button class="nav-btn" id="btn-tab-party" onclick="switchTab('party')"><span>🎉</span>Party</button>
     <button class="nav-btn" id="btn-tab-lyrics" onclick="switchTab('lyrics')"><span>🎤</span>Lyrics</button>
     <button class="nav-btn" id="btn-tab-numpad" onclick="switchTab('numpad')"><span>🔢</span>Numpad</button>
     <button class="nav-btn" id="btn-tab-favs" onclick="switchTab('favs')"><span>❤️</span>Favs</button>
   </nav>
+
+  <!-- GUEST CHECK-IN MODAL -->
+  <div class="modal-overlay" id="checkInModal" onclick="if(event.target===this) closeCheckInModal()">
+    <div class="modal-card" style="border-color:var(--accent-blue);">
+      <div class="modal-header" style="border-bottom-color:var(--accent-blue);">
+        <h2 style="color:var(--accent-blue);">🎤 Guest Singer Check-In</h2>
+        <button class="btn-close" onclick="closeCheckInModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:0.78rem; color:var(--text-dim); margin-bottom:8px;">Pick a badge &amp; set your singer name once — it auto-fills reservations and shoutouts!</div>
+        <div class="avatar-grid" id="avatarPickerGrid">
+          <div class="avatar-opt selected" onclick="selectAvatar('🎤', this)">🎤</div>
+          <div class="avatar-opt" onclick="selectAvatar('🔥', this)">🔥</div>
+          <div class="avatar-opt" onclick="selectAvatar('👑', this)">👑</div>
+          <div class="avatar-opt" onclick="selectAvatar('⭐', this)">⭐</div>
+          <div class="avatar-opt" onclick="selectAvatar('🎧', this)">🎧</div>
+        </div>
+        <input type="text" class="search-box" id="checkInNameInput" placeholder="Enter your singer name..." style="border-color:var(--accent-green);" onkeydown="if(event.key==='Enter') submitCheckIn()">
+        <button type="button" class="btn-admin-unlock" style="background:linear-gradient(135deg,#00F5A0,#00BFFF);" onclick="submitCheckIn()">CHECK IN TO PARTY</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GUEST ROSTER MODAL -->
+  <div class="modal-overlay" id="rosterModal" onclick="if(event.target===this) closeRosterModal()">
+    <div class="modal-card" style="border-color:var(--accent-green);">
+      <div class="modal-header" style="border-bottom-color:var(--accent-green);">
+        <h2 style="color:var(--accent-green);">👥 Checked-In Guests</h2>
+        <button class="btn-close" onclick="closeRosterModal()">✕</button>
+      </div>
+      <div class="modal-body" id="rosterModalBody" style="max-height:55vh; overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="adminModal" onclick="if(event.target===this) closeAdminModal()">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>👑 Host Admin Login</h2>
+        <button class="btn-close" onclick="closeAdminModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="adminModalLoginSection">
+          <div style="font-size:0.80rem; color:var(--text-dim); margin-bottom:10px; line-height:1.4;">
+            Enter the Host Admin password to unlock Master Volume, Priority RSV, Skip, Stop, and Queue Management.
+          </div>
+          <input type="password" class="search-box" id="adminPasswordInput" placeholder="Enter Host Password (BosSingAdmin)" style="border-color:var(--accent-gold);" onkeydown="if(event.key==='Enter') submitAdminPassword()">
+          <button type="button" class="btn-admin-unlock" onclick="submitAdminPassword()">👑 UNLOCK HOST CONTROL</button>
+        </div>
+        <div id="adminModalActiveSection" style="display:none; text-align:center; padding:8px 0;">
+          <div style="font-size:1.1rem; font-weight:800; color:var(--accent-gold); margin-bottom:6px;">👑 Host Admin Active</div>
+          <div style="font-size:0.80rem; color:var(--text-dim); margin-bottom:14px;">You have full Host Admin privileges on this device.</div>
+          <button type="button" class="btn-admin-logout" onclick="logoutAdmin()">Log Out to Guest Mode</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div class="toast" id="toast">Song Reserved!</div>
 
@@ -451,24 +779,301 @@ class DesktopKaraokeHttpServer(
     let searchTimer = null;
     let numpadBuffer = '';
     let currentQueue = [];
+    let latestPresence = [];
+    let isAdmin = false;
+    let adminKey = sessionStorage.getItem('bossing_admin_key') || '';
+    let activeServerSessionId = '';
     let favorites = JSON.parse(localStorage.getItem('bossing_favs') || '[]');
-
-    function saveSingerName() {
-      const name = document.getElementById('singerNameInput').value.trim() || 'Guest 📱';
-      localStorage.setItem('bossing_singer', name);
+    let clientId = sessionStorage.getItem('bossing_client_id');
+    if (!clientId) {
+      clientId = 'web_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now();
+      sessionStorage.setItem('bossing_client_id', clientId);
     }
-    const savedSinger = localStorage.getItem('bossing_singer');
-    if (savedSinger) document.getElementById('singerNameInput').value = savedSinger;
+    let checkedInName = localStorage.getItem('bossing_singer') || '';
+    let checkedInAvatar = localStorage.getItem('bossing_avatar') || '🎤';
+    let lastRatedSongKey = '';
+    let hasRatedCurrentSong = false;
+
+    function getCurrentSingerName() {
+      return (checkedInName && checkedInName.trim()) ? checkedInName.trim() : 'Guest';
+    }
+
+    function refreshCheckInBar() {
+      const avEl = document.getElementById('singerAvatarDisplay');
+      const nameEl = document.getElementById('singerDisplayName');
+      if (avEl) avEl.innerText = checkedInAvatar || '🎤';
+      if (nameEl) nameEl.innerText = checkedInName ? checkedInName : 'Guest (Not Checked In)';
+    }
+
+    function openCheckInModal() {
+      const inp = document.getElementById('checkInNameInput');
+      if (inp) inp.value = checkedInName || '';
+      const mod = document.getElementById('checkInModal');
+      if (mod) mod.classList.add('open');
+      if (inp) setTimeout(() => inp.focus(), 100);
+    }
+
+    function closeCheckInModal() {
+      const mod = document.getElementById('checkInModal');
+      if (mod) mod.classList.remove('open');
+    }
+
+    function selectAvatar(av, el) {
+      checkedInAvatar = av;
+      document.querySelectorAll('.avatar-opt').forEach(node => node.classList.remove('selected'));
+      if (el) el.classList.add('selected');
+    }
+
+    async function submitCheckIn() {
+      const inp = document.getElementById('checkInNameInput');
+      const name = inp ? inp.value.trim() : '';
+      if (!name) {
+        showToast('Please enter your singer name');
+        return;
+      }
+      const oldName = checkedInName || '';
+      const res = await fetch('/api/checkin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ singerName: name, avatar: checkedInAvatar, clientId: clientId, oldName: oldName })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        checkedInName = name;
+        localStorage.setItem('bossing_singer', checkedInName);
+        localStorage.setItem('bossing_avatar', checkedInAvatar);
+        refreshCheckInBar();
+        closeCheckInModal();
+        showToast('Checked in as ' + checkedInAvatar + ' ' + checkedInName + '!');
+        updateStatus();
+      } else {
+        showToast(data.error || 'Could not check in');
+      }
+    }
+
+    function openRosterModal() {
+      renderRosterModal();
+      const mod = document.getElementById('rosterModal');
+      if (mod) mod.classList.add('open');
+    }
+
+    function closeRosterModal() {
+      const mod = document.getElementById('rosterModal');
+      if (mod) mod.classList.remove('open');
+    }
+
+    function renderRosterModal() {
+      const bodyEl = document.getElementById('rosterModalBody');
+      if (!bodyEl) return;
+      if (!latestPresence || latestPresence.length === 0) {
+        bodyEl.innerHTML = '<div style="text-align:center; color:var(--text-dim); padding:16px;">No guests checked in yet.</div>';
+        return;
+      }
+      bodyEl.innerHTML = latestPresence.map(g => {
+        const name = g.singerName || g.name || 'Guest';
+        const av = g.avatar || '🎤';
+        const dot = g.isOnline ? '<span style="color:var(--accent-green);">● Online</span>' : '<span style="color:var(--text-dim);">○ Away</span>';
+        const rmBtn = (isAdmin && name && name !== 'Guest')
+          ? '<button class="btn-act" style="background:#26161C; color:#FF8A80;" onclick="removeSingerFromRoster(\'' + escapeJs(name) + '\')">Remove</button>'
+          : '';
+        return '<div class="roster-row">' +
+          '<div><span style="font-size:1.1rem; margin-right:6px;">' + escapeHtml(av) + '</span><b>' + escapeHtml(name) + '</b> <span style="font-size:0.72rem; margin-left:6px;">' + dot + '</span></div>' +
+          rmBtn +
+        '</div>';
+      }).join('');
+    }
+
+    async function removeSingerFromRoster(singerName) {
+      if (!isAdmin) return;
+      const res = await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'remove_singer', singerName: singerName, adminKey: adminKey, clientId: clientId })
+      });
+      if (res.ok) {
+        showToast('Removed ' + singerName);
+        updateStatus();
+      }
+    }
+
+    function normalizeSingerForOwnership(raw) {
+      return (raw || '')
+        .trim()
+        .replace(/^[^\p{L}\p{N}]+/u, '')
+        .replace(/[^\p{L}\p{N}]+$/u, '')
+        .trim()
+        .toLowerCase();
+    }
+
+    function isQueueOwner(itemSinger) {
+      const normItem = normalizeSingerForOwnership(itemSinger);
+      const normMe = normalizeSingerForOwnership(getCurrentSingerName());
+      return !!normItem && !!normMe && normItem === normMe;
+    }
+
+    function setAdminState(active) {
+      isAdmin = !!active;
+      const badge = document.getElementById('roleBadge');
+      const roleIcon = document.getElementById('roleIcon');
+      const roleText = document.getElementById('roleText');
+      if (badge && roleIcon && roleText) {
+        badge.className = isAdmin ? 'role-badge admin' : 'role-badge guest';
+        roleIcon.innerText = isAdmin ? '👑' : '👤';
+        roleText.innerText = isAdmin ? 'ADMIN' : 'GUEST';
+      }
+      const btnStop = document.getElementById('btnStopRemote');
+      if (btnStop) {
+        btnStop.innerText = isAdmin ? '⏹ STOP' : '🔒 STOP';
+        btnStop.classList.toggle('btn-locked', !isAdmin);
+      }
+      const btnSkip = document.getElementById('btnSkipRemote');
+      if (btnSkip) {
+        btnSkip.innerText = isAdmin ? '⏭ SKIP' : '🔒 SKIP';
+        btnSkip.classList.toggle('btn-locked', !isAdmin);
+      }
+      const melBtn = document.getElementById('btnMelodyRemote');
+      const muteBtn = document.getElementById('btnMuteRemote');
+      const volDownBtn = document.getElementById('btnVolDownRemote');
+      const volUpBtn = document.getElementById('btnVolUpRemote');
+      if (melBtn) melBtn.style.gridColumn = isAdmin ? 'span 1' : 'span 4';
+      [muteBtn, volDownBtn, volUpBtn].forEach(el => {
+        if (el) el.style.display = isAdmin ? 'block' : 'none';
+      });
+      const qActions = document.getElementById('adminQueueActions');
+      if (qActions) qActions.style.display = isAdmin ? 'block' : 'none';
+      const loginSec = document.getElementById('adminModalLoginSection');
+      const activeSec = document.getElementById('adminModalActiveSection');
+      if (loginSec && activeSec) {
+        loginSec.style.display = isAdmin ? 'none' : 'block';
+        activeSec.style.display = isAdmin ? 'block' : 'none';
+      }
+      document.querySelectorAll('.btn-priority-rsv').forEach(btn => {
+        btn.innerText = isAdmin ? '⚡ 1st' : '🔒 1st';
+        btn.classList.toggle('btn-locked', !isAdmin);
+      });
+      if (document.getElementById('tab-queue').classList.contains('active')) {
+        renderQueue();
+      }
+      if (document.getElementById('rosterModal').classList.contains('open')) {
+        renderRosterModal();
+      }
+    }
+
+    function openAdminModal() {
+      const loginSec = document.getElementById('adminModalLoginSection');
+      const activeSec = document.getElementById('adminModalActiveSection');
+      if (loginSec && activeSec) {
+        loginSec.style.display = isAdmin ? 'none' : 'block';
+        activeSec.style.display = isAdmin ? 'block' : 'none';
+      }
+      const inp = document.getElementById('adminPasswordInput');
+      if (inp && !isAdmin) {
+        inp.value = '';
+        setTimeout(() => inp.focus(), 120);
+      }
+      const mod = document.getElementById('adminModal');
+      if (mod) mod.classList.add('open');
+    }
+
+    function closeAdminModal() {
+      const mod = document.getElementById('adminModal');
+      if (mod) mod.classList.remove('open');
+    }
+
+    async function checkAdminToken(key) {
+      if (!key) return false;
+      try {
+        const res = await fetch('/api/admin/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          activeServerSessionId = data.sessionId || activeServerSessionId;
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    async function initAdminMode() {
+      const urlParams = new URLSearchParams(window.location.search);
+      const urlKey = urlParams.get('admin_key') || urlParams.get('admin');
+      if (urlKey) {
+        adminKey = urlKey;
+        sessionStorage.setItem('bossing_admin_key', adminKey);
+      } else {
+        adminKey = sessionStorage.getItem('bossing_admin_key') || '';
+      }
+      localStorage.removeItem('bossing_admin_key');
+      if (adminKey && await checkAdminToken(adminKey)) {
+        setAdminState(true);
+      } else {
+        if (adminKey) {
+          adminKey = '';
+          sessionStorage.removeItem('bossing_admin_key');
+        }
+        setAdminState(false);
+      }
+      if (urlParams.has('admin_login') && !isAdmin) {
+        setTimeout(openAdminModal, 250);
+      }
+    }
+
+    async function submitAdminPassword() {
+      const inp = document.getElementById('adminPasswordInput');
+      const pass = inp ? inp.value.trim() : '';
+      if (!pass) {
+        showToast('Please enter Host Password');
+        return;
+      }
+      try {
+        const res = await fetch('/api/admin/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pass })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          adminKey = pass;
+          activeServerSessionId = data.sessionId || '';
+          sessionStorage.setItem('bossing_admin_key', adminKey);
+          setAdminState(true);
+          closeAdminModal();
+          showToast('👑 Host Admin Unlocked!');
+          updateStatus();
+        } else {
+          showToast('❌ ' + (data.message || 'Incorrect Host Password'));
+        }
+      } catch (_) {
+        showToast('Verification failed');
+      }
+    }
+
+    function logoutAdmin(showMsg = true, msg = 'Switched to Guest Mode') {
+      adminKey = '';
+      activeServerSessionId = '';
+      sessionStorage.removeItem('bossing_admin_key');
+      localStorage.removeItem('bossing_admin_key');
+      setAdminState(false);
+      closeAdminModal();
+      if (showMsg) showToast(msg);
+      updateStatus();
+    }
+
+    refreshCheckInBar();
 
     function switchTab(tabId) {
+      const targetId = (tabId === 'drops') ? 'party' : tabId;
       document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
       document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
-      const content = document.getElementById('tab-' + tabId);
-      const btn = document.getElementById('btn-tab-' + tabId);
+      const content = document.getElementById('tab-' + targetId);
+      const btn = document.getElementById('btn-tab-' + targetId);
       if (content) content.classList.add('active');
       if (btn) btn.classList.add('active');
-      if (tabId === 'queue') renderQueue();
-      if (tabId === 'favs') renderFavorites();
+      if (targetId === 'queue') renderQueue();
+      if (targetId === 'favs') renderFavorites();
     }
 
     function onSearch() {
@@ -492,26 +1097,35 @@ class DesktopKaraokeHttpServer(
             '<div class="song-actions">' +
               '<button class="btn-fav ' + (isFav ? 'active' : '') + '" onclick="toggleFav(' + s.number + ', \'' + escapeJs(s.title) + '\', \'' + escapeJs(s.artist) + '\')">' + (isFav ? '❤️' : '🤍') + '</button>' +
               '<button class="btn-act btn-act-play" onclick="playNow(' + s.number + ', \'' + escapeJs(s.title) + '\')">▶ Sing</button>' +
-              '<button class="btn-act btn-act-rsv" onclick="reserve(' + s.number + ', \'' + escapeJs(s.title) + '\')">＋ RSV</button>' +
+              '<button class="btn-act btn-priority-rsv' + (isAdmin ? '' : ' btn-locked') + '" style="background:var(--accent-gold); color:#080B12;" onclick="reserve(' + s.number + ', \'' + escapeJs(s.title) + '\', true)">' + (isAdmin ? '⚡ 1st' : '🔒 1st') + '</button>' +
+              '<button class="btn-act btn-act-rsv" onclick="reserve(' + s.number + ', \'' + escapeJs(s.title) + '\', false)">＋ RSV</button>' +
             '</div>' +
           '</div>';
         }).join('');
       }, 100);
     }
 
-    async function reserve(num, title) {
-      const singer = document.getElementById('singerNameInput').value.trim() || 'Guest 📱';
+    async function reserve(num, title, isFirst) {
+      if (isFirst && !isAdmin) {
+        showToast('🔒 Host Admin required for Priority RSV');
+        openAdminModal();
+        return;
+      }
+      const singer = getCurrentSingerName();
       const res = await fetch('/api/reserve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ songNumber: num, singerName: singer })
+        body: JSON.stringify({ songNumber: num, singerName: singer, isFirst: !!isFirst, adminKey: adminKey })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        showToast('Reserved #' + num + ' ' + title);
+      if (res.ok && data.success !== false) {
+        showToast((isFirst ? 'Priority Reserved #' : 'Reserved #') + num + ' ' + title);
         vibrate([30]);
+      } else if (res.status === 403) {
+        showToast('🔒 ' + (data.error || 'Host Admin required'));
+        openAdminModal();
       } else {
-        showToast(data.message || '⚠️ Insert coin to reserve!');
+        showToast(data.error || data.message || '⚠️ Insert coin to reserve!');
         vibrate([60, 40, 60]);
       }
     }
@@ -520,15 +1134,82 @@ class DesktopKaraokeHttpServer(
       const res = await fetch('/api/play_now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ songNumber: num })
+        body: JSON.stringify({ songNumber: num, singerName: getCurrentSingerName(), clientId: clientId, adminKey: adminKey })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      if (res.ok && data.success !== false) {
         showToast('Playing #' + num + ' ' + title);
         vibrate([40, 30, 40]);
       } else {
-        showToast(data.message || '⚠️ Insert coin to play!');
+        showToast(data.error || data.message || '⚠️ Insert coin to play!');
         vibrate([60, 40, 60]);
+      }
+    }
+
+    async function sendReaction(emoji, label) {
+      vibrate([28]);
+      const res = await fetch('/api/reaction', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emoji: emoji, label: label, sender: getCurrentSingerName(), clientId: clientId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 429) {
+        showToast('Slow down a bit!');
+      } else if (res.ok) {
+        showToast(emoji + ' ' + label + (data.comboCount >= 3 ? ' (' + data.comboCount + 'x HYPE!)' : ''));
+      }
+    }
+
+    async function sendGreetingMsg(msg) {
+      const clean = (msg || '').trim();
+      if (!clean) {
+        showToast('Enter a shoutout message first');
+        return;
+      }
+      const res = await fetch('/api/greeting', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: clean, senderName: getCurrentSingerName(), clientId: clientId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        const inp = document.getElementById('greetingInput');
+        if (inp) inp.value = '';
+        showToast('💌 Shoutout queued for TV Stage!');
+      } else {
+        showToast(data.error || 'Could not send greeting');
+      }
+    }
+
+    function sendGreetingFromInput() {
+      const inp = document.getElementById('greetingInput');
+      if (inp) sendGreetingMsg(inp.value);
+    }
+
+    async function submitJudgeRating(stars) {
+      if (hasRatedCurrentSong) {
+        showToast('You already rated this performance!');
+        return;
+      }
+      vibrate([35, 30, 35]);
+      const res = await fetch('/api/rate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rating: stars, clientId: clientId, guestName: getCurrentSingerName() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        hasRatedCurrentSong = true;
+        document.querySelectorAll('.btn-star').forEach((btn, i) => {
+          btn.classList.toggle('active-star', i < stars);
+        });
+        const fb = document.getElementById('judgeFeedback');
+        if (fb) fb.innerText = 'Rated ' + stars + '/5 Stars — Thank you, Judge!';
+        showToast('⭐ Rated ' + stars + '/5 Stars!');
+        updateStatus();
+      } else {
+        showToast(data.error || 'Rating failed');
       }
     }
 
@@ -582,8 +1263,9 @@ class DesktopKaraokeHttpServer(
         container.innerHTML = '<div style="text-align:center; color:var(--text-dim); padding:24px;">No songs in queue.<br>Browse songbook to reserve!</div>';
         return;
       }
-      container.innerHTML = currentQueue.map((q, idx) => 
-        '<div class="queue-item">' +
+      container.innerHTML = currentQueue.map((q, idx) => {
+        const canRemove = isAdmin || isQueueOwner(q.singerName);
+        return '<div class="queue-item">' +
           '<div class="queue-rank">#' + (idx + 1) + '</div>' +
           '<div class="queue-meta">' +
             '<div class="song-name">#' + String(q.number).padStart(6, '0') + ' ' + escapeHtml(q.title) + '</div>' +
@@ -591,38 +1273,64 @@ class DesktopKaraokeHttpServer(
             '<div class="queue-singer">👤 ' + escapeHtml(q.singerName || 'Guest') + '</div>' +
           '</div>' +
           '<div>' +
-            (idx > 0 ? '<button class="btn-queue-ctrl" onclick="moveQueue(' + idx + ',' + (idx - 1) + ')">▲</button>' : '') +
-            (idx < currentQueue.length - 1 ? '<button class="btn-queue-ctrl" onclick="moveQueue(' + idx + ',' + (idx + 1) + ')">▼</button>' : '') +
-            '<button class="btn-queue-ctrl btn-del" onclick="removeQueue(' + idx + ')">✕</button>' +
+            (isAdmin && idx > 0 ? '<button class="btn-queue-ctrl" onclick="moveQueue(' + idx + ',' + (idx - 1) + ')">▲</button>' : '') +
+            (isAdmin && idx < currentQueue.length - 1 ? '<button class="btn-queue-ctrl" onclick="moveQueue(' + idx + ',' + (idx + 1) + ')">▼</button>' : '') +
+            (canRemove ? '<button class="btn-queue-ctrl btn-del" onclick="removeQueue(' + idx + ')">✕</button>' : '') +
           '</div>' +
-        '</div>'
-      ).join('');
+        '</div>';
+      }).join('');
     }
 
     async function removeQueue(idx) {
-      await fetch('/api/queue/remove', {
+      const res = await fetch('/api/queue/remove', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: idx })
+        body: JSON.stringify({ index: idx, singerName: getCurrentSingerName(), adminKey: adminKey })
       });
-      showToast('Removed from queue');
-      updateStatus();
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success !== false) {
+        showToast('Removed from queue');
+        updateStatus();
+      } else {
+        showToast('🔒 ' + (data.error || 'Only Host Admin or owner can remove'));
+      }
     }
 
     async function moveQueue(from, to) {
-      await fetch('/api/queue/move', {
+      if (!isAdmin) {
+        openAdminModal();
+        return;
+      }
+      const res = await fetch('/api/queue/move', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fromIndex: from, toIndex: to })
+        body: JSON.stringify({ fromIndex: from, toIndex: to, adminKey: adminKey })
       });
+      if (res.status === 403) {
+        openAdminModal();
+        return;
+      }
       updateStatus();
     }
 
     async function clearAllQueue() {
+      if (!isAdmin) {
+        openAdminModal();
+        return;
+      }
       if (!confirm('Clear all queued songs?')) return;
-      await fetch('/api/queue/clear', { method: 'POST' });
-      showToast('Queue cleared');
-      updateStatus();
+      const res = await fetch('/api/queue/clear', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminKey: adminKey })
+      });
+      if (res.ok) {
+        showToast('Queue cleared');
+        updateStatus();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast('🔒 ' + (data.error || 'Host Admin required'));
+      }
     }
 
     function pressNum(d) {
@@ -670,12 +1378,24 @@ class DesktopKaraokeHttpServer(
     }
 
     async function sendCtrl(action) {
+      const adminOnlyActions = ['stop', 'next', 'skip', 'next_song', 'clear_queue', 'toggle_mute', 'mute', 'vol_down', 'vol_up'];
+      if (!isAdmin && (adminOnlyActions.includes(action) || action.startsWith('vol_'))) {
+        showToast('🔒 Host Admin login required');
+        openAdminModal();
+        return;
+      }
       vibrate([25]);
-      await fetch('/api/control', {
+      const res = await fetch('/api/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: action })
+        body: JSON.stringify({ action: action, singerName: getCurrentSingerName(), adminKey: adminKey })
       });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403 || data.success === false) {
+        showToast('🔒 ' + (data.error || 'Host Admin required'));
+        if (res.status === 403) openAdminModal();
+        return;
+      }
       updateStatus();
     }
 
@@ -699,26 +1419,68 @@ class DesktopKaraokeHttpServer(
 
     async function updateStatus() {
       try {
-        const res = await fetch('/api/status');
+        const res = await fetch('/api/status?clientId=' + encodeURIComponent(clientId) + '&singer=' + encodeURIComponent(checkedInName || '') + '&avatar=' + encodeURIComponent(checkedInAvatar || '🎤'));
         const d = await res.json();
+
+        if (d.sessionId) {
+          if (activeServerSessionId && d.sessionId !== activeServerSessionId && isAdmin) {
+            logoutAdmin(true, 'Host restarted — switched to Guest Mode');
+            return;
+          }
+          activeServerSessionId = d.sessionId;
+        }
+
+        // Sync roster & party indicators
+        latestPresence = Array.isArray(d.guestPresence) ? d.guestPresence : [];
+        const rcEl = document.getElementById('rosterCountLabel');
+        if (rcEl) rcEl.innerText = String(latestPresence.length);
+        if (document.getElementById('rosterModal') && document.getElementById('rosterModal').classList.contains('open')) {
+          renderRosterModal();
+        }
+        const comboEl = document.getElementById('partyComboBadge');
+        if (comboEl) {
+          comboEl.innerText = (d.reactionCombo && d.reactionCombo >= 3) ? ('🔥 ' + d.reactionCombo + 'x HYPE!') : 'Ready';
+        }
+        const crEl = document.getElementById('crowdRatingLiveText');
+        if (crEl && d.crowdRating) {
+          crEl.innerText = d.crowdRating.count > 0
+            ? ('⭐ ' + d.crowdRating.average.toFixed(1) + '/5 (' + d.crowdRating.count + ' votes)')
+            : 'No votes yet';
+        }
+        const songKey = (d.currentNumber || 0) + '|' + (d.currentSong || '');
+        if (songKey !== lastRatedSongKey) {
+          lastRatedSongKey = songKey;
+          hasRatedCurrentSong = false;
+          document.querySelectorAll('.btn-star').forEach(btn => btn.classList.remove('active-star'));
+          const fb = document.getElementById('judgeFeedback');
+          if (fb) fb.innerText = 'Tap 1-5 stars to rate the current singer!';
+        }
 
         // Header Deck
         if (d.currentSong) {
           document.getElementById('nowPlayingTitle').innerText = d.currentSong;
           const kStr = d.currentKey ? ' [Key ' + (d.currentKey > 0 ? '+' : '') + d.currentKey + ']' : '';
           const tStr = d.currentTempo ? ' [Tempo ' + (d.currentTempo > 0 ? '+' : '') + (d.currentTempo * 2) + '%]' : '';
-          document.getElementById('nowPlayingArtist').innerText = (d.currentArtist || 'Playing') + kStr + tStr;
+          const vPct = Math.round((d.volume || 0) * 100);
+          const vStr = d.isMuted ? ' [MUTED]' : ' [Vol ' + vPct + '%]';
+          const singerStr = d.currentSinger ? ('🎤 ' + d.currentSinger + ' • ') : '';
+          document.getElementById('nowPlayingArtist').innerText = singerStr + (d.currentArtist || 'Playing') + kStr + tStr + vStr;
         }
 
-        // Deck Melody Guide & Coin Mode
-        if (d.isMelodyMuted) {
-          document.getElementById('btnMelodyRemote').innerText = '🎵 Guide: MUTED';
-          document.getElementById('btnMelodyRemote').style.color = 'var(--accent-gold)';
-          document.getElementById('btnMelodyRemote').style.borderColor = 'var(--accent-gold)';
-        } else {
-          document.getElementById('btnMelodyRemote').innerText = '🎵 Guide: ON';
-          document.getElementById('btnMelodyRemote').style.color = 'var(--accent-blue)';
-          document.getElementById('btnMelodyRemote').style.borderColor = 'var(--accent-blue)';
+        // Deck Melody Guide, Mute & Coin Mode
+        const gMode = d.melodyGuideMode || (d.isMelodyMuted ? 'OFF' : 'AUTO');
+        const melBtn = document.getElementById('btnMelodyRemote');
+        if (melBtn) {
+          melBtn.innerText = '🎵 Guide: ' + gMode;
+          melBtn.style.color = (gMode === 'OFF') ? 'var(--accent-gold)' : 'var(--accent-blue)';
+          melBtn.style.borderColor = (gMode === 'OFF') ? 'var(--accent-gold)' : 'var(--accent-blue)';
+        }
+
+        const muteBtn = document.getElementById('btnMuteRemote');
+        if (muteBtn) {
+          muteBtn.innerText = d.isMuted ? '🔇 MUTED' : '🔊 MUTE';
+          muteBtn.style.color = d.isMuted ? 'var(--accent-red)' : 'var(--accent-blue)';
+          muteBtn.style.borderColor = d.isMuted ? 'var(--accent-red)' : 'var(--accent-blue)';
         }
 
         if (d.isCoinMode) {
@@ -774,6 +1536,7 @@ class DesktopKaraokeHttpServer(
       } catch(e) {}
     }
 
+    initAdminMode();
     onSearch();
     setInterval(updateStatus, 80); // Smooth real-time teleprompter & queue polling
   </script>
@@ -786,9 +1549,17 @@ class DesktopKaraokeHttpServer(
     }
 
     private fun serveStatus(output: OutputStream) {
+        val nowMs = System.currentTimeMillis()
         val state = midiPlayer.playbackState.value
+        val settings = onGetStageSettings?.invoke()
         val json = JSONObject()
         json.put("sessionId", serverSessionId)
+        json.put("serverTimeMs", nowMs)
+        json.put("isServerRunning", isRunning.get())
+        json.put("serverUrl", serverUrl)
+        json.put("localIpAddress", localIpAddress)
+        json.put("activePort", activePort)
+        json.put("connectedGuests", getConnectedGuestCount())
         json.put("isPlaying", state.isPlaying)
         json.put("currentPositionMs", state.currentPositionMs)
         json.put("durationMs", state.durationMs)
@@ -797,16 +1568,40 @@ class DesktopKaraokeHttpServer(
         json.put("currentSong", state.currentSong?.title ?: "SELECT A SONG")
         json.put("currentArtist", state.currentSong?.artist ?: "Artist: Standby")
         json.put("currentNumber", state.currentSong?.songNumber ?: 0)
+        json.put("currentSinger", state.currentSinger ?: "")
         json.put("activeLine", state.activeLine?.text ?: "")
         json.put("nextLine", state.nextLine?.text ?: "")
         json.put("sweepProgress", state.sweepProgress)
         json.put("countdownRemaining", state.countdownRemaining)
         json.put("isScoreVisible", state.isScoreVisible)
         json.put("volume", state.volume)
+        json.put("masterVolume", state.volume)
+        json.put("isMuted", state.isMuted)
         json.put("isMelodyMuted", state.isMelodyMuted)
+        json.put("melodyGuideMode", midiPlayer.melodyGuideMode)
+        json.put("softGuideVolume", midiPlayer.softGuideVolume)
+        json.put("guideMelodyVolume", midiPlayer.guideMelodyVolume)
+        json.put("midiReverbLevel", midiPlayer.midiReverbLevel)
+        json.put("bassBoostDb", midiPlayer.bassBoostDb)
+        json.put("isVocalDuckingEnabled", midiPlayer.isVocalDuckingEnabled)
+        json.put("scoringDifficulty", midiPlayer.scoringDifficulty)
+        json.put("isCountdownEnabled", midiPlayer.isCountdownEnabled)
         json.put("isCoinMode", state.isCoinMode)
         json.put("coinCredits", state.coinCredits)
         json.put("hudMessage", midiPlayer.hudMessage.value ?: "")
+        json.put("currentBgv", onGetCurrentBgvName?.invoke() ?: "Default")
+        if (settings != null) {
+            json.put("isPitchGuideEnabled", settings.isPitchGuideEnabled)
+            json.put("is10FootStageModeEnabled", settings.is10FootStageModeEnabled)
+            json.put("isBgvEnabled", settings.isBgvEnabled)
+            json.put("bgvDimmerLevel", settings.bgvDimmerLevel)
+            json.put("isLyricScrimEnabled", settings.isLyricScrimEnabled)
+            json.put("isDuetBattleEnabled", settings.isDuetBattleEnabled)
+            json.put("duetPlayer1Name", settings.duetPlayer1Name)
+            json.put("duetPlayer2Name", settings.duetPlayer2Name)
+            json.put("lyricStylePreset", settings.lyricStylePreset)
+            json.put("lyricOutlineGlowIntensity", settings.lyricOutlineGlowIntensity)
+        }
 
         val scoreState = midiPlayer.pitchScorer.scoreState.value
         json.put("isMicEnabled", scoreState.isMicEnabled)
@@ -827,7 +1622,9 @@ class DesktopKaraokeHttpServer(
             json.put("scoreResult", scoreObj)
         }
 
+        // Queue & Up Next
         val qArr = JSONArray()
+        val queueSingers = mutableListOf<String>()
         synchronized(reservationQueue) {
             json.put("queueCount", reservationQueue.size)
             reservationQueue.forEach { q ->
@@ -838,9 +1635,150 @@ class DesktopKaraokeHttpServer(
                 o.put("artist", q.artist)
                 o.put("singerName", q.singerName)
                 qArr.put(o)
+                if (q.singerName.isNotBlank()) queueSingers.add(q.singerName)
+            }
+            val nextSong = reservationQueue.firstOrNull()
+            if (nextSong != null) {
+                json.put(
+                    "upNext",
+                    JSONObject()
+                        .put("number", nextSong.number)
+                        .put("title", nextSong.title)
+                        .put("artist", nextSong.artist)
+                        .put("singerName", nextSong.singerName)
+                )
             }
         }
         json.put("queuedSongs", qArr)
+
+        // Stage intro & Up-Next visibility metadata for /stage mirror
+        val firstLyricMs = state.lyricsData.lines.firstOrNull()?.timestampMs ?: Long.MAX_VALUE
+        val introCutoffMs = DesktopSongIntroTimingHelper.calculateCutoffMs(firstLyricMs)
+        val showIntro = DesktopSongIntroTimingHelper.shouldShowIntro(
+            isSongActive = state.isPlaying && state.currentSong != null && !state.isScoreVisible,
+            currentPositionMs = state.currentPositionMs,
+            cutoffMs = introCutoffMs
+        )
+        json.put("isIntroVisible", showIntro)
+        val showUpNext = DesktopUpNextHelper.shouldShowUpNext(
+            isPlaying = state.isPlaying,
+            isScoreVisible = state.isScoreVisible,
+            currentPositionMs = state.currentPositionMs,
+            durationMs = state.durationMs,
+            hasNextSong = qArr.length() > 0,
+            isIntroVisible = showIntro
+        )
+        json.put("isUpNextVisible", showUpNext)
+
+        // Active Singers & Guest Presence
+        val combinedSingers = LinkedHashMap<String, String>()
+        synchronized(checkedInSingers) {
+            checkedInSingers.forEach { s ->
+                val norm = normalizeSingerForOwnership(s).ifBlank { s.lowercase(Locale.ROOT) }
+                combinedSingers.putIfAbsent(norm, s)
+            }
+        }
+        val curSinger = state.currentSinger?.trim()
+        if (!curSinger.isNullOrBlank()) {
+            val norm = normalizeSingerForOwnership(curSinger).ifBlank { curSinger.lowercase(Locale.ROOT) }
+            combinedSingers.putIfAbsent(norm, curSinger)
+        }
+        queueSingers.forEach { s ->
+            val norm = normalizeSingerForOwnership(s).ifBlank { s.lowercase(Locale.ROOT) }
+            combinedSingers.putIfAbsent(norm, s)
+        }
+        val activeSingersArr = JSONArray()
+        combinedSingers.values.forEach { activeSingersArr.put(it) }
+        json.put("activeSingers", activeSingersArr)
+
+        guestPresenceSessions.entries.removeIf { (nowMs - it.value.lastActiveMs) > PRESENCE_RETENTION_WINDOW_MS }
+        val presenceArr = JSONArray()
+        val seenNormSingers = HashSet<String>()
+        for (sess in guestPresenceSessions.values) {
+            val isOnline = (nowMs - sess.lastActiveMs) <= PRESENCE_ONLINE_WINDOW_MS
+            val isReg = sess.currentSingerTag.isNotBlank()
+            val norm = normalizeSingerForOwnership(sess.currentSingerTag)
+            if (norm.isNotBlank()) seenNormSingers.add(norm)
+            val displayName = if (isReg) sess.currentSingerTag else "Guest"
+            presenceArr.put(
+                JSONObject()
+                    .put("clientId", sess.clientId)
+                    .put("name", displayName)
+                    .put("singerName", displayName)
+                    .put("avatar", sess.avatar)
+                    .put("isOnline", isOnline)
+                    .put("lastSeenMs", sess.lastActiveMs)
+                    .put("isRegistered", isReg)
+            )
+        }
+        synchronized(checkedInSingers) {
+            for (s in checkedInSingers) {
+                val norm = normalizeSingerForOwnership(s)
+                if (norm.isNotBlank() && norm !in seenNormSingers) {
+                    val av = checkedInAvatars[norm] ?: "🎤"
+                    presenceArr.put(
+                        JSONObject()
+                            .put("clientId", "")
+                            .put("name", s)
+                            .put("singerName", s)
+                            .put("avatar", av)
+                            .put("isOnline", false)
+                            .put("lastSeenMs", 0L)
+                            .put("isRegistered", true)
+                    )
+                }
+            }
+        }
+        json.put("guestPresence", presenceArr)
+
+        // Live Crowd Reactions & Combo
+        val (reactions, combo) = getActiveLiveReactions(nowMs)
+        json.put("reactionCombo", combo)
+        val reactArr = JSONArray()
+        reactions.forEach { r ->
+            reactArr.put(
+                JSONObject()
+                    .put("id", r.id)
+                    .put("emoji", r.emoji)
+                    .put("label", r.label)
+                    .put("type", r.type.name)
+                    .put("senderName", r.senderName ?: "")
+                    .put("clientId", r.clientId ?: "")
+                    .put("timestampMs", r.timestampMs)
+                    .put("startXFraction", r.startXFraction.toDouble())
+            )
+        }
+        json.put("liveReactions", reactArr)
+
+        // TV Greeting Marquee Queue
+        val (curGreeting, pendingGreetings) = getActiveGreetingState(nowMs)
+        fun greetingToJson(g: DesktopLiveGreeting): JSONObject {
+            return JSONObject()
+                .put("id", g.id)
+                .put("message", g.message)
+                .put("senderName", g.senderName ?: "")
+                .put("type", g.type.name)
+                .put("timestampMs", g.timestampMs)
+                .put("durationMs", g.durationMs)
+        }
+        if (curGreeting != null) {
+            json.put("currentGreeting", greetingToJson(curGreeting))
+        }
+        val greetArr = JSONArray()
+        if (curGreeting != null) greetArr.put(greetingToJson(curGreeting))
+        pendingGreetings.forEach { greetArr.put(greetingToJson(it)) }
+        json.put("activeGreetings", greetArr)
+        json.put("greetingQueueCount", greetArr.length())
+
+        // Crowd Rating Aggregation
+        val mgr = midiPlayer.crowdRatingManager
+        val crowdRatingObj = JSONObject()
+            .put("average", mgr.averageRating.toDouble())
+            .put("count", mgr.voteCount)
+            .put("praise", mgr.audiencePraiseLabel)
+        json.put("crowdRating", crowdRatingObj)
+        json.put("crowdRatingAvg", mgr.averageRating.toDouble())
+        json.put("crowdRatingCount", mgr.voteCount)
 
         writeResponse(output, "200 OK", "application/json", json.toString().toByteArray(StandardCharsets.UTF_8))
     }
@@ -855,29 +1793,57 @@ class DesktopKaraokeHttpServer(
   <title>BosSingKaraokePC Stage View</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: #000; overflow: hidden; width: 100vw; height: 100vh; font-family: "Segoe UI", sans-serif; }
+    body { background: #000; overflow: hidden; width: 100vw; height: 100vh; font-family: "Segoe UI", sans-serif; color: #FFF; }
     #bgv { position: absolute; width: 100%; height: 100%; object-fit: cover; z-index: 1; filter: brightness(0.7); }
-    .stage-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; display: flex; flex-direction: column; justify-content: space-between; padding: 28px 48px; pointer-events: none; }
+    .stage-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; display: flex; flex-direction: column; justify-content: space-between; padding: 28px 48px 66px 48px; pointer-events: none; }
     .marquee-pill { align-self: center; background: rgba(0,0,0,0.75); border: 2px solid #00BFFF; border-radius: 30px; padding: 8px 32px; color: #FFF; font-size: 1.25rem; font-weight: 700; box-shadow: 0 4px 20px rgba(0,191,255,0.4); }
+    .intro-banner { position: absolute; top: 86px; left: 50%; transform: translateX(-50%); z-index: 15; background: linear-gradient(180deg, rgba(31,15,8,0.94), rgba(15,23,42,0.94)); border: 2px solid #FFD700; border-radius: 20px; padding: 14px 28px; text-align: center; box-shadow: 0 0 28px rgba(255,215,0,0.45); display: none; min-width: 360px; max-width: 78vw; }
+    .intro-badge { display: inline-block; background: linear-gradient(90deg, #FF9100, #FFD700); color: #080B12; font-size: 0.78rem; font-weight: 900; padding: 3px 12px; border-radius: 999px; letter-spacing: 1px; margin-bottom: 6px; }
+    .intro-singer { font-size: 1.85rem; font-weight: 900; color: #FFD700; margin-bottom: 2px; }
+    .intro-song { font-size: 1.05rem; font-weight: 600; color: #E8EDF5; }
+    .upnext-banner { position: absolute; top: 84px; left: 50%; transform: translateX(-50%); z-index: 14; background: rgba(11,19,38,0.92); border: 2px solid #00E5FF; border-radius: 999px; padding: 8px 20px; display: none; align-items: center; gap: 10px; box-shadow: 0 0 20px rgba(0,229,255,0.4); max-width: 85vw; }
+    .upnext-badge { background: linear-gradient(90deg, #FFD700, #FF9100); color: #0B101C; font-size: 0.78rem; font-weight: 900; padding: 3px 10px; border-radius: 999px; }
+    .upnext-text { font-size: 1rem; font-weight: 700; color: #FFF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .upnext-cta { font-size: 0.78rem; font-weight: 800; color: #00E676; border: 1px solid rgba(0,230,118,0.6); border-radius: 999px; padding: 2px 9px; }
     .countdown-box { align-self: center; display: flex; gap: 18px; margin-top: 20px; }
     .countdown-ball { width: 64px; height: 64px; border-radius: 50%; background: #162035; color: #FFF; font-size: 1.8rem; font-weight: 900; display: flex; align-items: center; justify-content: center; border: 3px solid #23304A; transition: 0.2s; }
     .countdown-ball.active { background: #FFD700; color: #080B12; border-color: #FFF; transform: scale(1.18); box-shadow: 0 0 24px #FFD700; }
-    .lyrics-container { width: 100%; text-align: center; margin-bottom: 48px; }
+    .lyrics-container { width: 100%; text-align: center; margin-bottom: 32px; }
     .lyric-line-1 { font-size: 3.2rem; font-weight: 900; position: relative; display: inline-block; color: #00BFFF; text-shadow: -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000; letter-spacing: 1px; }
     .lyric-swept { position: absolute; top: 0; left: 0; color: #FFD700; overflow: hidden; white-space: nowrap; width: 0%; text-shadow: -3px -3px 0 #442200, 3px -3px 0 #442200, -3px 3px 0 #442200, 3px 3px 0 #442200; }
     .lyric-line-2 { font-size: 2.1rem; font-weight: 700; color: #CFD8DC; margin-top: 14px; text-shadow: -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000; }
-    .score-card { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(8, 11, 18, 0.92); border: 3px solid #FFD700; border-radius: 28px; padding: 36px 64px; text-align: center; box-shadow: 0 0 40px rgba(255,215,0,0.6); display: none; }
+    .score-card { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 25; background: rgba(8, 11, 18, 0.92); border: 3px solid #FFD700; border-radius: 28px; padding: 36px 64px; text-align: center; box-shadow: 0 0 40px rgba(255,215,0,0.6); display: none; }
     .score-title { color: #00BFFF; font-size: 1.6rem; font-weight: 800; margin-bottom: 8px; letter-spacing: 2px; }
     .score-digits { font-family: "Courier New", monospace; font-size: 6.5rem; font-weight: 900; color: #FFD700; text-shadow: 0 0 30px #FFD700; margin: 4px 0; }
     .score-stars { color: #00F5A0; font-size: 2.4rem; margin-bottom: 12px; }
     .score-greet { color: #FFF; font-size: 1.5rem; font-weight: 700; }
+    .score-crowd-pill { margin-top: 14px; display: none; background: rgba(255,215,0,0.12); border: 1.5px solid #FFD700; border-radius: 999px; padding: 6px 18px; color: #FFD700; font-size: 1rem; font-weight: 800; }
+    .reaction-layer { position: absolute; inset: 0; z-index: 18; pointer-events: none; overflow: hidden; }
+    .reaction-particle { position: absolute; bottom: 14%; text-align: center; animation: floatReaction 2.5s linear forwards; }
+    .reaction-emoji { font-size: 2.6rem; filter: drop-shadow(0 0 10px rgba(0,245,160,0.6)); }
+    .reaction-sender { margin-top: 2px; background: rgba(14,20,36,0.88); border: 1px solid #00BFFF; border-radius: 10px; padding: 2px 8px; font-size: 0.72rem; font-weight: 700; color: #00F5A0; white-space: nowrap; }
+    @keyframes floatReaction {
+      0% { transform: translateY(0) scale(0.5); opacity: 0; }
+      15% { transform: translateY(-60px) scale(1.2); opacity: 1; }
+      75% { transform: translateY(-340px) scale(1.0); opacity: 1; }
+      100% { transform: translateY(-480px) scale(1.15); opacity: 0; }
+    }
+    .combo-badge { position: absolute; right: 28px; bottom: 72px; z-index: 20; display: none; align-items: center; gap: 6px; padding: 8px 16px; border-radius: 16px; border: 1.5px solid #FFF; background: linear-gradient(90deg, #D50000, #FF6D00, #FFD600); color: #FFF; font-size: 1rem; font-weight: 900; box-shadow: 0 0 18px rgba(255,145,0,0.7); }
+    .greeting-bar { position: absolute; left: 32px; right: 32px; bottom: 14px; z-index: 22; height: 44px; display: none; align-items: center; gap: 12px; padding: 0 14px; border-radius: 22px; background: rgba(15,23,42,0.94); border: 2px solid #FFD700; box-shadow: 0 0 18px rgba(255,215,0,0.4); overflow: hidden; }
+    .greeting-badge { flex-shrink: 0; background: linear-gradient(90deg, #FFB300, #FF6D00); color: #080B12; font-size: 0.78rem; font-weight: 900; padding: 4px 10px; border-radius: 10px; letter-spacing: 0.8px; }
+    .greeting-track { flex: 1; overflow: hidden; white-space: nowrap; }
+    .greeting-text { display: inline-block; padding-left: 100%; font-size: 1.05rem; font-weight: 700; color: #FFF; animation: marqueeScroll 8s linear infinite; }
+    @keyframes marqueeScroll {
+      0% { transform: translateX(0); }
+      100% { transform: translateX(-100%); }
+    }
   </style>
 </head>
 <body>
   <video id="bgv" autoplay loop muted playsinline src="/api/bgv"></video>
 
   <div class="stage-overlay">
-    <div class="marquee-pill" id="marqueeText">🎤 BOS-SING ARCADIA KARAOKE</div>
+    <div class="marquee-pill" id="marqueeText">BOS-SING ARCADIA KARAOKE</div>
 
     <div class="countdown-box" id="countdownBox" style="display:none;">
       <div class="countdown-ball" id="cd4">4</div>
@@ -897,14 +1863,59 @@ class DesktopKaraokeHttpServer(
     </div>
   </div>
 
+  <div class="intro-banner" id="introBanner">
+    <div class="intro-badge">NEXT ON STAGE</div>
+    <div class="intro-singer" id="introSinger">NOW SINGING</div>
+    <div class="intro-song" id="introSong"></div>
+  </div>
+
+  <div class="upnext-banner" id="upNextBanner">
+    <span class="upnext-badge">UP NEXT</span>
+    <span class="upnext-text" id="upNextText"></span>
+    <span class="upnext-cta">Grab the mic!</span>
+  </div>
+
+  <div class="reaction-layer" id="reactionLayer"></div>
+  <div class="combo-badge" id="comboBadge">0x HYPE!</div>
+
+  <div class="greeting-bar" id="greetingBar">
+    <div class="greeting-badge" id="greetingBadge">GREETING</div>
+    <div class="greeting-track"><span class="greeting-text" id="greetingText"></span></div>
+  </div>
+
   <div class="score-card" id="scoreCard">
-    <div class="score-title">★ BOS-SING ARCADIA SCORE ★</div>
+    <div class="score-title">* BOS-SING ARCADIA SCORE *</div>
     <div class="score-digits" id="scoreVal">98</div>
     <div class="score-stars" id="scoreStars">★★★★★</div>
     <div class="score-greet" id="scoreGreet">WHAT A NICE VOICE!</div>
+    <div class="score-crowd-pill" id="scoreCrowdRating"></div>
   </div>
 
   <script>
+    const seenReactionIds = new Set();
+    let lastGreetingId = '';
+
+    function spawnReaction(r) {
+      const layer = document.getElementById('reactionLayer');
+      if (!layer) return;
+      const el = document.createElement('div');
+      el.className = 'reaction-particle';
+      const xPct = Math.max(58, Math.min(90, Math.round((r.startXFraction || 0.78) * 100)));
+      el.style.left = xPct + '%';
+      const emojiDiv = document.createElement('div');
+      emojiDiv.className = 'reaction-emoji';
+      emojiDiv.innerText = r.emoji || r.label || '*';
+      el.appendChild(emojiDiv);
+      if (r.senderName) {
+        const nameDiv = document.createElement('div');
+        nameDiv.className = 'reaction-sender';
+        nameDiv.innerText = r.senderName;
+        el.appendChild(nameDiv);
+      }
+      layer.appendChild(el);
+      setTimeout(() => el.remove(), 2600);
+    }
+
     async function poll() {
       try {
         const res = await fetch('/api/status');
@@ -913,9 +1924,63 @@ class DesktopKaraokeHttpServer(
         // Marquee
         if (d.currentSong && d.currentSong !== 'SELECT A SONG') {
           const num = String(d.currentNumber).padStart(6, '0');
-          document.getElementById('marqueeText').innerText = '[' + num + '] ' + d.currentSong + ' — ' + d.currentArtist;
+          const singerSuffix = d.currentSinger ? (' [' + d.currentSinger + ']') : '';
+          document.getElementById('marqueeText').innerText = '[' + num + '] ' + d.currentSong + ' - ' + d.currentArtist + singerSuffix;
         } else {
-          document.getElementById('marqueeText').innerText = '🎤 BOS-SING ARCADIA KARAOKE';
+          document.getElementById('marqueeText').innerText = 'BOS-SING ARCADIA KARAOKE';
+        }
+
+        // Stage Intro Banner
+        const introEl = document.getElementById('introBanner');
+        if (d.isIntroVisible && d.currentSong && d.currentSong !== 'SELECT A SONG') {
+          introEl.style.display = 'block';
+          document.getElementById('introSinger').innerText = d.currentSinger || 'NOW SINGING';
+          document.getElementById('introSong').innerText = d.currentSong + (d.currentArtist ? (' - ' + d.currentArtist) : '');
+        } else {
+          introEl.style.display = 'none';
+        }
+
+        // Up Next Alert Banner
+        const upEl = document.getElementById('upNextBanner');
+        if (d.isUpNextVisible && d.upNext) {
+          upEl.style.display = 'flex';
+          const sName = d.upNext.singerName ? (d.upNext.singerName + ' - ') : '';
+          document.getElementById('upNextText').innerText = sName + "'" + d.upNext.title + "'";
+        } else {
+          upEl.style.display = 'none';
+        }
+
+        // Live Reactions + Combo
+        if (Array.isArray(d.liveReactions)) {
+          d.liveReactions.forEach(r => {
+            if (r.id && !seenReactionIds.has(r.id)) {
+              seenReactionIds.add(r.id);
+              spawnReaction(r);
+            }
+          });
+          if (seenReactionIds.size > 150) seenReactionIds.clear();
+        }
+        const comboEl = document.getElementById('comboBadge');
+        if ((d.reactionCombo || 0) >= 3) {
+          comboEl.style.display = 'flex';
+          comboEl.innerText = d.reactionCombo + 'x HYPE!';
+        } else {
+          comboEl.style.display = 'none';
+        }
+
+        // TV Greeting Marquee
+        const gBar = document.getElementById('greetingBar');
+        if (d.currentGreeting) {
+          gBar.style.display = 'flex';
+          if (d.currentGreeting.id !== lastGreetingId) {
+            lastGreetingId = d.currentGreeting.id;
+            const gSender = d.currentGreeting.senderName ? (' -- from ' + d.currentGreeting.senderName) : '';
+            document.getElementById('greetingBadge').innerText = d.currentGreeting.type === 'CHECK_IN' ? 'WELCOME' : 'GREETING';
+            document.getElementById('greetingText').innerText = d.currentGreeting.message + gSender;
+          }
+        } else {
+          gBar.style.display = 'none';
+          lastGreetingId = '';
         }
 
         // Countdown
@@ -941,13 +2006,21 @@ class DesktopKaraokeHttpServer(
           document.getElementById('line1Swept').style.width = sweepPct + '%';
         }
 
-        // Score Card
+        // Score Card + Crowd Rating
         const sc = document.getElementById('scoreCard');
         if (d.isScoreVisible && d.scoreResult) {
           sc.style.display = 'block';
           document.getElementById('scoreVal').innerText = d.scoreResult.score;
           document.getElementById('scoreStars').innerText = '★'.repeat(d.scoreResult.trophyCount || 5);
           document.getElementById('scoreGreet').innerText = d.scoreResult.greeting;
+          const crowdEl = document.getElementById('scoreCrowdRating');
+          if (d.crowdRating && d.crowdRating.count > 0) {
+            crowdEl.style.display = 'inline-block';
+            const praise = d.crowdRating.praise ? (' - ' + d.crowdRating.praise) : '';
+            crowdEl.innerText = 'CROWD RATING: ' + Number(d.crowdRating.average).toFixed(1) + ' / 5.0 (' + d.crowdRating.count + ' votes)' + praise;
+          } else {
+            crowdEl.style.display = 'none';
+          }
         } else {
           sc.style.display = 'none';
         }
@@ -1004,94 +2077,464 @@ class DesktopKaraokeHttpServer(
         writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
     }
 
+    private fun serveLyrics(output: OutputStream) {
+        val lines = midiPlayer.playbackState.value.lyricsData.lines
+        val arr = JSONArray()
+        for (l in lines) {
+            val o = JSONObject()
+            o.put("timestampMs", l.timestampMs)
+            o.put("endTimestampMs", l.endTimestampMs)
+            o.put("text", l.text)
+            arr.put(o)
+        }
+        writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun serveLeaderboard(output: OutputStream) {
+        val records = DesktopHallOfFameManager.getTopRecords(50)
+        val arr = JSONArray()
+        for (r in records) {
+            val o = JSONObject()
+            o.put("songNumber", r.songNumber)
+            o.put("songTitle", r.songTitle)
+            o.put("singerName", r.singerName)
+            o.put("score", r.score)
+            o.put("timestampMs", r.timestampMs)
+            arr.put(o)
+        }
+        writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun serveSoundboardList(output: OutputStream) {
+        val pads = listOf(
+            "horn" to "AIRHORN",
+            "applause" to "APPLAUSE",
+            "laugh" to "LAUGH",
+            "cheer" to "CHEER",
+            "buzzer" to "BUZZER",
+            "fahhh" to "FAHHH",
+            "buseng" to "BUSENG",
+            "2beses" to "2 BESES"
+        )
+        val arr = JSONArray()
+        for ((id, label) in pads) {
+            arr.put(JSONObject().put("id", id).put("label", label))
+        }
+        writeResponse(output, "200 OK", "application/json", arr.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun getExpectedAdminPassword(): String {
+        return onGetStageSettings?.invoke()?.remoteAdminPassword
+            ?.trim()?.ifBlank { "BosSingAdmin" } ?: "BosSingAdmin"
+    }
+
+    private fun isAdminAuthorized(json: JSONObject): Boolean {
+        val provided = json.optString("adminKey", json.optString("key", "")).trim()
+        return provided.isNotBlank() && provided == getExpectedAdminPassword()
+    }
+
+    private fun normalizeSingerForOwnership(raw: String): String {
+        return raw.trim()
+            .replace(Regex("^[^\\p{L}\\p{N}]+"), "")
+            .replace(Regex("[^\\p{L}\\p{N}]+$"), "")
+            .trim()
+            .lowercase(Locale.ROOT)
+    }
+
+    private fun isQueueItemOwnedBySinger(item: QueuedSong, singerName: String): Boolean {
+        val normReq = normalizeSingerForOwnership(singerName)
+        val normOwner = normalizeSingerForOwnership(item.singerName)
+        return normReq.isNotBlank() && normOwner.isNotBlank() && normReq == normOwner
+    }
+
+    private fun writeForbidden(output: OutputStream, message: String) {
+        val payload = JSONObject().put("success", false).put("error", message).toString()
+        writeResponse(output, "403 Forbidden", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleAdminVerify(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val pass = json.optString("password", json.optString("key", "")).trim()
+        val expected = getExpectedAdminPassword()
+        val valid = pass.isNotBlank() && pass == expected
+        val resp = JSONObject()
+            .put("success", valid)
+            .put("sessionId", serverSessionId)
+            .put("message", if (valid) "Host Admin Unlocked" else "Incorrect Host Password")
+        writeResponse(
+            output,
+            if (valid) "200 OK" else "401 Unauthorized",
+            "application/json",
+            resp.toString().toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
     private fun handleReserve(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
         val num = json.optInt("songNumber", -1)
-        val singer = json.optString("singerName", "Guest 📱").ifBlank { "Guest 📱" }
+        val singer = json.optString("singerName", "Guest").ifBlank { "Guest" }
+        val isFirst = json.optBoolean("isFirst", json.optBoolean("priority", false))
+
+        if (isFirst && !isAdminAuthorized(json)) {
+            writeForbidden(output, "Host Admin permission required for Priority RSV")
+            return
+        }
 
         val song = repository.findSongByNumber(num)
         if (song != null) {
             if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) {
                 val ext = File(song.filePath).extension.uppercase().ifEmpty { "UNKNOWN" }
-                midiPlayer.showHudMessage("⚠️ UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
+                midiPlayer.showHudMessage("UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
                 writeResponse(
                     output,
                     "400 Bad Request",
                     "application/json",
-                    """{"success":false,"message":"⚠️ Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
+                    """{"success":false,"message":"Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
                 )
                 return
             }
             if (!midiPlayer.canPlayOrReserve()) {
                 midiPlayer.consumeCreditIfRequired()
-                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to reserve!"}""".toByteArray())
+                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Insert coin to reserve!"}""".toByteArray())
                 return
             }
             val bytes = repository.extractMidiBytes(song)
             if (bytes == null || !DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
-                midiPlayer.showHudMessage("⚠️ CANNOT RESERVE: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
+                midiPlayer.showHudMessage("CANNOT RESERVE: Invalid or missing MIDI data for #${"%06d".format(song.songNumber)} ${song.title}")
                 writeResponse(
                     output,
                     "400 Bad Request",
                     "application/json",
-                    """{"success":false,"message":"⚠️ Cannot reserve: Invalid or unreadable MIDI data"}""".toByteArray()
+                    """{"success":false,"message":"Cannot reserve: Invalid or unreadable MIDI data"}""".toByteArray()
                 )
                 return
             }
             if (!midiPlayer.consumeCreditIfRequired()) {
-                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to reserve!"}""".toByteArray())
+                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Insert coin to reserve!"}""".toByteArray())
                 return
             }
-            synchronized(reservationQueue) {
+            val pos = synchronized(reservationQueue) {
+                val insertAt = if (isFirst) 0 else reservationQueue.size
                 reservationQueue.add(
+                    insertAt,
                     QueuedSong(
-                        index = reservationQueue.size,
+                        index = insertAt,
                         number = song.songNumber,
                         title = song.title,
                         artist = song.artist,
                         singerName = singer
                     )
                 )
+                normalizeQueueIndicesLocked()
+                insertAt + 1
             }
-            writeResponse(output, "200 OK", "application/json", """{"success":true,"message":"Song reserved"}""".toByteArray())
+            val label = if (isFirst) "Priority Reserved (#1)" else "Song reserved (#$pos)"
+            midiPlayer.showHudMessage("${if (isFirst) "PRIORITY RSV" else "RESERVED"}: #${"%06d".format(song.songNumber)} ${song.title} ($singer)")
+            writeResponse(
+                output,
+                "200 OK",
+                "application/json",
+                JSONObject().put("success", true).put("message", label).put("queuePosition", pos).toString().toByteArray(StandardCharsets.UTF_8)
+            )
         } else {
             writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Song not found"}""".toByteArray())
         }
     }
 
+    private fun extractQueryParam(query: String, key: String): String {
+        if (query.isBlank()) return ""
+        val prefix = "$key="
+        val part = query.split("&").firstOrNull { it.startsWith(prefix) } ?: return ""
+        val raw = part.removePrefix(prefix)
+        return try { URLDecoder.decode(raw, "UTF-8") } catch (_: Exception) { raw }
+    }
+
+    private fun recordGuestHeartbeat(
+        clientId: String,
+        clientIp: String,
+        singerTag: String = "",
+        avatar: String = ""
+    ) {
+        val now = System.currentTimeMillis()
+        val key = clientId.trim().ifBlank { clientIp }
+        guestDeviceSessions[key] = now
+        val cleanSinger = singerTag.trim()
+        val cleanAvatar = avatar.trim()
+        guestPresenceSessions.compute(key) { _, existing ->
+            if (existing == null) {
+                GuestPresenceSession(
+                    clientId = key,
+                    currentSingerTag = cleanSinger,
+                    avatar = cleanAvatar.ifBlank { "🎤" },
+                    lastActiveMs = now,
+                    clientIp = clientIp
+                )
+            } else {
+                existing.lastActiveMs = now
+                if (cleanSinger.isNotBlank()) existing.currentSingerTag = cleanSinger
+                if (cleanAvatar.isNotBlank()) existing.avatar = cleanAvatar
+                existing
+            }
+        }
+    }
+
+    private fun handleCheckIn(
+        output: OutputStream,
+        body: String,
+        clientIp: String,
+        resolvedClientId: String
+    ) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val singerName = json.optString("singerName", "").trim()
+        val avatar = json.optString("avatar", "🎤").trim().ifBlank { "🎤" }
+        val oldName = json.optString("oldName", "").trim()
+        val effClientId = json.optString("clientId", "").trim().ifBlank { resolvedClientId }.ifBlank { clientIp }
+
+        if (singerName.isBlank()) {
+            val payload = JSONObject().put("success", false).put("error", "Singer name cannot be empty").toString()
+            writeResponse(output, "400 Bad Request", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val norm = normalizeSingerForOwnership(singerName).ifBlank { singerName.lowercase(Locale.ROOT) }
+        val oldNorm = normalizeSingerForOwnership(oldName)
+        val now = System.currentTimeMillis()
+
+        val myExistingNorm = normalizeSingerForOwnership(guestPresenceSessions[effClientId]?.currentSingerTag ?: "")
+        val activeOnOtherClient = guestPresenceSessions.entries.any { (cid, sess) ->
+            cid != effClientId &&
+                normalizeSingerForOwnership(sess.currentSingerTag) == norm &&
+                (now - sess.lastActiveMs) <= PRESENCE_RETENTION_WINDOW_MS
+        }
+        val takenInRosterByOther = synchronized(checkedInSingers) {
+            checkedInSingers.any { s ->
+                val sNorm = normalizeSingerForOwnership(s)
+                sNorm == norm && sNorm != myExistingNorm && (oldNorm.isBlank() || sNorm != oldNorm)
+            }
+        }
+
+        if (activeOnOtherClient || takenInRosterByOther) {
+            val payload = JSONObject()
+                .put("success", false)
+                .put("error", "That name is already registered! Please choose a different name.")
+                .toString()
+            writeResponse(output, "409 Conflict", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        synchronized(checkedInSingers) {
+            if (oldNorm.isNotBlank()) {
+                checkedInSingers.removeIf { s -> normalizeSingerForOwnership(s) == oldNorm }
+                checkedInAvatars.remove(oldNorm)
+            }
+            checkedInSingers.removeIf { s -> normalizeSingerForOwnership(s) == norm }
+            checkedInSingers.add(singerName)
+        }
+        checkedInAvatars[norm] = avatar
+        recordGuestHeartbeat(effClientId, clientIp, singerName, avatar)
+
+        midiPlayer.showHudMessage("CHECKED IN: $singerName")
+        val resp = JSONObject()
+            .put("success", true)
+            .put("singerName", singerName)
+            .put("avatar", avatar)
+            .put("clientId", effClientId)
+            .put("message", "Welcome $singerName!")
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun processReaction(
+        emoji: String,
+        label: String,
+        sender: String?,
+        clientId: String
+    ): Pair<DesktopLiveReaction?, Int> {
+        val now = System.currentTimeMillis()
+        val clientKey = clientId.trim().ifBlank { "guest" }
+        val deque = reactionRateTimestamps.computeIfAbsent(clientKey) { ArrayDeque() }
+        val allowed = synchronized(deque) {
+            while (deque.isNotEmpty() && (now - deque.peekFirst()) > REACTION_RATE_WINDOW_MS) {
+                deque.pollFirst()
+            }
+            if (deque.size >= REACTION_RATE_MAX_BURST) {
+                false
+            } else {
+                deque.addLast(now)
+                true
+            }
+        }
+        if (!allowed) {
+            return null to reactionComboCount
+        }
+
+        val nextCombo = if (lastReactionTimestampMs > 0L && (now - lastReactionTimestampMs) <= REACTION_COMBO_WINDOW_MS) {
+            reactionComboCount + 1
+        } else {
+            1
+        }
+        lastReactionTimestampMs = now
+        reactionComboCount = nextCombo
+
+        val cleanEmoji = emoji.trim().ifBlank { "🔥" }
+        val cleanLabel = label.trim().ifBlank { "Hype" }
+        val reaction = DesktopLiveReaction(
+            emoji = cleanEmoji,
+            label = cleanLabel,
+            type = DesktopLiveReactionType.fromEmojiOrLabel(cleanEmoji, cleanLabel),
+            senderName = sender?.trim()?.ifBlank { null },
+            clientId = clientKey,
+            timestampMs = now
+        )
+        synchronized(liveReactionsQueue) {
+            liveReactionsQueue.removeIf { (now - it.timestampMs) > REACTION_TTL_MS }
+            liveReactionsQueue.add(reaction)
+            if (liveReactionsQueue.size > 40) {
+                liveReactionsQueue.removeAt(0)
+            }
+        }
+        onReactionReceived?.invoke(reaction, nextCombo)
+        return reaction to nextCombo
+    }
+
+    private fun handleReaction(output: OutputStream, body: String, resolvedClientId: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val emoji = json.optString("emoji", "🔥").trim().ifBlank { "🔥" }
+        val label = json.optString("label", "Hype").trim().ifBlank { "Hype" }
+        val sender = json.optString("sender", json.optString("senderName", "")).trim().ifBlank { null }
+        val effClient = json.optString("clientId", "").trim().ifBlank { resolvedClientId }
+
+        val (reaction, combo) = processReaction(emoji, label, sender, effClient)
+        if (reaction == null) {
+            val payload = JSONObject()
+                .put("success", false)
+                .put("rateLimited", true)
+                .put("combo", combo)
+                .put("error", "Rate limit exceeded. Wait a moment before sending more reactions.")
+                .toString()
+            writeResponse(output, "429 Too Many Requests", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val resp = JSONObject()
+            .put("success", true)
+            .put("id", reaction.id)
+            .put("combo", combo)
+            .put("type", reaction.type.name)
+            .put("message", "Reaction received")
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleGreeting(output: OutputStream, body: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val rawMessage = json.optString("message", "").trim()
+        val sender = json.optString("senderName", json.optString("sender", "")).trim().ifBlank { null }
+        val typeRaw = json.optString("type", "GREETING").trim().uppercase(Locale.US)
+        val greetingType = if (typeRaw == "CHECK_IN") DesktopLiveGreetingType.CHECK_IN else DesktopLiveGreetingType.GREETING
+
+        if (rawMessage.isBlank()) {
+            val payload = JSONObject()
+                .put("success", false)
+                .put("error", "Greeting message cannot be empty")
+                .toString()
+            writeResponse(output, "400 Bad Request", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val greeting = DesktopLiveGreeting(
+            message = rawMessage.take(160),
+            senderName = sender,
+            type = greetingType,
+            timestampMs = now
+        )
+        synchronized(liveGreetingsQueue) {
+            liveGreetingsQueue.add(greeting)
+            if (liveGreetingsQueue.size > 20) {
+                liveGreetingsQueue.removeAt(0)
+            }
+        }
+        getActiveGreetingState(now)
+        onGreetingReceived?.invoke(greeting)
+
+        val resp = JSONObject()
+            .put("success", true)
+            .put("id", greeting.id)
+            .put("message", "Greeting displayed on TV")
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun handleRateSong(output: OutputStream, body: String, resolvedClientId: String) {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val rating = json.optInt("rating", 0)
+        val guestName = json.optString("guestName", json.optString("singerName", "")).trim()
+        val effClient = json.optString("clientId", "").trim()
+            .ifBlank { resolvedClientId }
+            .ifBlank { guestName }
+
+        val accepted = midiPlayer.crowdRatingManager.submitRating(effClient, rating)
+        if (!accepted) {
+            val payload = JSONObject()
+                .put("success", false)
+                .put("rating", rating)
+                .put("error", "Rating must be between 1 and 5")
+                .toString()
+            writeResponse(output, "400 Bad Request", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val mgr = midiPlayer.crowdRatingManager
+        val resp = JSONObject()
+            .put("success", true)
+            .put("rating", rating)
+            .put("average", mgr.averageRating.toDouble())
+            .put("count", mgr.voteCount)
+            .put("praise", mgr.audiencePraiseLabel)
+            .put("message", "Rating received")
+            .toString()
+        writeResponse(output, "200 OK", "application/json", resp.toByteArray(StandardCharsets.UTF_8))
+    }
+
     private fun handlePlayNow(output: OutputStream, body: String) {
-        val num = try { JSONObject(body).optInt("songNumber", -1) } catch (_: Exception) { -1 }
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        val num = json.optInt("songNumber", -1)
+        val singer = json.optString("singerName", "").trim().ifBlank { null }
         if (num > 0) {
             val song = repository.findSongByNumber(num)
             if (song != null) {
                 if (!DesktopBlobSongLibraryRepository.isSupportedSongItem(song)) {
                     val ext = File(song.filePath).extension.uppercase().ifEmpty { "UNKNOWN" }
-                    midiPlayer.showHudMessage("⚠️ UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
+                    midiPlayer.showHudMessage("UNSUPPORTED FORMAT (.$ext): #${"%06d".format(song.songNumber)} ${song.title}")
                     writeResponse(
                         output,
                         "400 Bad Request",
                         "application/json",
-                        """{"success":false,"message":"⚠️ Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
+                        """{"success":false,"message":"Unsupported format (.$ext): Only MIDI/KAR (.mid, .kar) supported"}""".toByteArray()
                     )
                     return
                 }
                 if (!midiPlayer.canPlayOrReserve()) {
                     midiPlayer.consumeCreditIfRequired()
-                    writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Insert coin to sing!"}""".toByteArray())
+                    writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Insert coin to sing!"}""".toByteArray())
                     return
                 }
                 val bytes = repository.extractMidiBytes(song)
                 if (bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) {
-                    val ok = midiPlayer.playMidi(bytes, song)
+                    val ok = onPlaySongWithSinger?.invoke(song, singer)
+                        ?: onPlaySongDirect?.invoke(song)
+                        ?: midiPlayer.playMidi(bytes, song, singer)
                     if (ok) {
                         midiPlayer.consumeCreditIfRequired()
-                        midiPlayer.showHudMessage("▶ PLAYING #${"%06d".format(song.songNumber)} ${song.title}")
-                        writeResponse(output, "200 OK", "application/json", """{"success":true,"title":"${song.title.replace("\"", "\\\"")}"}""".toByteArray())
+                        val singerTag = if (!singer.isNullOrBlank()) " ($singer)" else ""
+                        midiPlayer.showHudMessage("PLAYING #${"%06d".format(song.songNumber)} ${song.title}$singerTag")
+                        writeResponse(output, "200 OK", "application/json", JSONObject().put("success", true).put("title", song.title).toString().toByteArray(StandardCharsets.UTF_8))
                         return
                     }
                 }
-                midiPlayer.showHudMessage("⚠️ PLAYBACK FAILED: #${"%06d".format(song.songNumber)} ${song.title}")
-                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"⚠️ Playback failed: Invalid or unreadable MIDI data"}""".toByteArray())
+                midiPlayer.showHudMessage("PLAYBACK FAILED: #${"%06d".format(song.songNumber)} ${song.title}")
+                writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Playback failed: Invalid or unreadable MIDI data"}""".toByteArray())
                 return
             }
         }
@@ -1101,7 +2544,7 @@ class DesktopKaraokeHttpServer(
     private fun handleSoundFx(output: OutputStream, body: String) {
         val sound = try { JSONObject(body).optString("sound", "horn") } catch (_: Exception) { "horn" }
         val ok = midiPlayer.scoreEngine.playSoundFx(sound)
-        writeResponse(output, "200 OK", "application/json", """{"success":$ok,"sound":"$sound"}""".toByteArray())
+        writeResponse(output, "200 OK", "application/json", JSONObject().put("success", ok).put("sound", sound).toString().toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun normalizeQueueIndicesLocked() {
@@ -1113,26 +2556,77 @@ class DesktopKaraokeHttpServer(
         }
     }
 
+    private fun playQueuedNextSong(): Boolean {
+        val nextQueued = synchronized(reservationQueue) {
+            if (reservationQueue.isNotEmpty()) {
+                val removed = reservationQueue.removeAt(0)
+                normalizeQueueIndicesLocked()
+                removed
+            } else {
+                null
+            }
+        }
+        if (nextQueued == null) {
+            midiPlayer.stop()
+            midiPlayer.showHudMessage("QUEUE EMPTY - PLAYBACK STOPPED")
+            return false
+        }
+        val song = repository.findSongByNumber(nextQueued.number) ?: return false
+        val qSinger = nextQueued.singerName.trim().ifBlank { null }
+        val withSingerResult = onPlaySongWithSinger?.invoke(song, qSinger)
+        if (withSingerResult != null) return withSingerResult
+        val directResult = onPlaySongDirect?.invoke(song)
+        if (directResult != null) return directResult
+        val bytes = repository.extractMidiBytes(song) ?: return false
+        if (!DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes)) return false
+        return midiPlayer.playMidi(bytes, song, qSinger)
+    }
+
     private fun handleQueueRemove(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
         val idx = json.optInt("index", -1)
         val num = json.optInt("number", -1)
+        val singerName = json.optString("singerName", "")
+        val isAdmin = isAdminAuthorized(json)
 
+        var forbiddenMsg: String? = null
         synchronized(reservationQueue) {
-            if (idx in 0 until reservationQueue.size) {
-                reservationQueue.removeAt(idx)
-                normalizeQueueIndicesLocked()
-            } else if (num > 0) {
-                if (reservationQueue.removeIf { it.number == num }) {
-                    normalizeQueueIndicesLocked()
+            val targetItem = when {
+                idx in 0 until reservationQueue.size -> reservationQueue[idx]
+                num > 0 -> reservationQueue.firstOrNull { it.number == num }
+                else -> null
+            }
+            if (!isAdmin) {
+                if (targetItem != null && !isQueueItemOwnedBySinger(targetItem, singerName)) {
+                    forbiddenMsg = "You can only remove your own reserved songs"
+                } else if (targetItem == null && normalizeSingerForOwnership(singerName).isBlank()) {
+                    forbiddenMsg = "You can only remove your own reserved songs"
                 }
             }
+            if (forbiddenMsg == null) {
+                if (idx in 0 until reservationQueue.size) {
+                    reservationQueue.removeAt(idx)
+                    normalizeQueueIndicesLocked()
+                } else if (num > 0) {
+                    if (reservationQueue.removeIf { it.number == num && (isAdmin || isQueueItemOwnedBySinger(it, singerName)) }) {
+                        normalizeQueueIndicesLocked()
+                    }
+                }
+            }
+        }
+        if (forbiddenMsg != null) {
+            writeForbidden(output, forbiddenMsg)
+            return
         }
         writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
     }
 
     private fun handleQueueMove(output: OutputStream, body: String) {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        if (!isAdminAuthorized(json)) {
+            writeForbidden(output, "Host Admin permission required to reorder queue")
+            return
+        }
         val from = json.optInt("fromIndex", -1)
         val to = json.optInt("toIndex", -1)
 
@@ -1146,16 +2640,42 @@ class DesktopKaraokeHttpServer(
         writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
     }
 
-    private fun handleQueueClear(output: OutputStream) {
+    private fun handleQueueClear(output: OutputStream, body: String = "") {
+        val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+        if (!isAdminAuthorized(json)) {
+            writeForbidden(output, "Host Admin permission required to clear queue")
+            return
+        }
         synchronized(reservationQueue) {
             reservationQueue.clear()
         }
         writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
     }
 
-    private fun handleControl(output: OutputStream, body: String) {
+    private fun handleControl(output: OutputStream, body: String, resolvedClientId: String = "") {
         val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
-        val action = json.optString("action", "")
+        val actionLower = json.optString("action", "").trim().lowercase(Locale.US)
+        val action = actionLower.substringBefore(":")
+        val isAdmin = isAdminAuthorized(json)
+
+        if (action == "clear_queue" && !isAdmin) {
+            writeForbidden(output, "Host Admin permission required to clear queue")
+            return
+        }
+        if (action == "remove_singer" && !isAdmin) {
+            writeForbidden(output, "Host Admin permission required to remove singer")
+            return
+        }
+        if (action in listOf("stop", "next", "skip", "next_song") && !isAdmin) {
+            writeForbidden(output, "Only Host Admin can skip or stop the song")
+            return
+        }
+        if ((action.startsWith("vol_") || action in listOf("volume", "set_volume", "mute", "toggle_mute", "mic_volume", "melody_mute")) && !isAdmin) {
+            writeForbidden(output, "Host Admin permission required to adjust volume")
+            return
+        }
+
+        var extraBgv: String? = null
         when (action) {
             "play_pause" -> {
                 val state = midiPlayer.playbackState.value
@@ -1164,35 +2684,182 @@ class DesktopKaraokeHttpServer(
             "play" -> midiPlayer.resume()
             "pause" -> midiPlayer.pause()
             "stop" -> midiPlayer.stop()
+            "next", "skip", "next_song" -> playQueuedNextSong()
+            "prev", "previous", "prev_song" -> {
+                midiPlayer.seek(0L)
+                if (!midiPlayer.playbackState.value.isPlaying && midiPlayer.playbackState.value.currentSong != null) {
+                    midiPlayer.resume()
+                }
+                midiPlayer.showHudMessage("REPLAYING TRACK FROM START")
+            }
+            "play_song", "play_dial" -> {
+                val songNum = json.optInt("songNumber", json.optInt("value", -1))
+                val singer = json.optString("singerName", "").trim().ifBlank { null }
+                val song = if (songNum > 0) repository.findSongByNumber(songNum) else null
+                if (song != null) {
+                    val ok = onPlaySongWithSinger?.invoke(song, singer)
+                        ?: onPlaySongDirect?.invoke(song)
+                        ?: run {
+                            val bytes = repository.extractMidiBytes(song)
+                            bytes != null && DesktopBlobSongLibraryRepository.isValidMidiHeader(bytes) && midiPlayer.playMidi(bytes, song, singer)
+                        }
+                    if (!ok) {
+                        writeResponse(output, "400 Bad Request", "application/json", """{"success":false,"message":"Playback failed"}""".toByteArray())
+                        return
+                    }
+                }
+            }
+            "remove_singer" -> {
+                val rawAction = json.optString("action", "")
+                val singerToRemove = if (rawAction.contains(":")) {
+                    rawAction.substringAfter(":").trim()
+                } else {
+                    json.optString("singerName", "").trim()
+                }
+                val normTarget = normalizeSingerForOwnership(singerToRemove)
+                if (singerToRemove.isNotBlank()) {
+                    synchronized(checkedInSingers) {
+                        checkedInSingers.removeIf { s ->
+                            val sNorm = normalizeSingerForOwnership(s)
+                            (normTarget.isNotBlank() && sNorm == normTarget) || s.equals(singerToRemove, ignoreCase = true)
+                        }
+                    }
+                    if (normTarget.isNotBlank()) {
+                        checkedInAvatars.remove(normTarget)
+                    }
+                    guestPresenceSessions.values.forEach { sess ->
+                        val sNorm = normalizeSingerForOwnership(sess.currentSingerTag)
+                        if ((normTarget.isNotBlank() && sNorm == normTarget) || sess.currentSingerTag.equals(singerToRemove, ignoreCase = true)) {
+                            sess.currentSingerTag = ""
+                        }
+                    }
+                }
+            }
+            "reaction" -> {
+                val emoji = json.optString("emoji", "🔥").trim().ifBlank { "🔥" }
+                val label = json.optString("label", "Hype").trim().ifBlank { "Hype" }
+                val sender = json.optString("sender", json.optString("senderName", "")).trim().ifBlank { null }
+                val effClient = json.optString("clientId", "").trim().ifBlank { resolvedClientId }
+                val (reaction, _) = processReaction(emoji, label, sender, effClient)
+                if (reaction == null) {
+                    val payload = JSONObject()
+                        .put("success", false)
+                        .put("rateLimited", true)
+                        .put("error", "Rate limit exceeded")
+                        .toString()
+                    writeResponse(output, "429 Too Many Requests", "application/json", payload.toByteArray(StandardCharsets.UTF_8))
+                    return
+                }
+            }
             "seek", "seek_ms" -> {
                 val posMs = json.optLong("positionMs", json.optLong("seekMs", 0L))
                 midiPlayer.seek(posMs)
             }
             "key_up" -> midiPlayer.setKey(midiPlayer.playbackState.value.currentKey + 1)
             "key_down" -> midiPlayer.setKey(midiPlayer.playbackState.value.currentKey - 1)
-            "transpose" -> {
-                val semitones = json.optInt("semitones", 0)
+            "transpose", "set_key" -> {
+                val semitones = json.optInt("semitones", json.optInt("value", 0))
                 midiPlayer.setKey(semitones)
             }
             "tempo_up" -> midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo + 1)
             "tempo_down" -> midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo - 1)
-            "tempo" -> {
-                val offset = json.optInt("tempoOffset", 0)
+            "tempo", "set_tempo" -> {
+                val offset = json.optInt("tempoOffset", json.optInt("value", 0))
                 midiPlayer.setTempo(offset)
             }
-            "toggle_melody" -> midiPlayer.toggleMelodyMute()
+            "toggle_melody" -> {
+                val muted = midiPlayer.toggleMelodyMute()
+                val nextMode = if (muted) "OFF" else "AUTO"
+                midiPlayer.setMelodyGuideMode(nextMode, midiPlayer.softGuideVolume)
+                onUpdateStageSettings?.invoke { it.copy(melodyGuideMode = nextMode) }
+            }
+            "cycle_melody", "melody_mode" -> {
+                val explicit = json.optString("mode", "").trim().uppercase(Locale.US)
+                val nextMode = if (explicit in listOf("OFF", "SOFT", "FULL", "AUTO")) {
+                    midiPlayer.setMelodyGuideMode(explicit, midiPlayer.softGuideVolume)
+                    explicit
+                } else {
+                    midiPlayer.cycleMelodyGuideMode()
+                }
+                onUpdateStageSettings?.invoke { it.copy(melodyGuideMode = nextMode) }
+            }
             "melody_mute" -> {
                 val muted = json.optBoolean("muted", !midiPlayer.playbackState.value.isMelodyMuted)
                 midiPlayer.setMelodyMute(muted)
             }
-            "volume" -> {
-                val vol = json.optDouble("volume", 1.0).toFloat()
+            "volume", "set_volume", "vol_set" -> {
+                val colonVol = if (actionLower.contains(":")) actionLower.substringAfter(":").toDoubleOrNull() else null
+                val vol = (colonVol ?: json.optDouble("volume", json.optDouble("value", 1.0))).toFloat().coerceIn(0.0f, 1.5f)
                 midiPlayer.setVolume(vol)
+                onUpdateStageSettings?.invoke { it.copy(masterVolume = vol) }
+            }
+            "vol_up" -> {
+                val nextVol = (midiPlayer.playbackState.value.volume + 0.10f).coerceIn(0.0f, 1.5f)
+                midiPlayer.setVolume(nextVol)
+                onUpdateStageSettings?.invoke { it.copy(masterVolume = nextVol) }
+                midiPlayer.showHudMessage("VOLUME: ${(nextVol * 100).toInt()}%")
+            }
+            "vol_down" -> {
+                val nextVol = (midiPlayer.playbackState.value.volume - 0.10f).coerceIn(0.0f, 1.5f)
+                midiPlayer.setVolume(nextVol)
+                onUpdateStageSettings?.invoke { it.copy(masterVolume = nextVol) }
+                midiPlayer.showHudMessage("VOLUME: ${(nextVol * 100).toInt()}%")
+            }
+            "mute", "toggle_mute", "vol_mute" -> {
+                if (json.has("muted")) {
+                    midiPlayer.setMasterMuted(json.optBoolean("muted"))
+                } else {
+                    midiPlayer.toggleMasterMute()
+                }
+            }
+            "cycle_bgv", "bgv" -> {
+                extraBgv = onCycleBgvRequested?.invoke()
+                if (!extraBgv.isNullOrBlank()) {
+                    midiPlayer.showHudMessage("BGV: $extraBgv")
+                }
+            }
+            "cheer", "applause", "horn", "airhorn", "laugh", "buzzer", "fahhh", "buseng", "2beses" -> {
+                val fxKey = if (action == "airhorn") "horn" else action
+                midiPlayer.scoreEngine.playSoundFx(fxKey)
             }
             "insert_coin" -> midiPlayer.insertCoin(1)
-            "toggle_coin_mode" -> midiPlayer.setCoinMode(!midiPlayer.playbackState.value.isCoinMode)
+            "toggle_coin_mode" -> {
+                val next = !midiPlayer.playbackState.value.isCoinMode
+                midiPlayer.setCoinMode(next)
+                onUpdateStageSettings?.invoke { it.copy(isCoinMode = next) }
+            }
+            "remove_queue" -> {
+                val idx = json.optInt("index", actionLower.substringAfter(":", "").toIntOrNull() ?: -1)
+                val singerName = json.optString("singerName", "")
+                var forbidden = false
+                synchronized(reservationQueue) {
+                    val item = reservationQueue.getOrNull(idx)
+                    if (!isAdmin) {
+                        if (item != null && !isQueueItemOwnedBySinger(item, singerName)) {
+                            forbidden = true
+                        } else if (item == null && normalizeSingerForOwnership(singerName).isBlank()) {
+                            forbidden = true
+                        }
+                    }
+                    if (!forbidden && idx in 0 until reservationQueue.size) {
+                        reservationQueue.removeAt(idx)
+                        normalizeQueueIndicesLocked()
+                    }
+                }
+                if (forbidden) {
+                    writeForbidden(output, "You can only remove your own reserved songs")
+                    return
+                }
+            }
+            "clear_queue" -> {
+                synchronized(reservationQueue) {
+                    reservationQueue.clear()
+                }
+            }
         }
-        writeResponse(output, "200 OK", "application/json", """{"success":true}""".toByteArray())
+        val resp = JSONObject().put("success", true).put("action", action)
+        if (extraBgv != null) resp.put("currentBgv", extraBgv)
+        writeResponse(output, "200 OK", "application/json", resp.toString().toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun serveQrSvg(output: OutputStream) {
@@ -1228,16 +2895,30 @@ class DesktopKaraokeHttpServer(
 
     private fun detectLocalIpAddress(): String {
         return try {
+            val candidates = mutableListOf<NetworkInterfaceCandidate>()
             val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
             for (intf in interfaces) {
-                if (intf.isLoopback || !intf.isUp) continue
+                val up = runCatching { intf.isUp }.getOrDefault(false)
+                val loopback = runCatching { intf.isLoopback }.getOrDefault(false)
+                val p2p = runCatching { intf.isPointToPoint }.getOrDefault(false)
+                val name = intf.name ?: ""
+                val display = intf.displayName ?: name
                 for (addr in Collections.list(intf.inetAddresses)) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        return addr.hostAddress
+                        candidates.add(
+                            NetworkInterfaceCandidate(
+                                name = name,
+                                displayName = display,
+                                ipAddress = addr.hostAddress ?: "",
+                                isUp = up,
+                                isLoopback = loopback || addr.isLoopbackAddress,
+                                isPointToPoint = p2p
+                            )
+                        )
                     }
                 }
             }
-            "127.0.0.1"
+            selectPreferredLanIpv4(candidates)
         } catch (_: Exception) {
             "127.0.0.1"
         }
