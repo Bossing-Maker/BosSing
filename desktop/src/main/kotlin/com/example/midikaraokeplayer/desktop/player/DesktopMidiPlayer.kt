@@ -10,6 +10,7 @@ import com.example.midikaraokeplayer.desktop.model.DesktopLyricsData
 import com.example.midikaraokeplayer.desktop.model.DesktopScoreResult
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import com.example.midikaraokeplayer.desktop.score.DesktopScoreEngine
+import com.example.midikaraokeplayer.desktop.score.DuetTurnResolver
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +21,7 @@ import java.io.File
  * High-fidelity Desktop MIDI playback and synthesis engine.
  * Powered by DesktopAudioEngine (rust_core SoundFont synth + WASAPI audio output)
  * with real-time key transposition, tempo modulation, melody guide track solo/mute,
- * arcade coin credits, synchronized sweeping lyrics, 4-3-2-1 countdown, and arcade score celebration.
+ * arcade coin credits, synchronized sweeping lyrics, 3-2-1 countdown, and arcade score celebration.
  */
 class DesktopMidiPlayer(
     val scoreEngine: DesktopScoreEngine = DesktopScoreEngine(),
@@ -39,14 +40,20 @@ class DesktopMidiPlayer(
         val isCoinMode: Boolean = false,
         val coinCredits: Int = 0,
         val currentSong: DesktopSongItem? = null,
+        val currentSinger: String? = null,
         val lyricsData: DesktopLyricsData = DesktopLyricsData(),
         val activeLine: DesktopLyricLine? = null,
         val nextLine: DesktopLyricLine? = null,
         val sweepProgress: Float = 0f,
         val countdownRemaining: Int = 0,
+        val upcomingLineIndex: Int = -1,
+        val isCountdownEnabled: Boolean = true,
         val scoreResult: DesktopScoreResult? = null,
-        val isScoreVisible: Boolean = false
+        val isScoreVisible: Boolean = false,
+        val isSoundFontLoading: Boolean = false
     )
+
+    val crowdRatingManager: DesktopCrowdRatingManager = DesktopCrowdRatingManager()
 
     private val _playbackState = MutableStateFlow(State())
     val playbackState: StateFlow<State> = _playbackState.asStateFlow()
@@ -81,6 +88,8 @@ class DesktopMidiPlayer(
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var progressJob: Job? = null
+    private val pollerStateLock = Any()
+    private val pollerEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private var scoreCelebrationJob: Job? = null
     private val isCelebratingScore = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -101,7 +110,13 @@ class DesktopMidiPlayer(
     var midiReverbLevel: Float = 0.35f
         private set
 
+    var bassBoostDb: Float = 0.0f
+        private set
+
     var softGuideVolume: Float = 0.35f
+        private set
+
+    var guideMelodyVolume: Float = 1.0f
         private set
 
     var melodyGuideMode: String = "AUTO"
@@ -110,20 +125,80 @@ class DesktopMidiPlayer(
     var isVocalDuckingEnabled: Boolean = true
         private set
 
+    var maxPolyphony: Int = 64
+        private set
+
     @Volatile
     var currentDuckingFactor: Float = 1.0f
         private set
 
     private var duckingTargetFactor: Float = 1.0f
     private var lastVocalDetectedTimeMs: Long = 0L
+    private var lastDuetSampleTimeMs: Long = 0L
+    private var lastDuetPitchTsMs: Long = -1L
+
+    var isCountdownEnabled: Boolean = true
+        private set
+
+    fun setCountdownEnabled(enabled: Boolean) {
+        isCountdownEnabled = enabled
+        _playbackState.value = _playbackState.value.copy(
+            isCountdownEnabled = enabled,
+            countdownRemaining = if (enabled) _playbackState.value.countdownRemaining else 0,
+            upcomingLineIndex = if (enabled) _playbackState.value.upcomingLineIndex else -1
+        )
+    }
+
+    fun setDuetBattleEnabled(enabled: Boolean) {
+        scoreEngine.setDuetBattleEnabled(enabled)
+        showHudMessage("DUET BATTLE MODE: ${if (enabled) "ON" else "OFF"}")
+    }
+
+    fun setDuetPlayerNames(player1Name: String, player2Name: String) {
+        scoreEngine.setDuetPlayerNames(player1Name, player2Name)
+    }
+
+    fun resetDuetBattleScores() {
+        scoreEngine.resetDuetBattleScores()
+        showHudMessage("DUET BATTLE SCORES RESET")
+    }
 
     fun setVocalDuckingEnabled(enabled: Boolean) {
         isVocalDuckingEnabled = enabled
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setVocalDuckingEnabled(enabled)
+        }
         if (!enabled) {
             duckingTargetFactor = 1.0f
             currentDuckingFactor = 1.0f
-            applyCurrentChannelVolumes()
         }
+        applyCurrentChannelVolumes()
+    }
+
+    fun setMaxPolyphony(voices: Int): Boolean {
+        val clamped = voices.coerceIn(16, 512)
+        maxPolyphony = clamped
+        val ok = if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setMaxPolyphony(clamped)
+        } else false
+        showHudMessage("MAX POLYPHONY: $clamped VOICES")
+        return ok
+    }
+
+    fun triggerAudioPanic(): Boolean {
+        val ok = if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.triggerAudioPanic()
+        } else false
+        showHudMessage("AUDIO PANIC: ALL NOTES SILENCED")
+        return ok
+    }
+
+    fun restartAudioStream(): Boolean {
+        val ok = if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.restartAudioStream()
+        } else false
+        showHudMessage(if (ok) "AUDIO STREAM RESTARTED" else "AUDIO STREAM RESTART FAILED")
+        return ok
     }
 
     val scoringDifficulty: String
@@ -143,38 +218,67 @@ class DesktopMidiPlayer(
      * Applies persistent stage settings to playback engine state and updates native synth engine.
      */
     fun applyStageSettings(settings: com.example.midikaraokeplayer.desktop.model.DesktopStageSettings) {
+        isCountdownEnabled = settings.isCountdownEnabled
         _playbackState.value = _playbackState.value.copy(
             volume = settings.masterVolume.coerceIn(0f, 1.5f),
             isCoinMode = settings.isCoinMode,
-            isMelodyMuted = (settings.melodyGuideMode == "OFF")
+            isMelodyMuted = (settings.melodyGuideMode == "OFF"),
+            isCountdownEnabled = settings.isCountdownEnabled
         )
         midiReverbLevel = settings.midiReverbLevel.coerceIn(0f, 1.0f)
+        bassBoostDb = settings.bassBoostDb.coerceIn(0f, 12.0f)
         softGuideVolume = settings.softGuideVolume.coerceIn(0f, 1.0f)
+        guideMelodyVolume = settings.guideMelodyVolume.coerceIn(0f, 1.0f)
         melodyGuideMode = if (settings.melodyGuideMode in listOf("OFF", "SOFT", "FULL", "AUTO")) settings.melodyGuideMode else "AUTO"
         isVocalDuckingEnabled = settings.isVocalDuckingEnabled
+        maxPolyphony = settings.maxPolyphony.coerceIn(16, 512)
         pitchScorer.setScoringDifficulty(settings.scoringDifficulty)
+        scoreEngine.configureDuetBattle(
+            enabled = settings.isDuetBattleEnabled,
+            player1Name = settings.duetPlayer1Name,
+            player2Name = settings.duetPlayer2Name
+        )
         if (settings.synthEngine.isNotBlank()) {
             setSynthEngine(settings.synthEngine)
         }
 
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setMaxPolyphony(maxPolyphony)
+        }
         applyCurrentChannelVolumes()
+        applyCurrentReverb()
+        applyCurrentBassBoost()
     }
 
     /**
-     * Applies master volume and melody mute state directly to DesktopAudioEngine.
+     * Applies master volume, guide melody gain, vocal ducking toggle, and melody mute state to DesktopAudioEngine.
      */
     fun applyCurrentChannelVolumes() {
-        val baseMasterVol = _playbackState.value.volume.coerceIn(0f, 1.5f)
-        val duckedMasterVol = if (isVocalDuckingEnabled) (baseMasterVol * currentDuckingFactor) else baseMasterVol
+        val baseMasterVol = if (_playbackState.value.isMuted) 0.0f else _playbackState.value.volume.coerceIn(0f, 1.5f)
+        val effectiveGuideVol = when (melodyGuideMode) {
+            "OFF" -> 0.0f
+            "SOFT" -> (softGuideVolume * guideMelodyVolume).coerceIn(0f, 1.0f)
+            else -> guideMelodyVolume.coerceIn(0f, 1.0f)
+        }
 
         if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.setVolume(duckedMasterVol)
+            DesktopAudioEngine.setMasterMusicVolume(baseMasterVol)
+            DesktopAudioEngine.setGuideMelodyVolume(effectiveGuideVol)
             DesktopAudioEngine.setMelodyMute(activeMelodyChannel, _playbackState.value.isMelodyMuted)
+            DesktopAudioEngine.setVocalDuckingEnabled(isVocalDuckingEnabled)
         }
     }
 
     fun applyCurrentReverb() {
-        // Preserved for settings consistency
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setMusicReverb(midiReverbLevel.coerceIn(0f, 1.0f))
+        }
+    }
+
+    fun applyCurrentBassBoost() {
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setBassBoostDb(bassBoostDb.coerceIn(0f, 12.0f))
+        }
     }
 
     /**
@@ -187,9 +291,39 @@ class DesktopMidiPlayer(
             activeSoundFontPath = sf2File.absolutePath
             applyCurrentChannelVolumes()
             val instCount = activeInstrumentCount
-            showHudMessage("🎹 LOADED $instCount INST — ${sf2File.name}")
+            showHudMessage("LOADED $instCount INST — ${sf2File.name}")
         }
         return loaded
+    }
+
+    @JvmOverloads
+    fun loadSoundFontAsync(
+        sf2File: File,
+        showHud: Boolean = true,
+        onResult: ((Boolean) -> Unit)? = null
+    ): java.util.concurrent.CompletableFuture<Boolean> {
+        if (!sf2File.exists() || sf2File.length() < 100) {
+            onResult?.invoke(false)
+            return java.util.concurrent.CompletableFuture.completedFuture(false)
+        }
+        _playbackState.value = _playbackState.value.copy(isSoundFontLoading = true)
+        return DesktopAudioEngine.loadSoundFontAsync(sf2File.absolutePath).thenApply { loaded ->
+            if (loaded) {
+                activeSoundFontPath = sf2File.absolutePath
+                applyCurrentChannelVolumes()
+                if (showHud) {
+                    val instCount = activeInstrumentCount
+                    showHudMessage("LOADED $instCount INST — ${sf2File.name}")
+                }
+            }
+            _playbackState.value = _playbackState.value.copy(isSoundFontLoading = DesktopAudioEngine.isSoundFontLoading)
+            onResult?.invoke(loaded)
+            loaded
+        }.exceptionally {
+            _playbackState.value = _playbackState.value.copy(isSoundFontLoading = DesktopAudioEngine.isSoundFontLoading)
+            onResult?.invoke(false)
+            false
+        }
     }
 
     fun loadSoundFontBytes(sf2Data: ByteArray, sfName: String = "custom.sf2"): Boolean {
@@ -197,14 +331,42 @@ class DesktopMidiPlayer(
         val loaded = DesktopAudioEngine.loadSoundFontBytes(sf2Data)
         if (loaded) {
             activeSoundFontPath = sfName
-            showHudMessage("🎹 LOADED SOUNDFONT BYTES — $sfName")
+            applyCurrentChannelVolumes()
+            showHudMessage("LOADED SOUNDFONT BYTES — $sfName")
         }
         return loaded
     }
 
+    @JvmOverloads
+    fun loadSoundFontBytesAsync(
+        sf2Data: ByteArray,
+        sfName: String = "custom.sf2",
+        onResult: ((Boolean) -> Unit)? = null
+    ): java.util.concurrent.CompletableFuture<Boolean> {
+        if (sf2Data.size < 100) {
+            onResult?.invoke(false)
+            return java.util.concurrent.CompletableFuture.completedFuture(false)
+        }
+        _playbackState.value = _playbackState.value.copy(isSoundFontLoading = true)
+        return DesktopAudioEngine.loadSoundFontBytesAsync(sf2Data).thenApply { loaded ->
+            if (loaded) {
+                activeSoundFontPath = sfName
+                applyCurrentChannelVolumes()
+                showHudMessage("LOADED SOUNDFONT BYTES — $sfName")
+            }
+            _playbackState.value = _playbackState.value.copy(isSoundFontLoading = DesktopAudioEngine.isSoundFontLoading)
+            onResult?.invoke(loaded)
+            loaded
+        }.exceptionally {
+            _playbackState.value = _playbackState.value.copy(isSoundFontLoading = DesktopAudioEngine.isSoundFontLoading)
+            onResult?.invoke(false)
+            false
+        }
+    }
+
     fun resetToDefaultSoundFont(): Boolean {
         activeSoundFontPath = ""
-        showHudMessage("🎹 RESTORED DEFAULT GM SOUNDBANK")
+        showHudMessage("RESTORED DEFAULT GM SOUNDBANK")
         return true
     }
 
@@ -220,11 +382,12 @@ class DesktopMidiPlayer(
     /**
      * Plays MIDI bytes directly from memory via DesktopAudioEngine native sequencer.
      */
-    fun playMidi(midiBytes: ByteArray, songItem: DesktopSongItem? = null): Boolean {
+    fun playMidi(midiBytes: ByteArray, songItem: DesktopSongItem? = null, singerName: String? = null): Boolean {
         lastPlayMidiOnEdt = javax.swing.SwingUtilities.isEventDispatchThread()
         lastPlayMidiThreadName = Thread.currentThread().name
         return try {
             stop()
+            crowdRatingManager.resetForNewSong()
 
             // Extract synchronized lyrics and melody notes from MIDI bytes
             val parsedLyrics = DesktopLyricsExtractor.parseMidiBytes(midiBytes)
@@ -239,8 +402,9 @@ class DesktopMidiPlayer(
                     DesktopAudioEngine.setTranspose(_playbackState.value.currentKey)
                     val tempoScale = 1.0f + (_playbackState.value.currentTempo * 0.02f)
                     DesktopAudioEngine.setTempoScale(tempoScale)
-                    DesktopAudioEngine.setMelodyMute(activeMelodyChannel, _playbackState.value.isMelodyMuted)
-                    DesktopAudioEngine.setVolume(_playbackState.value.volume)
+                    applyCurrentChannelVolumes()
+                    applyCurrentReverb()
+                    applyCurrentBassBoost()
                     rustPlayOk = DesktopAudioEngine.play()
                     durMs = DesktopAudioEngine.getDurationMs()
                 }
@@ -254,17 +418,27 @@ class DesktopMidiPlayer(
 
             pitchScorer.resetAccumulators()
             pitchScorer.updatePlaybackContext(0L, parsedLyrics, _playbackState.value.currentKey)
+            scoreEngine.resetDuetBattleScores()
+            lastDuetSampleTimeMs = 0L
+            lastDuetPitchTsMs = -1L
+
+            val resolvedSinger = singerName?.trim()?.ifBlank { null }
+                ?: onGetActiveSingerName?.invoke()?.trim()?.ifBlank { null }
+            val (initialCountdown, initialUpcomingIdx) = computePreLyricCountdown(0L, parsedLyrics, isCountdownEnabled)
 
             _playbackState.value = _playbackState.value.copy(
                 isPlaying = rustPlayOk,
                 currentPositionMs = 0L,
                 durationMs = durMs,
                 currentSong = songItem,
+                currentSinger = resolvedSinger,
                 lyricsData = parsedLyrics,
                 activeLine = parsedLyrics.lines.firstOrNull(),
                 nextLine = parsedLyrics.lines.getOrNull(1),
                 sweepProgress = 0f,
-                countdownRemaining = 0,
+                countdownRemaining = initialCountdown,
+                upcomingLineIndex = initialUpcomingIdx,
+                isCountdownEnabled = isCountdownEnabled,
                 isScoreVisible = false,
                 scoreResult = null
             )
@@ -277,15 +451,22 @@ class DesktopMidiPlayer(
     }
 
     fun pause() {
-        DesktopAudioEngine.pause()
-        _playbackState.value = _playbackState.value.copy(isPlaying = false)
-        stopProgressPoller()
+        synchronized(pollerStateLock) {
+            stopProgressPoller()
+            DesktopAudioEngine.pause()
+            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+        }
     }
 
     fun resume() {
-        val resumed = DesktopAudioEngine.play()
+        val resumed = synchronized(pollerStateLock) {
+            val ok = DesktopAudioEngine.play()
+            if (ok) {
+                _playbackState.value = _playbackState.value.copy(isPlaying = true)
+            }
+            ok
+        }
         if (resumed) {
-            _playbackState.value = _playbackState.value.copy(isPlaying = true)
             startProgressPoller()
         }
     }
@@ -294,23 +475,39 @@ class DesktopMidiPlayer(
         isCelebratingScore.set(false)
         scoreCelebrationJob?.cancel()
         scoreCelebrationJob = null
-        stopProgressPoller()
-        DesktopAudioEngine.stop()
-        _playbackState.value = _playbackState.value.copy(
-            isPlaying = false,
-            currentPositionMs = 0L,
-            countdownRemaining = 0,
-            sweepProgress = 0f,
-            isScoreVisible = false,
-            scoreResult = null,
-            currentSong = null
-        )
+        synchronized(pollerStateLock) {
+            stopProgressPoller()
+            DesktopAudioEngine.stop()
+            _playbackState.value = _playbackState.value.copy(
+                isPlaying = false,
+                currentPositionMs = 0L,
+                countdownRemaining = 0,
+                upcomingLineIndex = -1,
+                sweepProgress = 0f,
+                isScoreVisible = false,
+                scoreResult = null,
+                currentSong = null,
+                currentSinger = null
+            )
+        }
     }
 
     fun seek(positionMs: Long) {
         val clampedMs = positionMs.coerceIn(0L, _playbackState.value.durationMs.coerceAtLeast(0L))
         DesktopAudioEngine.seekMs(clampedMs)
-        _playbackState.value = _playbackState.value.copy(currentPositionMs = clampedMs)
+        val lyrics = _playbackState.value.lyricsData
+        val (active, next) = lyrics.getActiveAndNextLines(clampedMs)
+        val sweep = active?.getSweepProgress(clampedMs) ?: 0f
+        val (countdown, upcomingIdx) = computePreLyricCountdown(clampedMs, lyrics, isCountdownEnabled)
+        pitchScorer.updatePlaybackContext(clampedMs, lyrics, _playbackState.value.currentKey)
+        _playbackState.value = _playbackState.value.copy(
+            currentPositionMs = clampedMs,
+            activeLine = active,
+            nextLine = next,
+            sweepProgress = sweep,
+            countdownRemaining = countdown,
+            upcomingLineIndex = upcomingIdx
+        )
     }
 
     private fun stopSequencerForCelebration() {
@@ -320,6 +517,7 @@ class DesktopMidiPlayer(
             isPlaying = false,
             currentPositionMs = 0L,
             countdownRemaining = 0,
+            upcomingLineIndex = -1,
             sweepProgress = 0f
         )
     }
@@ -380,7 +578,7 @@ class DesktopMidiPlayer(
         val newCredits = (_playbackState.value.coinCredits + amount).coerceAtLeast(0)
         _playbackState.value = _playbackState.value.copy(coinCredits = newCredits)
         DesktopArcadeSound.playCoinChime()
-        showHudMessage("🪙 $amount CREDIT${if (amount > 1) "S" else ""} ADDED! (TOTAL: $newCredits)")
+        showHudMessage("$amount CREDIT${if (amount > 1) "S" else ""} ADDED! (TOTAL: $newCredits)")
     }
 
     fun canPlayOrReserve(): Boolean {
@@ -393,11 +591,11 @@ class DesktopMidiPlayer(
         if (_playbackState.value.coinCredits > 0) {
             val rem = _playbackState.value.coinCredits - 1
             _playbackState.value = _playbackState.value.copy(coinCredits = rem)
-            showHudMessage("🪙 1 CREDIT CONSUMED (REMAINING: $rem)")
+            showHudMessage("1 CREDIT CONSUMED (REMAINING: $rem)")
             return true
         } else {
             DesktopArcadeSound.playBuzzerTone()
-            showHudMessage("⚠️ INSERT COIN TO SING! (0 CREDITS)")
+            showHudMessage("INSERT COIN TO SING! (0 CREDITS)")
             return false
         }
     }
@@ -415,8 +613,31 @@ class DesktopMidiPlayer(
 
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1.5f)
-        _playbackState.value = _playbackState.value.copy(volume = clamped)
-        DesktopAudioEngine.setVolume(clamped)
+        _playbackState.value = _playbackState.value.copy(
+            volume = clamped,
+            isMuted = if (clamped > 0.001f) false else _playbackState.value.isMuted
+        )
+        applyCurrentChannelVolumes()
+    }
+
+    fun setMasterMuted(muted: Boolean) {
+        _playbackState.value = _playbackState.value.copy(isMuted = muted)
+        applyCurrentChannelVolumes()
+        showHudMessage(if (muted) "MASTER AUDIO: MUTED" else "MASTER AUDIO: UNMUTED (${(_playbackState.value.volume * 100).toInt()}%)")
+    }
+
+    fun toggleMasterMute(): Boolean {
+        val nextMuted = !_playbackState.value.isMuted
+        setMasterMuted(nextMuted)
+        return nextMuted
+    }
+
+    fun setMasterMusicVolume(gain: Float) {
+        setVolume(gain)
+    }
+
+    fun setGuideMelodyVolume(gain: Float) {
+        guideMelodyVolume = gain.coerceIn(0f, 1.0f)
         applyCurrentChannelVolumes()
     }
 
@@ -424,6 +645,11 @@ class DesktopMidiPlayer(
         val clamped = level.coerceIn(0f, 1.0f)
         midiReverbLevel = clamped
         applyCurrentReverb()
+    }
+
+    fun setBassBoostDb(db: Float) {
+        bassBoostDb = db.coerceIn(0f, 12.0f)
+        applyCurrentBassBoost()
     }
 
     fun setSoftGuideVolume(vol: Float) {
@@ -436,8 +662,18 @@ class DesktopMidiPlayer(
         melodyGuideMode = if (mode in listOf("OFF", "SOFT", "FULL", "AUTO")) mode else "AUTO"
         softGuideVolume = softVol.coerceIn(0f, 1.0f)
         val isMuted = (melodyGuideMode == "OFF")
-        setMelodyMute(isMuted)
+        _playbackState.value = _playbackState.value.copy(isMelodyMuted = isMuted)
+        DesktopAudioEngine.setMelodyMute(activeMelodyChannel, isMuted)
         applyCurrentChannelVolumes()
+        showHudMessage("MELODY GUIDE: $melodyGuideMode")
+    }
+
+    fun cycleMelodyGuideMode(): String {
+        val modes = listOf("OFF", "SOFT", "FULL", "AUTO")
+        val curIdx = modes.indexOf(melodyGuideMode).let { if (it >= 0) it else 3 }
+        val nextMode = modes[(curIdx + 1) % modes.size]
+        setMelodyGuideMode(nextMode, softGuideVolume)
+        return nextMode
     }
 
     fun setMelodyChannelVolume(vol: Float) {
@@ -459,7 +695,7 @@ class DesktopMidiPlayer(
         // Save genuine performance score to Hall of Fame
         if (vocalScore != null) {
             val song = _playbackState.value.currentSong
-            val singer = onGetActiveSingerName?.invoke()
+            val singer = _playbackState.value.currentSinger ?: onGetActiveSingerName?.invoke()
             if (song != null) {
                 com.example.midikaraokeplayer.desktop.model.DesktopHallOfFameManager.saveRecord(
                     songNumber = song.songNumber,
@@ -479,7 +715,8 @@ class DesktopMidiPlayer(
                 if (!isActive || !isCelebratingScore.compareAndSet(true, false)) return@launch
                 _playbackState.value = _playbackState.value.copy(
                     isScoreVisible = false,
-                    currentSong = null
+                    currentSong = null,
+                    currentSinger = null
                 )
                 onSongFinished?.invoke()
             } catch (_: CancellationException) {
@@ -497,8 +734,9 @@ class DesktopMidiPlayer(
 
     private fun startProgressPoller() {
         stopProgressPoller()
+        val epoch = pollerEpoch.incrementAndGet()
         progressJob = scope.launch {
-            while (isActive) {
+            while (isActive && pollerEpoch.get() == epoch) {
                 val isPlaying = DesktopAudioEngine.isPlaying()
                 val posMs = DesktopAudioEngine.getPositionMs().coerceAtLeast(0L)
                 val durMs = DesktopAudioEngine.getDurationMs().let {
@@ -533,23 +771,45 @@ class DesktopMidiPlayer(
                     val (active, next) = lyrics.getActiveAndNextLines(posMs)
                     val sweep = active?.getSweepProgress(posMs) ?: 0f
 
-                    val countdown = if (active != null && posMs < active.timestampMs) {
-                        val gap = active.timestampMs - posMs
-                        if (gap in 500L..4200L) {
-                            ((gap / 1000L) + 1).toInt().coerceIn(1, 4)
-                        } else 0
-                    } else 0
+                    val (countdown, upcomingIdx) = computePreLyricCountdown(posMs, lyrics, isCountdownEnabled)
 
-                    _playbackState.value = _playbackState.value.copy(
-                        currentPositionMs = posMs,
-                        durationMs = durMs,
-                        isPlaying = true,
-                        activeLine = active,
-                        nextLine = next,
-                        sweepProgress = sweep,
-                        countdownRemaining = countdown
-                    )
-                } else if (_playbackState.value.isPlaying && _playbackState.value.currentPositionMs > 1500L) {
+                    if (scoreEngine.duetBattleState.value.isEnabled) {
+                        val activeIdx = when {
+                            active != null -> lyrics.lines.indexOf(active).coerceAtLeast(0)
+                            upcomingIdx >= 0 -> upcomingIdx
+                            else -> 0
+                        }
+                        val turn = DuetTurnResolver.resolveTurn(lyrics.lines, activeIdx, posMs)
+                        scoreEngine.setActiveDuetTurn(turn)
+
+                        val scoreState = pitchScorer.scoreState.value
+                        val latestPitchTs = pitchScorer.getPitchHistorySnapshot().lastOrNull()?.timestampMs
+                        val nowMs = System.currentTimeMillis()
+                        if (scoreState.isSinging && scoreState.rating != null &&
+                            ((latestPitchTs != null && latestPitchTs != lastDuetPitchTsMs) || (nowMs - lastDuetSampleTimeMs >= 100L))
+                        ) {
+                            if (latestPitchTs != null) lastDuetPitchTsMs = latestPitchTs
+                            lastDuetSampleTimeMs = nowMs
+                            scoreEngine.recordDuetPitchSample(turn, scoreState.rating, pitchScorer.scoringDifficulty)
+                        }
+                    }
+
+                    synchronized(pollerStateLock) {
+                        if (isActive && pollerEpoch.get() == epoch && DesktopAudioEngine.isPlaying()) {
+                            _playbackState.value = _playbackState.value.copy(
+                                currentPositionMs = posMs,
+                                durationMs = durMs,
+                                isPlaying = true,
+                                activeLine = active,
+                                nextLine = next,
+                                sweepProgress = sweep,
+                                countdownRemaining = countdown,
+                                upcomingLineIndex = upcomingIdx,
+                                isCountdownEnabled = isCountdownEnabled
+                            )
+                        }
+                    }
+                } else if (pollerEpoch.get() == epoch && _playbackState.value.isPlaying && _playbackState.value.currentPositionMs > 1500L) {
                     triggerScoreCelebration()
                     break
                 }
@@ -559,7 +819,59 @@ class DesktopMidiPlayer(
     }
 
     private fun stopProgressPoller() {
+        pollerEpoch.incrementAndGet()
         progressJob?.cancel()
         progressJob = null
+    }
+
+    companion object {
+        const val LONG_INSTRUMENTAL_BREAK_MS = 8000L
+        const val COUNTDOWN_WINDOW_MS = 3000L
+
+        /**
+         * Computes the 3-2-1 pre-lyric countdown step and upcoming line index.
+         * Triggers 3-2-1 during the final 3 seconds before the first lyric line starts,
+         * and after long instrumental breaks (> 8 seconds before the next lyric line).
+         */
+        fun computePreLyricCountdown(
+            posMs: Long,
+            lyrics: DesktopLyricsData,
+            isCountdownEnabled: Boolean = true
+        ): Pair<Int, Int> {
+            if (!isCountdownEnabled || lyrics.lines.isEmpty()) return 0 to -1
+            val lines = lyrics.lines
+
+            // 1. Pre-first-line intro countdown
+            val firstLine = lines[0]
+            if (posMs < firstLine.timestampMs) {
+                val gapToFirst = firstLine.timestampMs - posMs
+                if (gapToFirst in 1L..COUNTDOWN_WINDOW_MS) {
+                    val step = (((gapToFirst - 1L) / 1000L) + 1L).toInt().coerceIn(1, 3)
+                    return step to 0
+                }
+                return 0 to -1
+            }
+
+            // 2. Long instrumental break countdown (> 8000 ms between prev line end and next line start)
+            for (i in 1 until lines.size) {
+                val prevLine = lines[i - 1]
+                val nextLine = lines[i]
+                val prevEndMs = prevLine.endTimestampMs.coerceAtLeast(prevLine.timestampMs)
+                if (posMs <= prevEndMs) return 0 to -1
+                if (posMs < nextLine.timestampMs) {
+                    val breakDurationMs = nextLine.timestampMs - prevEndMs
+                    if (breakDurationMs > LONG_INSTRUMENTAL_BREAK_MS) {
+                        val gapToNext = nextLine.timestampMs - posMs
+                        if (gapToNext in 1L..COUNTDOWN_WINDOW_MS) {
+                            val step = (((gapToNext - 1L) / 1000L) + 1L).toInt().coerceIn(1, 3)
+                            return step to i
+                        }
+                    }
+                    return 0 to -1
+                }
+            }
+
+            return 0 to -1
+        }
     }
 }

@@ -102,6 +102,7 @@ class DesktopPitchScorer(
 
     fun stop() {
         micCapture.stop()
+        DesktopAudioEngine.updateMicActivityLevel(0f)
         clearPendingValidation()
         _scoreState.value = _scoreState.value.copy(
             isMicEnabled = false,
@@ -135,6 +136,7 @@ class DesktopPitchScorer(
     }
 
     private fun processAudioBuffer(buffer: FloatArray, rms: Float) {
+        DesktopAudioEngine.updateMicActivityLevel(rms)
         val pitchResult = pitchDetector.process(buffer, micCapture.silenceThreshold)
 
         if (!pitchResult.isVoiced || pitchResult.pitchHz <= 0f) {

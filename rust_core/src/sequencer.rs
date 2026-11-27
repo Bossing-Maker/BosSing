@@ -20,6 +20,8 @@ pub struct RustMidiSequencer {
     tempo_scale: f32,
     melody_channel: Option<u8>,
     mute_melody: bool,
+    channel_cc11: [u8; 16],
+    last_sent_melody_cc11: u8,
 }
 
 impl RustMidiSequencer {
@@ -34,6 +36,8 @@ impl RustMidiSequencer {
             tempo_scale: 1.0,
             melody_channel: None,
             mute_melody: false,
+            channel_cc11: [127; 16],
+            last_sent_melody_cc11: 127,
         }
     }
 
@@ -45,6 +49,8 @@ impl RustMidiSequencer {
                 self.current_pos_ms = 0.0;
                 self.event_cursor = 0;
                 self.is_playing = false;
+                self.channel_cc11 = [127; 16];
+                self.last_sent_melody_cc11 = 127;
                 synth::reset_global_synth();
                 true
             }
@@ -60,6 +66,7 @@ impl RustMidiSequencer {
             self.current_pos_ms = 0.0;
             self.event_cursor = 0;
         }
+        synth::fade_in_global(10.0);
         self.is_playing = true;
         true
     }
@@ -67,6 +74,7 @@ impl RustMidiSequencer {
     pub fn pause(&mut self) -> bool {
         self.is_playing = false;
         self.send_all_notes_off(None);
+        synth::fade_out_global(15.0);
         true
     }
 
@@ -75,7 +83,7 @@ impl RustMidiSequencer {
         self.current_pos_ms = 0.0;
         self.event_cursor = 0;
         self.send_all_notes_off(None);
-        synth::reset_global_synth();
+        synth::fade_out_global(15.0);
         true
     }
 
@@ -88,24 +96,66 @@ impl RustMidiSequencer {
         let cursor = self.events.partition_point(|e| e.time_ms < clamped);
         self.event_cursor = cursor;
 
-        // Replay latest Program Change (0xC0) and Volume CC (0xB0, CC 7) up to target_ms
+        self.replay_channel_controllers_up_to(cursor);
+
+        if self.is_playing {
+            synth::fade_in_global(10.0);
+        } else {
+            synth::reset_global_gain();
+        }
+        true
+    }
+
+    pub fn replay_channel_controllers_up_to(&mut self, cursor: usize) {
+        let limit = cursor.min(self.events.len());
+        let guide_gain = crate::dsp::get_guide_melody_volume();
+        let duck_melody = crate::dsp::get_current_duck_melody_gain();
+        let active_melody_ch = self.melody_channel.unwrap_or(0);
+
+        // Replay latest Program Change (0xC0), Volume (CC 7), Pan (CC 10), and Expression (CC 11)
         for ch in 0..16u8 {
-            let last_program = self.events[..cursor]
+            let last_program = self.events[..limit]
                 .iter()
                 .rfind(|e| (e.status & 0xF0) == 0xC0 && (e.status & 0x0F) == ch);
             if let Some(p) = last_program {
                 synth::send_global_midi_event(p.status, p.data1, p.data2);
             }
 
-            let last_vol = self.events[..cursor]
-                .iter()
-                .rfind(|e| (e.status & 0xF0) == 0xB0 && (e.status & 0x0F) == ch && e.data1 == 7);
-            if let Some(v) = last_vol {
-                synth::send_global_midi_event(v.status, v.data1, v.data2);
+            for cc in [7u8, 10u8, 11u8] {
+                let last_cc = self.events[..limit]
+                    .iter()
+                    .rfind(|e| (e.status & 0xF0) == 0xB0 && (e.status & 0x0F) == ch && e.data1 == cc);
+                if let Some(c) = last_cc {
+                    if cc == 11 {
+                        self.channel_cc11[ch as usize] = c.data2;
+                        if ch == active_melody_ch {
+                            let scaled = ((c.data2 as f32) * guide_gain * duck_melody).round().clamp(0.0, 127.0) as u8;
+                            self.last_sent_melody_cc11 = scaled;
+                            synth::send_global_midi_event(c.status, c.data1, scaled);
+                            continue;
+                        }
+                    }
+                    synth::send_global_midi_event(c.status, c.data1, c.data2);
+                }
             }
         }
+        self.sync_melody_cc11();
+    }
 
-        true
+    pub fn sync_melody_cc11(&mut self) {
+        let ch = self.melody_channel.unwrap_or(0);
+        let base_cc11 = self.channel_cc11[ch as usize];
+        let effective = if self.mute_melody {
+            0
+        } else {
+            let guide_gain = crate::dsp::get_guide_melody_volume();
+            let duck_melody = crate::dsp::get_current_duck_melody_gain();
+            ((base_cc11 as f32) * guide_gain * duck_melody).round().clamp(0.0, 127.0) as u8
+        };
+        if effective != self.last_sent_melody_cc11 {
+            self.last_sent_melody_cc11 = effective;
+            synth::send_global_midi_event(0xB0 | (ch & 0x0F), 11, effective);
+        }
     }
 
     pub fn set_transpose(&mut self, semitones: i32) -> bool {
@@ -135,6 +185,7 @@ impl RustMidiSequencer {
             if muted {
                 self.send_all_notes_off(Some(ch_u8));
             }
+            self.sync_melody_cc11();
             true
         } else {
             false
@@ -160,6 +211,7 @@ impl RustMidiSequencer {
 
         let delta_ms = (frames as f64 / sample_rate as f64) * 1000.0 * self.tempo_scale as f64;
         let target_ms = self.current_pos_ms + delta_ms;
+        let active_melody_ch = self.melody_channel.unwrap_or(0);
 
         while self.event_cursor < self.events.len() {
             let evt = &self.events[self.event_cursor];
@@ -176,6 +228,18 @@ impl RustMidiSequencer {
                 continue;
             }
 
+            if cmd == 0xB0 && evt.data1 == 11 {
+                self.channel_cc11[ch as usize] = evt.data2;
+                if ch == active_melody_ch {
+                    let guide_gain = crate::dsp::get_guide_melody_volume();
+                    let duck_melody = crate::dsp::get_current_duck_melody_gain();
+                    let scaled = ((evt.data2 as f32) * guide_gain * duck_melody).round().clamp(0.0, 127.0) as u8;
+                    self.last_sent_melody_cc11 = scaled;
+                    synth::send_global_midi_event(evt.status, evt.data1, scaled);
+                    continue;
+                }
+            }
+
             if ch != 9 && (cmd == 0x90 || cmd == 0x80) {
                 let transposed_note = (evt.data1 as i32 + self.transpose_semitones).clamp(0, 127) as u8;
                 synth::send_global_midi_event(evt.status, transposed_note, evt.data2);
@@ -184,19 +248,24 @@ impl RustMidiSequencer {
             }
         }
 
+        self.sync_melody_cc11();
         self.current_pos_ms = target_ms;
 
         if self.current_pos_ms >= self.duration_ms {
             self.is_playing = false;
             self.send_all_notes_off(None);
+            synth::fade_out_global(15.0);
         }
     }
 
     fn send_all_notes_off(&self, target_channel: Option<u8>) {
         if let Some(ch) = target_channel {
-            synth::send_global_midi_event(0xB0 | (ch & 0x0F), 123, 0);
+            let ch_masked = ch & 0x0F;
+            synth::send_global_midi_event(0xB0 | ch_masked, 64, 0);
+            synth::send_global_midi_event(0xB0 | ch_masked, 123, 0);
         } else {
             for ch in 0..16u8 {
+                synth::send_global_midi_event(0xB0 | ch, 64, 0);
                 synth::send_global_midi_event(0xB0 | ch, 123, 0);
             }
         }
@@ -311,6 +380,25 @@ pub fn advance_and_dispatch_global(frames: usize, sample_rate: i32) {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
             seq.advance_and_dispatch(frames, sample_rate);
+        }
+    }
+}
+
+pub fn sync_global_synth_controllers() {
+    if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
+        if let Some(ref mut seq) = *lock {
+            if !seq.events.is_empty() && seq.event_cursor > 0 {
+                let cursor = seq.event_cursor;
+                seq.replay_channel_controllers_up_to(cursor);
+            }
+        }
+    }
+}
+
+pub fn sync_global_melody_gain() {
+    if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
+        if let Some(ref mut seq) = *lock {
+            seq.sync_melody_cc11();
         }
     }
 }

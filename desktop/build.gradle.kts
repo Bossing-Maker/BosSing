@@ -394,6 +394,10 @@ val copyRustDll = tasks.register<Copy>("copyRustDll") {
     into(layout.buildDirectory.dir("install/desktop/bin"))
 }
 
+tasks.named<Test>("test") {
+    dependsOn(copyRustDll)
+}
+
 tasks.named<Sync>("installDist") {
     dependsOn(buildRustDesktop)
     finalizedBy(copyRustDll)
