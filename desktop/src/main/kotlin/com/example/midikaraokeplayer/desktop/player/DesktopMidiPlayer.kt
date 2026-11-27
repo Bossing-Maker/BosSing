@@ -5,8 +5,11 @@ import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
 import com.example.midikaraokeplayer.desktop.audio.DesktopPitchScorer
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor
+import com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper
+import com.example.midikaraokeplayer.desktop.model.DesktopDareEvaluation
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricLine
 import com.example.midikaraokeplayer.desktop.model.DesktopLyricsData
+import com.example.midikaraokeplayer.desktop.model.DesktopRouletteDare
 import com.example.midikaraokeplayer.desktop.model.DesktopScoreResult
 import com.example.midikaraokeplayer.desktop.model.DesktopSongItem
 import com.example.midikaraokeplayer.desktop.score.DesktopScoreEngine
@@ -50,10 +53,12 @@ class DesktopMidiPlayer(
         val isCountdownEnabled: Boolean = true,
         val scoreResult: DesktopScoreResult? = null,
         val isScoreVisible: Boolean = false,
-        val isSoundFontLoading: Boolean = false
+        val isSoundFontLoading: Boolean = false,
+        val activePartyDare: DesktopRouletteDare? = null
     )
 
     val crowdRatingManager: DesktopCrowdRatingManager = DesktopCrowdRatingManager()
+    val battleVoteManager: DesktopBattleVoteManager = DesktopBattleVoteManager()
 
     private val _playbackState = MutableStateFlow(State())
     val playbackState: StateFlow<State> = _playbackState.asStateFlow()
@@ -136,6 +141,10 @@ class DesktopMidiPlayer(
     private var lastVocalDetectedTimeMs: Long = 0L
     private var lastDuetSampleTimeMs: Long = 0L
     private var lastDuetPitchTsMs: Long = -1L
+
+    private var globalDuetEnabled: Boolean = false
+    private var globalDuetP1: String = "Player 1"
+    private var globalDuetP2: String = "Player 2"
 
     var isCountdownEnabled: Boolean = true
         private set
@@ -233,11 +242,16 @@ class DesktopMidiPlayer(
         isVocalDuckingEnabled = settings.isVocalDuckingEnabled
         maxPolyphony = settings.maxPolyphony.coerceIn(16, 512)
         pitchScorer.setScoringDifficulty(settings.scoringDifficulty)
-        scoreEngine.configureDuetBattle(
-            enabled = settings.isDuetBattleEnabled,
-            player1Name = settings.duetPlayer1Name,
-            player2Name = settings.duetPlayer2Name
-        )
+        globalDuetEnabled = settings.isDuetBattleEnabled
+        globalDuetP1 = settings.duetPlayer1Name
+        globalDuetP2 = settings.duetPlayer2Name
+        if (!scoreEngine.duetBattleState.value.isTrackBattleOverride) {
+            scoreEngine.configureDuetBattle(
+                enabled = settings.isDuetBattleEnabled,
+                player1Name = settings.duetPlayer1Name,
+                player2Name = settings.duetPlayer2Name
+            )
+        }
         if (settings.synthEngine.isNotBlank()) {
             setSynthEngine(settings.synthEngine)
         }
@@ -382,12 +396,21 @@ class DesktopMidiPlayer(
     /**
      * Plays MIDI bytes directly from memory via DesktopAudioEngine native sequencer.
      */
-    fun playMidi(midiBytes: ByteArray, songItem: DesktopSongItem? = null, singerName: String? = null): Boolean {
+    @JvmOverloads
+    fun playMidi(
+        midiBytes: ByteArray,
+        songItem: DesktopSongItem? = null,
+        singerName: String? = null,
+        battleP1: String? = null,
+        battleP2: String? = null,
+        dare: DesktopRouletteDare? = null
+    ): Boolean {
         lastPlayMidiOnEdt = javax.swing.SwingUtilities.isEventDispatchThread()
         lastPlayMidiThreadName = Thread.currentThread().name
         return try {
             stop()
             crowdRatingManager.resetForNewSong()
+            battleVoteManager.resetForNewSong()
 
             // Extract synchronized lyrics and melody notes from MIDI bytes
             val parsedLyrics = DesktopLyricsExtractor.parseMidiBytes(midiBytes)
@@ -422,8 +445,37 @@ class DesktopMidiPlayer(
             lastDuetSampleTimeMs = 0L
             lastDuetPitchTsMs = -1L
 
-            val resolvedSinger = singerName?.trim()?.ifBlank { null }
+            val explicitP1 = battleP1?.trim()?.takeIf { it.isNotBlank() }
+            val explicitP2 = battleP2?.trim()?.takeIf { it.isNotBlank() }
+            val rawSinger = singerName?.trim()?.ifBlank { null }
                 ?: onGetActiveSingerName?.invoke()?.trim()?.ifBlank { null }
+            val parsedPair = if (explicitP1 != null && explicitP2 != null) {
+                explicitP1 to explicitP2
+            } else {
+                DesktopBattleHelper.parseBattleSingers(rawSinger)
+            }
+            val resolvedSinger = when {
+                parsedPair != null && rawSinger.isNullOrBlank() -> "${parsedPair.first} vs ${parsedPair.second}"
+                parsedPair != null && explicitP1 != null && explicitP2 != null &&
+                    DesktopBattleHelper.parseBattleSingers(rawSinger) == null -> "${parsedPair.first} vs ${parsedPair.second}"
+                else -> rawSinger
+            }
+            if (parsedPair != null) {
+                scoreEngine.configureTrackBattle(
+                    enabled = true,
+                    player1Name = parsedPair.first,
+                    player2Name = parsedPair.second,
+                    isTrackOverride = true
+                )
+            } else {
+                scoreEngine.configureTrackBattle(
+                    enabled = globalDuetEnabled,
+                    player1Name = globalDuetP1,
+                    player2Name = globalDuetP2,
+                    isTrackOverride = false
+                )
+            }
+
             val (initialCountdown, initialUpcomingIdx) = computePreLyricCountdown(0L, parsedLyrics, isCountdownEnabled)
 
             _playbackState.value = _playbackState.value.copy(
@@ -440,7 +492,8 @@ class DesktopMidiPlayer(
                 upcomingLineIndex = initialUpcomingIdx,
                 isCountdownEnabled = isCountdownEnabled,
                 isScoreVisible = false,
-                scoreResult = null
+                scoreResult = null,
+                activePartyDare = dare
             )
 
             startProgressPoller()
@@ -478,6 +531,12 @@ class DesktopMidiPlayer(
         synchronized(pollerStateLock) {
             stopProgressPoller()
             DesktopAudioEngine.stop()
+            scoreEngine.configureTrackBattle(
+                enabled = globalDuetEnabled,
+                player1Name = globalDuetP1,
+                player2Name = globalDuetP2,
+                isTrackOverride = false
+            )
             _playbackState.value = _playbackState.value.copy(
                 isPlaying = false,
                 currentPositionMs = 0L,
@@ -487,7 +546,8 @@ class DesktopMidiPlayer(
                 isScoreVisible = false,
                 scoreResult = null,
                 currentSong = null,
-                currentSinger = null
+                currentSinger = null,
+                activePartyDare = null
             )
         }
     }
@@ -685,7 +745,30 @@ class DesktopMidiPlayer(
         scoreCelebrationJob?.cancel()
         stopSequencerForCelebration()
         val vocalScore = pitchScorer.computeFinalPerformanceScore()
-        val result = scoreEngine.evaluateScore(vocalScore)
+        val baseResult = scoreEngine.evaluateScore(vocalScore)
+        val duet = scoreEngine.duetBattleState.value
+        val battleMatch = if (duet.isEnabled) {
+            val s1Base = if (duet.player1VoicedFrames > 0) duet.player1Score else baseResult.score
+            val s2Base = if (duet.player2VoicedFrames > 0) duet.player2Score else baseResult.score
+            DesktopBattleHelper.calculateBattleMatch(
+                singer1 = duet.player1Name,
+                singer2 = duet.player2Name,
+                baseScore = baseResult.score,
+                votes1 = battleVoteManager.votes1,
+                votes2 = battleVoteManager.votes2,
+                score1Base = s1Base,
+                score2Base = s2Base
+            )
+        } else {
+            null
+        }
+        val dareEval = _playbackState.value.activePartyDare?.let {
+            DesktopDareEvaluation.evaluate(baseResult.score, it)
+        }
+        val result = baseResult.copy(
+            battleMatch = battleMatch,
+            dareEvaluation = dareEval
+        )
         _playbackState.value = _playbackState.value.copy(
             isPlaying = false,
             isScoreVisible = true,
@@ -713,10 +796,17 @@ class DesktopMidiPlayer(
                     delay(delayMs)
                 }
                 if (!isActive || !isCelebratingScore.compareAndSet(true, false)) return@launch
+                scoreEngine.configureTrackBattle(
+                    enabled = globalDuetEnabled,
+                    player1Name = globalDuetP1,
+                    player2Name = globalDuetP2,
+                    isTrackOverride = false
+                )
                 _playbackState.value = _playbackState.value.copy(
                     isScoreVisible = false,
                     currentSong = null,
-                    currentSinger = null
+                    currentSinger = null,
+                    activePartyDare = null
                 )
                 onSongFinished?.invoke()
             } catch (_: CancellationException) {

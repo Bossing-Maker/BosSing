@@ -5668,4 +5668,343 @@ class DesktopCoreEngineTest {
             )
         )
     }
+
+    @Test
+    fun testParityPhase3RouletteBattleVotingAndDareEvaluation() {
+        val player = midiPlayer ?: return
+        val httpServer = server ?: return
+        val repo = repository ?: return
+
+        val settings = DesktopStageSettings(
+            remoteAdminPassword = "HostSecret99",
+            isDuetBattleEnabled = false,
+            duetPlayer1Name = "P1 Default",
+            duetPlayer2Name = "P2 Default"
+        )
+        httpServer.onGetStageSettings = { settings }
+
+        // 1. Unit tests for PartyModels: DesktopRouletteEngine, DesktopDareEvaluation, DesktopBattleHelper
+        val allSongs = repo.searchSongs("", 100)
+        val contestants = listOf("Bossing", "Alicia", "Bobby", "Chloe")
+
+        val spinSong = com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine.spin(
+            mode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.SONG,
+            contestants = contestants,
+            songs = allSongs,
+            random = kotlin.random.Random(42)
+        )
+        assertEquals(com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.SONG, spinSong.mode)
+        assertNull("SONG mode must not attach a dare", spinSong.dare)
+        assertNull(spinSong.battleP1)
+
+        val spinSinger = com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine.spin(
+            mode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.SINGER,
+            contestants = contestants,
+            songs = allSongs,
+            random = kotlin.random.Random(7)
+        )
+        assertTrue("SINGER mode must pick from contestants", contestants.contains(spinSinger.singer))
+
+        val spinDare = com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine.spin(
+            mode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.DARE,
+            contestants = contestants,
+            songs = allSongs,
+            customDareTitle = "Sing on One Foot",
+            customDarePenalty = "Do 10 squats",
+            customTargetScore = 82,
+            random = kotlin.random.Random(11)
+        )
+        val dareSpec = spinDare.dare!!
+        assertEquals("Sing on One Foot", dareSpec.title)
+        assertEquals("Do 10 squats", dareSpec.penaltyDesc)
+        assertEquals(82, dareSpec.targetScore)
+
+        val spinBattle = com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine.spin(
+            mode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.BATTLE,
+            contestants = contestants,
+            songs = allSongs,
+            random = kotlin.random.Random(19)
+        )
+        assertNotNull(spinBattle.battleP1)
+        assertNotNull(spinBattle.battleP2)
+        assertNotEquals("BATTLE mode must pick two distinct singers", spinBattle.battleP1, spinBattle.battleP2)
+        assertTrue(spinBattle.singer.contains(" vs "))
+
+        val spinAll = com.example.midikaraokeplayer.desktop.model.DesktopRouletteEngine.spin(
+            mode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.ALL,
+            contestants = contestants,
+            songs = allSongs,
+            random = kotlin.random.Random(25)
+        )
+        assertNotNull("ALL mode must attach a dare", spinAll.dare)
+
+        // Dare evaluation: >=90 Bossing Immunity, >=target Passed, <target Missed
+        val evalImmunity = com.example.midikaraokeplayer.desktop.model.DesktopDareEvaluation.evaluate(93, dareSpec)
+        assertTrue(evalImmunity.passed)
+        assertTrue(evalImmunity.immunity)
+        assertTrue(evalImmunity.verdictTitle.contains("IMMUNITY"))
+
+        val evalPassed = com.example.midikaraokeplayer.desktop.model.DesktopDareEvaluation.evaluate(84, dareSpec)
+        assertTrue(evalPassed.passed)
+        assertFalse(evalPassed.immunity)
+        assertTrue(evalPassed.verdictTitle.contains("BEATEN"))
+
+        val evalFailed = com.example.midikaraokeplayer.desktop.model.DesktopDareEvaluation.evaluate(74, dareSpec)
+        assertFalse(evalFailed.passed)
+        assertFalse(evalFailed.immunity)
+        assertTrue(evalFailed.verdictDetail.contains("Do 10 squats"))
+
+        // Battle pair parsing & match calculation (crowd vote diff bonuses +1/+2/+3 and draw)
+        val parsedPair = com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper.parseBattleSingers("Alicia vs Bobby")
+        assertEquals("Alicia" to "Bobby", parsedPair)
+
+        val matchBonus = com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper.calculateBattleMatch(
+            singer1 = "Alicia",
+            singer2 = "Bobby",
+            baseScore = 84,
+            votes1 = 6,
+            votes2 = 1,
+            score1Base = 84,
+            score2Base = 84
+        )
+        assertEquals(3, matchBonus.bonus1)
+        assertEquals(0, matchBonus.bonus2)
+        assertEquals(87, matchBonus.score1)
+        assertEquals(84, matchBonus.score2)
+        assertEquals(1, matchBonus.winnerIndex)
+        assertEquals("Alicia", matchBonus.winnerName)
+
+        val matchDraw = com.example.midikaraokeplayer.desktop.model.DesktopBattleHelper.calculateBattleMatch(
+            singer1 = "Alicia",
+            singer2 = "Bobby",
+            baseScore = 82,
+            votes1 = 2,
+            votes2 = 2
+        )
+        assertEquals(0, matchDraw.winnerIndex)
+        assertEquals("DRAW", matchDraw.winnerName)
+
+        // 2. DesktopBattleVoteManager deduplication & reset
+        val voteMgr = player.battleVoteManager
+        voteMgr.resetForNewSong()
+        assertFalse(voteMgr.submitVote("voter-1", 3))
+        assertTrue(voteMgr.submitVote("voter-1", 1))
+        assertEquals(1, voteMgr.votes1)
+        assertEquals(0, voteMgr.votes2)
+        // Switching same client updates vote instead of double counting
+        assertTrue(voteMgr.submitVote("voter-1", 2))
+        assertEquals(0, voteMgr.votes1)
+        assertEquals(1, voteMgr.votes2)
+        assertEquals(1, voteMgr.totalVotes)
+        voteMgr.resetForNewSong()
+        assertEquals(0, voteMgr.totalVotes)
+
+        // 3. Per-track Battle auto-enable & Dare playback celebration
+        val song1 = repo.findSongByNumber(1001)!!
+        val song2 = repo.findSongByNumber(1002)!!
+        val midiBytes = repo.extractMidiBytes(song1)!!
+        assertTrue(
+            player.playMidi(
+                midiBytes = midiBytes,
+                songItem = song1,
+                singerName = "Alicia vs Bobby",
+                battleP1 = "Alicia",
+                battleP2 = "Bobby",
+                dare = dareSpec
+            )
+        )
+        val duetActive = player.scoreEngine.duetBattleState.value
+        assertTrue("Track battle must auto-enable DuetBattleState", duetActive.isEnabled)
+        assertTrue("Track battle must mark isTrackBattleOverride", duetActive.isTrackBattleOverride)
+        assertEquals("Alicia", duetActive.player1Name)
+        assertEquals("Bobby", duetActive.player2Name)
+        assertEquals(dareSpec, player.playbackState.value.activePartyDare)
+
+        // Cast live battle votes before celebration
+        assertTrue(voteMgr.submitVote("fan-a", 1))
+        assertTrue(voteMgr.submitVote("fan-b", 1))
+        assertTrue(voteMgr.submitVote("fan-c", 2))
+
+        val prevCelebrationDur = player.scoreCelebrationDurationMs
+        player.scoreCelebrationDurationMs = 5000L
+        player.triggerScoreCelebration()
+        val scoreState = player.playbackState.value.scoreResult
+        assertNotNull(scoreState)
+        val bm = scoreState!!.battleMatch!!
+        assertNotNull("Score result must include dareEvaluation when dare active", scoreState.dareEvaluation)
+        assertEquals(2, bm.votes1)
+        assertEquals(1, bm.votes2)
+        assertEquals(1, bm.bonus1)
+        assertEquals(0, bm.bonus2)
+        player.stop()
+        player.scoreCelebrationDurationMs = prevCelebrationDur
+
+        // Subsequent solo song restores global duet=false and clears track override/dare/votes
+        assertTrue(player.playMidi(midiBytes, song2, "SoloSinger"))
+        assertFalse("Solo song must clear per-track battle override", player.scoreEngine.duetBattleState.value.isEnabled)
+        assertFalse(player.scoreEngine.duetBattleState.value.isTrackBattleOverride)
+        assertNull(player.playbackState.value.activePartyDare)
+        assertEquals(0, player.battleVoteManager.totalVotes)
+        player.stop()
+
+        // 4. HTTP Integration Tests for Roulette, Battle Reserve, Live Voting, & /api/status + HTML
+        val baseUrl = "http://127.0.0.1:${httpServer.activePort}"
+
+        fun httpGet(path: String): Pair<Int, String> {
+            val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to body
+        }
+
+        fun httpPost(path: String, jsonBody: String): Pair<Int, String> {
+            val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(jsonBody.toByteArray(StandardCharsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to body
+        }
+
+        // Roulette control actions & /api/roulette/spin
+        val rouletteEvents = mutableListOf<Pair<String, com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode?>>()
+        var cbOpen = false
+        var cbMode = com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.ALL
+        httpServer.onRouletteAction = { act, m ->
+            rouletteEvents.add(act to m)
+            if (act == "open_roulette") cbOpen = true else if (act == "close_roulette") cbOpen = false
+            if (m != null) cbMode = m
+            DesktopKaraokeHttpServer.DesktopRouletteSnapshot(
+                isOpen = cbOpen,
+                mode = cbMode,
+                isSpinning = false,
+                lastResult = null
+            )
+        }
+
+        val (openCode, openBody) = httpPost("/api/control", """{"action":"open_roulette:dare"}""")
+        assertEquals(200, openCode)
+        assertTrue(org.json.JSONObject(openBody).getBoolean("success"))
+        assertEquals("open_roulette" to com.example.midikaraokeplayer.desktop.model.DesktopPartyGameMode.DARE, rouletteEvents.last())
+
+        val (spinGetCode, spinGetBody) = httpGet("/api/roulette/spin?mode=dare&dareTitle=Falcon+Chorus&targetScore=85")
+        assertEquals(200, spinGetCode)
+        val spinJson = org.json.JSONObject(spinGetBody)
+        assertTrue(spinJson.getBoolean("success"))
+        assertEquals("dare", spinJson.getString("mode"))
+        assertEquals("Falcon Chorus", spinJson.getJSONObject("dare").getString("title"))
+        assertEquals(85, spinJson.getJSONObject("dare").getInt("targetScore"))
+
+        val (spinPostCode, spinPostBody) = httpPost(
+            "/api/roulette/spin",
+            """{"mode":"battle"}"""
+        )
+        assertEquals(200, spinPostCode)
+        val spinPostJson = org.json.JSONObject(spinPostBody)
+        assertTrue(spinPostJson.getBoolean("success"))
+        assertEquals("battle", spinPostJson.getString("mode"))
+        assertTrue(spinPostJson.has("battleP1"))
+        assertTrue(spinPostJson.has("battleP2"))
+
+        val (spinDareBackCode, _) = httpGet("/api/roulette/spin?mode=dare&dareTitle=Falcon+Chorus&targetScore=85")
+        assertEquals(200, spinDareBackCode)
+
+        val stAfterSpin = org.json.JSONObject(httpGet("/api/status").second)
+        assertTrue(stAfterSpin.getBoolean("isRouletteOpen"))
+        assertEquals("dare", stAfterSpin.getString("rouletteMode"))
+        assertTrue(stAfterSpin.has("lastRouletteResult"))
+
+        val (ctrlSpinCode, ctrlSpinBody) = httpPost("/api/control", """{"action":"roulette_spin:battle"}""")
+        assertEquals(200, ctrlSpinCode)
+        assertEquals("battle", org.json.JSONObject(ctrlSpinBody).getJSONObject("result").getString("mode"))
+
+        val (closeCode, _) = httpPost("/api/control", """{"action":"close_roulette"}""")
+        assertEquals(200, closeCode)
+        val stAfterClose = org.json.JSONObject(httpGet("/api/status").second)
+        assertFalse(stAfterClose.getBoolean("isRouletteOpen"))
+
+        // Reserve battle track with P1 + P2 and verify queue item + play_now auto-enables battle
+        val (rsvBattleCode, rsvBattleBody) = httpPost(
+            "/api/reserve",
+            """{"songNumber":1001,"battleP1":"Mia","battleP2":"Leo","dare":{"title":"No Blinking","penaltyDesc":"Take 1 Shot","targetScore":78}}"""
+        )
+        assertEquals(200, rsvBattleCode)
+        val rsvBattleJson = org.json.JSONObject(rsvBattleBody)
+        assertTrue(rsvBattleJson.getBoolean("success"))
+        assertTrue(rsvBattleJson.getBoolean("isBattle"))
+        assertEquals("Mia", rsvBattleJson.getString("battleP1"))
+        assertEquals("Leo", rsvBattleJson.getString("battleP2"))
+
+        val stQueued = org.json.JSONObject(httpGet("/api/status").second)
+        val qArr = stQueued.getJSONArray("queuedSongs")
+        assertTrue(qArr.length() >= 1)
+        val firstQ = qArr.getJSONObject(0)
+        assertTrue(firstQ.getBoolean("isBattle"))
+        assertEquals("Mia", firstQ.getString("battleP1"))
+        assertEquals("Leo", firstQ.getString("battleP2"))
+
+        // Play Battle Now via /api/play_now
+        val (playNowCode, playNowBody) = httpPost(
+            "/api/play_now",
+            """{"songNumber":1002,"battleP1":"Mia","battleP2":"Leo","dare":{"title":"Dance & Sing","penaltyDesc":"1 Shot","targetScore":80}}"""
+        )
+        assertEquals(200, playNowCode)
+        assertTrue(org.json.JSONObject(playNowBody).getBoolean("isBattle"))
+
+        // Live Crowd Battle Voting via /api/battle/vote & /api/control vote_battle
+        assertEquals(400, httpPost("/api/battle/vote", """{"player":9,"clientId":"fan-1"}""").first)
+
+        val (v1Code, v1Body) = httpPost("/api/battle/vote", """{"player":1,"clientId":"fan-1"}""")
+        assertEquals(200, v1Code)
+        assertEquals(1, org.json.JSONObject(v1Body).getInt("battleVotes1"))
+        assertEquals(0, org.json.JSONObject(v1Body).getInt("battleVotes2"))
+
+        // Deduplicated switch for same clientId + second client vote
+        assertEquals(200, httpPost("/api/battle/vote", """{"player":2,"clientId":"fan-1"}""").first)
+        assertEquals(200, httpPost("/api/control", """{"action":"vote_battle:1","clientId":"fan-2"}""").first)
+
+        val stBattleLive = org.json.JSONObject(httpGet("/api/status").second)
+        assertTrue(stBattleLive.getBoolean("isBattle"))
+        assertEquals("Mia", stBattleLive.getString("battleP1"))
+        assertEquals("Leo", stBattleLive.getString("battleP2"))
+        assertEquals(1, stBattleLive.getInt("battleVotes1"))
+        assertEquals(1, stBattleLive.getInt("battleVotes2"))
+        assertEquals("Dance & Sing", stBattleLive.getJSONObject("activeDare").getString("title"))
+
+        // Verify Web Remote (/) and Stage Mirror (/stage) HTML expose Phase 3 UI controls
+        val (_, remoteHtml) = httpGet("/")
+        assertTrue(remoteHtml.contains("rouletteModal"))
+        assertTrue(remoteHtml.contains("battleHypeDeck"))
+        assertTrue(remoteHtml.contains("/api/roulette/spin"))
+        assertTrue(remoteHtml.contains("/api/battle/vote"))
+        assertTrue(remoteHtml.contains("activeDareBanner"))
+
+        val (_, stageHtml) = httpGet("/stage")
+        assertTrue(stageHtml.contains("stageDareBadge"))
+        assertTrue(stageHtml.contains("stageBattleBar"))
+        assertTrue(stageHtml.contains("scoreBattleMatch"))
+        assertTrue(stageHtml.contains("scoreDareVerdict"))
+
+        player.stop()
+
+        // 5. DesktopStageWindow Roulette Controller & Party Settings Row 11 click test
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, httpServer)
+        try {
+            stageWin.stageSettings = settings
+            stageWin.settingsScrollOffset = 0
+            stageWin.handleSettingsClick(320, 70) // Party tab (catTab = 2)
+            assertEquals(2, stageWin.stageSettings.settingsCategoryTab)
+
+            // Row 11 (Y ~ 680) opens Song Roulette / Mystery Wheel overlay
+            stageWin.handleSettingsClick(300, 680)
+            assertTrue("Clicking Party Roulette row must open rouletteController", stageWin.rouletteController.isOpen)
+        } finally {
+            stageWin.dispose()
+        }
+    }
 }
