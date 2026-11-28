@@ -83,11 +83,11 @@ impl RustAudioSynth {
         true
     }
 
-    pub fn update_sample_rate(&mut self, new_sample_rate: i32) {
+    pub fn update_sample_rate(&mut self, new_sample_rate: i32) -> bool {
         let clamped_sr = new_sample_rate.max(22050);
         ACTIVE_SAMPLE_RATE.store(clamped_sr, Ordering::Relaxed);
         if self.sample_rate == clamped_sr {
-            return;
+            return false;
         }
         self.sample_rate = clamped_sr;
         if let Some(ref sf) = self.soundfont {
@@ -96,8 +96,10 @@ impl RustAudioSynth {
             settings.maximum_polyphony = self.max_polyphony.clamp(16, 512);
             if let Ok(new_synth) = Synthesizer::new(sf, &settings) {
                 self.synth = Some(new_synth);
+                return true;
             }
         }
+        false
     }
 
     pub fn update_max_polyphony(&mut self, polyphony: usize) -> bool {
@@ -290,16 +292,20 @@ pub fn init_global_synth(sample_rate: i32) -> bool {
 
 /// Ensures `GLOBAL_SYNTH` exists and matches `sample_rate` WITHOUT discarding an already-loaded SoundFont.
 pub fn ensure_global_synth_sample_rate(sample_rate: i32) -> bool {
+    let mut synth_recreated = false;
     if let Ok(mut lock) = GLOBAL_SYNTH.lock() {
         if let Some(ref mut synth) = *lock {
-            synth.update_sample_rate(sample_rate);
+            synth_recreated = synth.update_sample_rate(sample_rate);
         } else {
             *lock = Some(RustAudioSynth::new(sample_rate));
         }
-        true
     } else {
-        false
+        return false;
     }
+    if synth_recreated {
+        crate::sequencer::sync_global_synth_controllers();
+    }
+    true
 }
 
 /// Initializes `GLOBAL_SYNTH` at `sample_rate` (44100/48000) and mounts `sf_path` if provided and not already loaded.

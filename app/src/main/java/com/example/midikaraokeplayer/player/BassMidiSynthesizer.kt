@@ -16,6 +16,7 @@ class BassMidiSynthesizer(private val context: Context) {
 
     companion object {
         private const val TAG = "BassMidiSynthesizer"
+        @Volatile
         private var isBassInitialized = false
 
         @Synchronized
@@ -43,17 +44,27 @@ class BassMidiSynthesizer(private val context: Context) {
         }
     }
 
+    private val streamLock = Any()
+    private val fontInitLock = Any()
+
+    @Volatile
     private var activeStream: Int = 0
+    @Volatile
     private var primaryFontHandle: Int = 0
+    @Volatile
     private var loadedPrimaryPath: String? = null
 
+    @Volatile
     private var secondaryFontHandle: Int = 0
+    @Volatile
     private var loadedSecondaryPath: String? = null
 
+    @Volatile
     private var reverbLevel: Float = 0.35f
 
     /**
      * Initializes BASS and mounts the Primary GM SoundFont (.sf2) and optional Secondary HD Layer SoundFont (.sf2).
+     * Performs heavy `BASS_MIDI_FontInit` I/O outside `streamLock` so playback tracking never stalls.
      */
     fun loadSoundFonts(primaryFile: File?, secondaryFile: File? = null): Boolean {
         if (!ensureInitialized()) return false
@@ -62,63 +73,92 @@ class BassMidiSynthesizer(private val context: Context) {
             return false
         }
 
-        val primaryOk = runCatching {
-            val path = primaryFile.absolutePath
-            if (path != loadedPrimaryPath || primaryFontHandle == 0) {
-                if (primaryFontHandle != 0) {
-                    BASSMIDI.BASS_MIDI_FontFree(primaryFontHandle)
-                    primaryFontHandle = 0
-                }
-                val font = BASSMIDI.BASS_MIDI_FontInit(path, 0)
-                if (font != 0) {
-                    primaryFontHandle = font
-                    loadedPrimaryPath = path
-                    // Presence boost on SoundFont samples so BASSMIDI HD matches Sonivox loudness
-                    BASSMIDI.BASS_MIDI_FontSetVolume(font, 1.45f)
-                    Log.i(TAG, "Mounted Primary SoundFont successfully: $path (Handle: $font)")
-                    true
-                } else {
-                    Log.w(TAG, "BASS_MIDI_FontInit failed for $path with error: ${BASS.BASS_ErrorGetCode()}")
-                    false
-                }
+        return synchronized(fontInitLock) {
+            val primaryPath = primaryFile.absolutePath
+            var newPrimaryHandle = 0
+            var primaryChanged = false
+            val currentPrimaryPath = loadedPrimaryPath
+            val currentPrimaryHandle = primaryFontHandle
+
+            val primaryOk = if (primaryPath != currentPrimaryPath || currentPrimaryHandle == 0) {
+                runCatching {
+                    val font = BASSMIDI.BASS_MIDI_FontInit(primaryPath, 0)
+                    if (font != 0) {
+                        BASSMIDI.BASS_MIDI_FontSetVolume(font, 1.45f)
+                        newPrimaryHandle = font
+                        primaryChanged = true
+                        Log.i(TAG, "Mounted Primary SoundFont successfully: $primaryPath (Handle: $font)")
+                        true
+                    } else {
+                        Log.w(TAG, "BASS_MIDI_FontInit failed for $primaryPath with error: ${BASS.BASS_ErrorGetCode()}")
+                        false
+                    }
+                }.getOrElse { false }
             } else {
                 true
             }
-        }.getOrElse { false }
 
-        // Optional Secondary HD Layer SoundFont
-        runCatching {
-            if (secondaryFile == null || !secondaryFile.exists() || secondaryFile.length() < 100 ||
-                secondaryFile.absolutePath == primaryFile.absolutePath
-            ) {
-                if (secondaryFontHandle != 0) {
-                    BASSMIDI.BASS_MIDI_FontFree(secondaryFontHandle)
-                    secondaryFontHandle = 0
-                    loadedSecondaryPath = null
+            val validSecondaryFile = secondaryFile?.takeIf {
+                it.exists() && it.length() >= 100 && it.absolutePath != primaryPath
+            }
+            var newSecondaryHandle = 0
+            var secondaryChanged = false
+            var clearSecondary = false
+            val currentSecPath = loadedSecondaryPath
+            val currentSecHandle = secondaryFontHandle
+
+            if (validSecondaryFile == null) {
+                if (currentSecHandle != 0 || currentSecPath != null) {
+                    clearSecondary = true
                 }
             } else {
-                val secPath = secondaryFile.absolutePath
-                if (secPath != loadedSecondaryPath || secondaryFontHandle == 0) {
-                    if (secondaryFontHandle != 0) {
-                        BASSMIDI.BASS_MIDI_FontFree(secondaryFontHandle)
-                        secondaryFontHandle = 0
-                    }
-                    val secFont = BASSMIDI.BASS_MIDI_FontInit(secPath, 0)
-                    if (secFont != 0) {
-                        secondaryFontHandle = secFont
-                        loadedSecondaryPath = secPath
-                        BASSMIDI.BASS_MIDI_FontSetVolume(secFont, 1.45f)
-                        Log.i(TAG, "Mounted Secondary HD SoundFont successfully: $secPath (Handle: $secFont)")
+                val secPath = validSecondaryFile.absolutePath
+                if (secPath != currentSecPath || currentSecHandle == 0) {
+                    runCatching {
+                        val secFont = BASSMIDI.BASS_MIDI_FontInit(secPath, 0)
+                        if (secFont != 0) {
+                            BASSMIDI.BASS_MIDI_FontSetVolume(secFont, 1.45f)
+                            newSecondaryHandle = secFont
+                            secondaryChanged = true
+                            Log.i(TAG, "Mounted Secondary HD SoundFont successfully: $secPath (Handle: $secFont)")
+                        }
                     }
                 }
             }
-        }
 
-        if (activeStream != 0 && primaryFontHandle != 0) {
-            applyFontsToStream(activeStream)
-        }
+            var oldPrimaryToFree = 0
+            var oldSecondaryToFree = 0
 
-        return primaryOk
+            synchronized(streamLock) {
+                if (primaryChanged && newPrimaryHandle != 0) {
+                    oldPrimaryToFree = primaryFontHandle
+                    primaryFontHandle = newPrimaryHandle
+                    loadedPrimaryPath = primaryPath
+                }
+                if (clearSecondary) {
+                    oldSecondaryToFree = secondaryFontHandle
+                    secondaryFontHandle = 0
+                    loadedSecondaryPath = null
+                } else if (secondaryChanged && newSecondaryHandle != 0) {
+                    oldSecondaryToFree = secondaryFontHandle
+                    secondaryFontHandle = newSecondaryHandle
+                    loadedSecondaryPath = validSecondaryFile!!.absolutePath
+                }
+
+                if (activeStream != 0 && primaryFontHandle != 0 && (primaryChanged || secondaryChanged || clearSecondary)) {
+                    applyFontsToStreamLocked(activeStream)
+                }
+            }
+
+            if (oldPrimaryToFree != 0) {
+                runCatching { BASSMIDI.BASS_MIDI_FontFree(oldPrimaryToFree) }
+            }
+            if (oldSecondaryToFree != 0) {
+                runCatching { BASSMIDI.BASS_MIDI_FontFree(oldSecondaryToFree) }
+            }
+
+            primaryOk
+        }
     }
 
     /**
@@ -128,7 +168,7 @@ class BassMidiSynthesizer(private val context: Context) {
         return loadSoundFonts(soundFontFile, null)
     }
 
-    private fun applyFontsToStream(stream: Int) {
+    private fun applyFontsToStreamLocked(stream: Int) {
         if (stream == 0 || primaryFontHandle == 0) return
         val fontConfigs = mutableListOf<BASSMIDI.BASS_MIDI_FONT>()
 
@@ -169,26 +209,34 @@ class BassMidiSynthesizer(private val context: Context) {
         if (!ensureInitialized()) return false
         if (!file.exists() || file.length() < 14) return false
 
-        releaseStream()
+        return synchronized(streamLock) {
+            releaseStreamLocked()
 
-        return runCatching {
-            // Enable Sinc sample interpolation (BASS_MIDI_SINCINTER) and natural decay on seek (BASS_MIDI_DECAYSEEK)
-            val flags = BASSMIDI.BASS_MIDI_SINCINTER or BASSMIDI.BASS_MIDI_DECAYSEEK
-            val stream = BASSMIDI.BASS_MIDI_StreamCreateFile(file.absolutePath, 0L, 0L, flags, 44100)
-            if (stream != 0) {
-                activeStream = stream
-                applyFontsToStream(stream)
-                setReverbLevel(reverbLevel)
-                Log.i(TAG, "Loaded BASSMIDI HD stream handle: $stream (Duration: ${getDurationMs()}ms)")
-                true
-            } else {
-                Log.w(TAG, "BASS_MIDI_StreamCreateFile failed with code: ${BASS.BASS_ErrorGetCode()}")
-                false
-            }
-        }.getOrElse { false }
+            runCatching {
+                // Enable Sinc sample interpolation (BASS_MIDI_SINCINTER) and natural decay on seek (BASS_MIDI_DECAYSEEK)
+                val flags = BASSMIDI.BASS_MIDI_SINCINTER or BASSMIDI.BASS_MIDI_DECAYSEEK
+                val stream = BASSMIDI.BASS_MIDI_StreamCreateFile(file.absolutePath, 0L, 0L, flags, 44100)
+                if (stream != 0) {
+                    activeStream = stream
+                    applyFontsToStreamLocked(stream)
+                    setReverbLevelLocked(reverbLevel)
+                    Log.i(TAG, "Loaded BASSMIDI HD stream handle: $stream (Duration: ${getDurationMsLocked()}ms)")
+                    true
+                } else {
+                    Log.w(TAG, "BASS_MIDI_StreamCreateFile failed with code: ${BASS.BASS_ErrorGetCode()}")
+                    false
+                }
+            }.getOrElse { false }
+        }
     }
 
     fun setReverbLevel(level: Float) {
+        synchronized(streamLock) {
+            setReverbLevelLocked(level)
+        }
+    }
+
+    private fun setReverbLevelLocked(level: Float) {
         reverbLevel = level.coerceIn(0f, 1f)
         val stream = activeStream
         if (stream == 0) return
@@ -198,46 +246,50 @@ class BassMidiSynthesizer(private val context: Context) {
         }
     }
 
-    fun play(): Boolean {
+    fun play(): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
-        return BASS.BASS_ChannelPlay(stream, false)
+        if (stream == 0) return@synchronized false
+        BASS.BASS_ChannelPlay(stream, false)
     }
 
-    fun pause(): Boolean {
+    fun pause(): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
-        return BASS.BASS_ChannelPause(stream)
+        if (stream == 0) return@synchronized false
+        BASS.BASS_ChannelPause(stream)
     }
 
-    fun stop(): Boolean {
+    fun stop(): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
-        return BASS.BASS_ChannelStop(stream)
+        if (stream == 0) return@synchronized false
+        BASS.BASS_ChannelStop(stream)
     }
 
-    fun seekTo(positionMs: Long): Boolean {
+    fun seekTo(positionMs: Long): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
+        if (stream == 0) return@synchronized false
         val posSeconds = (positionMs.coerceAtLeast(0L)).toDouble() / 1000.0
         val posBytes = BASS.BASS_ChannelSeconds2Bytes(stream, posSeconds)
-        return BASS.BASS_ChannelSetPosition(stream, posBytes, BASS.BASS_POS_BYTE)
+        BASS.BASS_ChannelSetPosition(stream, posBytes, BASS.BASS_POS_BYTE)
     }
 
-    fun setVolume(volumeFraction: Float): Boolean {
+    fun setVolume(volumeFraction: Float): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
+        if (stream == 0) return@synchronized false
         // Allow up to 3.0f (Overdrive / High Gain boost) for maximum punch on stereo/TV amplifiers
-        return BASS.BASS_ChannelSetAttribute(stream, BASS.BASS_ATTRIB_VOL, volumeFraction.coerceIn(0f, 3f))
+        BASS.BASS_ChannelSetAttribute(stream, BASS.BASS_ATTRIB_VOL, volumeFraction.coerceIn(0f, 3f))
     }
 
-    fun setSpeed(speedMultiplier: Float): Boolean {
+    fun setSpeed(speedMultiplier: Float): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
-        return BASS.BASS_ChannelSetAttribute(stream, BASSMIDI.BASS_ATTRIB_MIDI_SPEED, speedMultiplier.coerceIn(0.5f, 2.0f))
+        if (stream == 0) return@synchronized false
+        BASS.BASS_ChannelSetAttribute(stream, BASSMIDI.BASS_ATTRIB_MIDI_SPEED, speedMultiplier.coerceIn(0.5f, 2.0f))
     }
 
-    fun getDurationMs(): Long {
+    fun getDurationMs(): Long = synchronized(streamLock) {
+        getDurationMsLocked()
+    }
+
+    private fun getDurationMsLocked(): Long {
         val stream = activeStream
         if (stream == 0) return 0L
         val lenBytes = BASS.BASS_ChannelGetLength(stream, BASS.BASS_POS_BYTE)
@@ -246,7 +298,11 @@ class BassMidiSynthesizer(private val context: Context) {
         return (seconds * 1000.0).toLong().coerceAtLeast(0L)
     }
 
-    fun getCurrentPositionMs(): Long {
+    fun getCurrentPositionMs(): Long = synchronized(streamLock) {
+        getCurrentPositionMsLocked()
+    }
+
+    private fun getCurrentPositionMsLocked(): Long {
         val stream = activeStream
         if (stream == 0) return 0L
         val posBytes = BASS.BASS_ChannelGetPosition(stream, BASS.BASS_POS_BYTE)
@@ -255,22 +311,28 @@ class BassMidiSynthesizer(private val context: Context) {
         return (seconds * 1000.0).toLong().coerceAtLeast(0L)
     }
 
-    fun isPlaying(): Boolean {
+    fun isPlaying(): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
-        return BASS.BASS_ChannelIsActive(stream) == BASS.BASS_ACTIVE_PLAYING
+        if (stream == 0) return@synchronized false
+        BASS.BASS_ChannelIsActive(stream) == BASS.BASS_ACTIVE_PLAYING
     }
 
-    fun isComplete(): Boolean {
+    fun isComplete(): Boolean = synchronized(streamLock) {
         val stream = activeStream
-        if (stream == 0) return false
+        if (stream == 0) return@synchronized false
         val state = BASS.BASS_ChannelIsActive(stream)
-        val pos = getCurrentPositionMs()
-        val dur = getDurationMs()
-        return state == BASS.BASS_ACTIVE_STOPPED && (dur > 0 && pos >= dur - 200L)
+        val pos = getCurrentPositionMsLocked()
+        val dur = getDurationMsLocked()
+        state == BASS.BASS_ACTIVE_STOPPED && (dur > 0 && pos >= dur - 200L)
     }
 
     fun releaseStream() {
+        synchronized(streamLock) {
+            releaseStreamLocked()
+        }
+    }
+
+    private fun releaseStreamLocked() {
         if (activeStream != 0) {
             runCatching {
                 BASS.BASS_ChannelStop(activeStream)
@@ -281,16 +343,24 @@ class BassMidiSynthesizer(private val context: Context) {
     }
 
     fun release() {
-        releaseStream()
-        if (primaryFontHandle != 0) {
-            runCatching { BASSMIDI.BASS_MIDI_FontFree(primaryFontHandle) }
-            primaryFontHandle = 0
-            loadedPrimaryPath = null
-        }
-        if (secondaryFontHandle != 0) {
-            runCatching { BASSMIDI.BASS_MIDI_FontFree(secondaryFontHandle) }
-            secondaryFontHandle = 0
-            loadedSecondaryPath = null
+        synchronized(fontInitLock) {
+            var oldPrimary = 0
+            var oldSecondary = 0
+            synchronized(streamLock) {
+                releaseStreamLocked()
+                oldPrimary = primaryFontHandle
+                primaryFontHandle = 0
+                loadedPrimaryPath = null
+                oldSecondary = secondaryFontHandle
+                secondaryFontHandle = 0
+                loadedSecondaryPath = null
+            }
+            if (oldPrimary != 0) {
+                runCatching { BASSMIDI.BASS_MIDI_FontFree(oldPrimary) }
+            }
+            if (oldSecondary != 0) {
+                runCatching { BASSMIDI.BASS_MIDI_FontFree(oldSecondary) }
+            }
         }
     }
 }

@@ -406,4 +406,8 @@ object RustBridge {
     external fun nativeGetSampleRate(): Int
 
     external fun nativeGetActiveSoundFontPath(): String
+
+    external fun nativeSetMaxPolyphony(voices: Int): Boolean
+
+    external fun nativeGetMaxPolyphony(): Int
 }

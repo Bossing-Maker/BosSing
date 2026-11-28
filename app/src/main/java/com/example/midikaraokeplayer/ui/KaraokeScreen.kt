@@ -85,6 +85,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Slider
@@ -108,6 +109,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.isActive
 import com.example.midikaraokeplayer.model.LiveReaction
@@ -158,6 +160,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.midikaraokeplayer.model.MelodyGuideMode
 import com.example.midikaraokeplayer.model.MidiFileMetadata
+import com.example.midikaraokeplayer.model.RustAudioBufferProfile
+import com.example.midikaraokeplayer.model.RustAudioTelemetry
 import com.example.midikaraokeplayer.model.SoundFontInfo
 import com.example.midikaraokeplayer.model.SoundFontSource
 import com.example.midikaraokeplayer.player.DjSoundboardManager
@@ -494,6 +498,7 @@ fun KaraokeScreen(
     // MIDI synthesizer audio player instance
     val midiPlayer = remember { MidiAudioPlayer(context, coroutineScope) }
     val playbackState by midiPlayer.state.collectAsState()
+    val rustTelemetry by midiPlayer.rustTelemetry.collectAsState()
 
     val onBassMidiGainChange: (Float) -> Unit = { newGain ->
         val clamped = newGain.coerceIn(0.80f, 2.50f)
@@ -508,10 +513,32 @@ fun KaraokeScreen(
         midiPlayer.switchSynthesizerEngine(newEngine)
     }
 
+    val onRustMaxPolyphonyChange: (Int) -> Unit = { voices ->
+        midiPlayer.setRustMaxPolyphony(voices)
+    }
+
+    val onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit = { profile ->
+        midiPlayer.setRustBufferProfile(profile)
+    }
+
+    val onRustSampleRateChange: (Int) -> Unit = { rateHz ->
+        midiPlayer.setRustSampleRate(rateHz)
+    }
+
+    val onRustAudioPanic: () -> Unit = {
+        midiPlayer.triggerAudioPanic()
+        coroutineScope.launch {
+            snackbarHostState.showSnackbar("🔇 Audio Panic sent (All Notes Off)")
+        }
+    }
+
     LaunchedEffect(midiPlayer, soundFontManager, synthEngineType) {
         midiPlayer.synthEngineType = synthEngineType
         midiPlayer.soundFontManager = soundFontManager
         midiPlayer.bassMidiGainMultiplier = bassMidiGain
+        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+            midiPlayer.refreshSoundFonts()
+        }
         soundFontManager.onSoundFontChangedListener = {
             val primary = soundFontManager.getActiveSoundFont()
             val secondary = soundFontManager.getSecondarySoundFont()
@@ -523,9 +550,21 @@ fun KaraokeScreen(
                     snackbarHostState.showSnackbar("⚡ Switched to BASSMIDI: ${secondary?.name ?: primary.name}")
                 }
             } else {
-                midiPlayer.refreshSoundFonts()
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar("🔊 Active SoundFont: ${primary.name}${if (secondary != null) " + ${secondary.name}" else ""}")
+                if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar("⏳ Loading SoundFont: ${primary.name}...")
+                    }
+                }
+                midiPlayer.refreshSoundFonts { ok, sfName ->
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        if (ok) {
+                            snackbarHostState.showSnackbar("🔊 Active SoundFont: $sfName${if (secondary != null) " + ${secondary.name}" else ""}")
+                        } else {
+                            snackbarHostState.showSnackbar("⚠️ Failed to load SoundFont '$sfName' (ensure valid .sf2)")
+                        }
+                    }
                 }
             }
         }
@@ -551,6 +590,9 @@ fun KaraokeScreen(
     // Phase 11: Lifecycle-aware MIDI synthesizer resource management
     val lifecycleOwner = LocalLifecycleOwner.current
     var isAppInForeground by remember { mutableStateOf(true) }
+    val latestIsMicEnabled by rememberUpdatedState(isMicEnabled)
+    val latestIsPitchGuideEnabled by rememberUpdatedState(isPitchGuideEnabled)
+    val songLoadGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
 
     DisposableEffect(lifecycleOwner, midiPlayer, scoreSoundManager, micEngine, buttonVoiceSoundManager, djSoundboardManager) {
         val observer = LifecycleEventObserver { _, event ->
@@ -559,7 +601,8 @@ fun KaraokeScreen(
                     isAppInForeground = true
                     hasStoragePermission = com.example.midikaraokeplayer.util.GDriveDownloaderManager.hasAllFilesAccess(context)
                     djSoundboardManager.loadSounds()
-                    if (micEngine.hasPermission(context) && !micEngine.isRunning.get() && (isMicEnabled || playbackState.isPlaying || isPitchGuideEnabled)) {
+                    val isCurrentlyPlaying = midiPlayer.isEngineActivelyPlaying() || midiPlayer.state.value.isPlaying
+                    if (micEngine.hasPermission(context) && !micEngine.isRunning.get() && (latestIsMicEnabled || isCurrentlyPlaying || latestIsPitchGuideEnabled)) {
                         micEngine.start(context)
                     }
                     if (hasStoragePermission) {
@@ -575,8 +618,9 @@ fun KaraokeScreen(
                 }
                 Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_PAUSE -> {
                     isAppInForeground = false
+                    songLoadGeneration.incrementAndGet()
                     // Pause playback when screen turns off or app is sent to background
-                    if (playbackState.isPlaying) {
+                    if (midiPlayer.isEngineActivelyPlaying() || midiPlayer.state.value.isPlaying) {
                         midiPlayer.pause()
                     }
                     if (performanceRecorder.isRecording.get()) {
@@ -591,6 +635,7 @@ fun KaraokeScreen(
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     isAppInForeground = false
+                    songLoadGeneration.incrementAndGet()
                     if (performanceRecorder.isRecording.get()) {
                         performanceRecorder.stopRecording()
                         isRecordingActive = false
@@ -607,6 +652,7 @@ fun KaraokeScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             isAppInForeground = false
+            songLoadGeneration.incrementAndGet()
             lifecycleOwner.lifecycle.removeObserver(observer)
             if (performanceRecorder.isRecording.get()) {
                 performanceRecorder.stopRecording()
@@ -636,9 +682,6 @@ fun KaraokeScreen(
             val result = soundFontManager.validateAndLoadSoundFont(uri)
             result.onSuccess { info ->
                 activeSoundFont = info
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar("SoundFont Loaded: ${info.name} (${info.sizeFormatted})")
-                }
             }.onFailure { err ->
                 userErrorMessage = err.localizedMessage ?: "Invalid SoundFont (.sf2) file."
             }
@@ -1129,6 +1172,7 @@ fun KaraokeScreen(
     }
 
     val playSongItem: (SongItem) -> Unit = { song ->
+        val loadGen = songLoadGeneration.incrementAndGet()
         currentPlayingArtist = song.artist
         currentPlayingSingerName = song.reservedBy
         if (!song.reservedBy.isNullOrBlank()) {
@@ -1193,9 +1237,15 @@ fun KaraokeScreen(
                         }
                     }
 
+                    if (songLoadGeneration.get() != loadGen || !isAppInForeground) {
+                        return@launch
+                    }
+
                     if (rawBytes == null) {
                         withContext(Dispatchers.Main) {
-                            userErrorMessage = "Could not read '${song.title}'. If it is stored on a USB drive, please check that the USB drive is connected."
+                            if (songLoadGeneration.get() == loadGen) {
+                                userErrorMessage = "Could not read '${song.title}'. If it is stored on a USB drive, please check that the USB drive is connected."
+                            }
                         }
                         return@launch
                     }
@@ -1217,8 +1267,14 @@ fun KaraokeScreen(
                     val normGain = MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes)
                     val lyrics = lyricsManager.onMidiLoaded(rawBytes, song.uri)
                     val playUri = prepareMidiPlayUri(rawBytes, song.uri)
+                    if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                        midiPlayer.refreshSoundFontsSync()
+                    }
 
                     withContext(Dispatchers.Main) {
+                        if (songLoadGeneration.get() != loadGen || !isAppInForeground) {
+                            return@withContext
+                        }
                         selectedMidi = metadata
                         currentLyricIndex = 0
                         currentKey = 0
@@ -1359,6 +1415,10 @@ fun KaraokeScreen(
                     val t2Ms = android.os.SystemClock.elapsedRealtime() - t2Start
 
                     extractResult.onSuccess { rawBytes ->
+                        if (songLoadGeneration.get() != loadGen || !isAppInForeground) {
+                            return@launch
+                        }
+
                         // t3: Parsing MIDI/KAR bytes
                         val t3Start = android.os.SystemClock.elapsedRealtime()
                         val first4Hex = rawBytes.take(4).joinToString(" ") { "%02X".format(it) }
@@ -1383,37 +1443,28 @@ fun KaraokeScreen(
                         val normGain = MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes)
                         val lyrics = lyricsManager.onMidiLoaded(rawBytes, null)
                         val playUri = prepareMidiPlayUri(rawBytes, Uri.EMPTY)
+                        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                            midiPlayer.refreshSoundFontsSync()
+                        }
                         val t3Ms = android.os.SystemClock.elapsedRealtime() - t3Start
 
-                        // t4: Initializing/loading the .sf2 SoundFont and starting playback
-                        val t4Start = android.os.SystemClock.elapsedRealtime()
-                        midiPlayer.songNormalizationGain = normGain
-                        midiPlayer.setKeyTranspose(0)
-                        midiPlayer.setPlaybackSpeed(1.0f)
-                        midiPlayer.setMelodyGuideMode(melodyGuideMode, customMelodyVolume)
-                        val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
-                        val t4Ms = android.os.SystemClock.elapsedRealtime() - t4Start
-                        val totalMs = android.os.SystemClock.elapsedRealtime() - t0
-
-                        android.util.Log.d("SongStartupPerf", "t1 [Lookup]: ${t1Ms}ms - offset=$targetOffset, len=$targetLength for '${song.title}' (#${song.songNumber ?: song.id})")
-                        android.util.Log.d("SongStartupPerf", "t2 [Unpack]: ${t2Ms}ms - ${rawBytes.size} bytes unpacked from ${blobFile?.name}")
-                        android.util.Log.d("SongStartupPerf", "t3 [Parse]:  ${t3Ms}ms - tracks=${metadata.trackCount}, lyrics=${lyrics.lines.size} lines")
-                        android.util.Log.d("SongStartupPerf", "t4 [Synth]:  ${t4Ms}ms - engine=${midiPlayer.synthEngineType}, playback started")
-                        android.util.Log.i("SongStartupPerf", "=== SONG STARTUP BREAKDOWN for '${song.title}' (#${song.songNumber ?: song.id}) ===")
-                        android.util.Log.i("SongStartupPerf", "  t1 (Lookup Offset/Length):      ${t1Ms} ms")
-                        android.util.Log.i("SongStartupPerf", "  t2 (Seek & Unpack ZLIB):        ${t2Ms} ms")
-                        android.util.Log.i("SongStartupPerf", "  t3 (Parse MIDI/KAR & Prepare):  ${t3Ms} ms")
-                        android.util.Log.i("SongStartupPerf", "  t4 (SoundFont & Start Play):    ${t4Ms} ms")
-                        android.util.Log.i("SongStartupPerf", "  Total Song Startup:             ${totalMs} ms")
-                        android.util.Log.i("SongStartupPerf", "==================================================")
-
                         withContext(Dispatchers.Main) {
+                            if (songLoadGeneration.get() != loadGen || !isAppInForeground) {
+                                return@withContext
+                            }
+
+                            // t4: Initializing/loading the .sf2 SoundFont and starting playback
+                            val t4Start = android.os.SystemClock.elapsedRealtime()
                             selectedMidi = metadata
                             currentLyricIndex = 0
                             currentKey = 0
                             currentTempo = 0
                             currentRawMidiBytes = rawBytes
                             melodyNotes = extractedMelody
+                            midiPlayer.songNormalizationGain = normGain
+                            midiPlayer.setKeyTranspose(0)
+                            midiPlayer.setPlaybackSpeed(1.0f)
+                            midiPlayer.setMelodyGuideMode(melodyGuideMode, customMelodyVolume)
                             currentSongScore = 0
                             pitchMatchedFrames = 0
                             totalVoicedFrames = 0
@@ -1423,6 +1474,22 @@ fun KaraokeScreen(
                             battleS2MatchedFrames = 0
                             lastActivePlaybackPositionMs = 0L
 
+                            val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
+                            val t4Ms = android.os.SystemClock.elapsedRealtime() - t4Start
+                            val totalMs = android.os.SystemClock.elapsedRealtime() - t0
+
+                            android.util.Log.d("SongStartupPerf", "t1 [Lookup]: ${t1Ms}ms - offset=$targetOffset, len=$targetLength for '${song.title}' (#${song.songNumber ?: song.id})")
+                            android.util.Log.d("SongStartupPerf", "t2 [Unpack]: ${t2Ms}ms - ${rawBytes.size} bytes unpacked from ${blobFile?.name}")
+                            android.util.Log.d("SongStartupPerf", "t3 [Parse]:  ${t3Ms}ms - tracks=${metadata.trackCount}, lyrics=${lyrics.lines.size} lines")
+                            android.util.Log.d("SongStartupPerf", "t4 [Synth]:  ${t4Ms}ms - engine=${midiPlayer.synthEngineType}, playback started")
+                            android.util.Log.i("SongStartupPerf", "=== SONG STARTUP BREAKDOWN for '${song.title}' (#${song.songNumber ?: song.id}) ===")
+                            android.util.Log.i("SongStartupPerf", "  t1 (Lookup Offset/Length):      ${t1Ms} ms")
+                            android.util.Log.i("SongStartupPerf", "  t2 (Seek & Unpack ZLIB):        ${t2Ms} ms")
+                            android.util.Log.i("SongStartupPerf", "  t3 (Parse MIDI/KAR & Prepare):  ${t3Ms} ms")
+                            android.util.Log.i("SongStartupPerf", "  t4 (SoundFont & Start Play):    ${t4Ms} ms")
+                            android.util.Log.i("SongStartupPerf", "  Total Song Startup:             ${totalMs} ms")
+                            android.util.Log.i("SongStartupPerf", "==================================================")
+
                             loadResult.onSuccess {
                                 // Clean immediate playback
                             }.onFailure { err ->
@@ -1431,7 +1498,9 @@ fun KaraokeScreen(
                         }
                     }.onFailure { err ->
                         withContext(Dispatchers.Main) {
-                            userErrorMessage = err.localizedMessage ?: "Failed to extract song from library blob."
+                            if (songLoadGeneration.get() == loadGen) {
+                                userErrorMessage = err.localizedMessage ?: "Failed to extract song from library blob."
+                            }
                         }
                     }
                 }
@@ -1705,6 +1774,7 @@ fun KaraokeScreen(
     }
 
     val handleStopAction: () -> Unit = {
+        songLoadGeneration.incrementAndGet()
         if (performanceRecorder.isRecording.get()) {
             val savedFile = performanceRecorder.stopRecording()
             isRecordingActive = false
@@ -1742,6 +1812,7 @@ fun KaraokeScreen(
     }
 
     val handleNextAction: () -> Unit = {
+        midiPlayer.triggerAudioPanic()
         if (performanceRecorder.isRecording.get()) {
             val savedFile = performanceRecorder.stopRecording()
             isRecordingActive = false
@@ -2480,6 +2551,7 @@ fun KaraokeScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            songLoadGeneration.incrementAndGet()
             // Ensure MP4 karaoke video stops, and auto-rotate BGV if in Auto mode (Option A)
             if (bgvManager.isAutoMode) {
                 val autoBgv = bgvManager.pickBgvForNewSong()
@@ -2611,6 +2683,7 @@ fun KaraokeScreen(
     val onNextLyricAction: () -> Unit = {
         val nextSong = songLibraryManager.popNextQueuedSong()
         if (nextSong != null) {
+            midiPlayer.triggerAudioPanic()
             if (playbackState.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true) {
                 midiPlayer.fadeOutAndStop(durationMs = 600L) {
                     playSongItem(nextSong)
@@ -2973,6 +3046,11 @@ fun KaraokeScreen(
                         onSynthEngineChange = onSynthEngineChange,
                         bassMidiGain = bassMidiGain,
                         onBassMidiGainChange = onBassMidiGainChange,
+                        rustTelemetry = rustTelemetry,
+                        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+                        onRustBufferProfileChange = onRustBufferProfileChange,
+                        onRustSampleRateChange = onRustSampleRateChange,
+                        onRustAudioPanic = onRustAudioPanic,
                         lyricSettingsManager = lyricSettingsManager,
                         serverUrl = httpServer.serverUrl,
                         onAdminPasswordClick = { showChangePassDialog = true },
@@ -3132,6 +3210,11 @@ fun KaraokeScreen(
                         onSynthEngineChange = onSynthEngineChange,
                         bassMidiGain = bassMidiGain,
                         onBassMidiGainChange = onBassMidiGainChange,
+                        rustTelemetry = rustTelemetry,
+                        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+                        onRustBufferProfileChange = onRustBufferProfileChange,
+                        onRustSampleRateChange = onRustSampleRateChange,
+                        onRustAudioPanic = onRustAudioPanic,
                         lyricSettingsManager = lyricSettingsManager,
                         serverUrl = httpServer.serverUrl,
                         onAdminPasswordClick = { showChangePassDialog = true },
@@ -3376,6 +3459,11 @@ fun KaraokeScreen(
                         onSynthEngineChange = onSynthEngineChange,
                         bassMidiGain = bassMidiGain,
                         onBassMidiGainChange = onBassMidiGainChange,
+                        rustTelemetry = rustTelemetry,
+                        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+                        onRustBufferProfileChange = onRustBufferProfileChange,
+                        onRustSampleRateChange = onRustSampleRateChange,
+                        onRustAudioPanic = onRustAudioPanic,
                         onOpenSoundFontBankList = {
                             showSettingsDialog = false
                             showSoundFontDialog = true
@@ -3828,6 +3916,8 @@ fun KaraokeScreen(
                         availableSoundFonts = sfList,
                         activeSoundFont = activeSoundFont,
                         secondarySoundFont = secSf,
+                        isLoadingSoundFont = rustTelemetry.isSoundFontLoading,
+                        loadingSoundFontName = rustTelemetry.loadingSoundFontName,
                         onRescan = {
                             sfList = soundFontManager.getAvailableSoundFonts()
                             val count = sfList.count { it.source == SoundFontSource.CUSTOM_EXTERNAL }
@@ -4233,6 +4323,11 @@ private fun KaraokePortraitLayout(
     onSynthEngineChange: (SynthesizerEngineType) -> Unit = {},
     bassMidiGain: Float = 1.45f,
     onBassMidiGainChange: (Float) -> Unit = {},
+    rustTelemetry: RustAudioTelemetry = RustAudioTelemetry(),
+    onRustMaxPolyphonyChange: (Int) -> Unit = {},
+    onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit = {},
+    onRustSampleRateChange: (Int) -> Unit = {},
+    onRustAudioPanic: () -> Unit = {},
     lyricSettingsManager: LyricSettingsManager? = null,
     onLyricSettingsChange: (LyricSettings) -> Unit = {},
     onKeyChange: (Int) -> Unit = {},
@@ -4516,6 +4611,11 @@ private fun KaraokePortraitLayout(
                 onSynthEngineChange = onSynthEngineChange,
                 bassMidiGain = bassMidiGain,
                 onBassMidiGainChange = onBassMidiGainChange,
+                rustTelemetry = rustTelemetry,
+                onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+                onRustBufferProfileChange = onRustBufferProfileChange,
+                onRustSampleRateChange = onRustSampleRateChange,
+                onRustAudioPanic = onRustAudioPanic,
                 lyricSettings = lyricSettings,
                 onLyricSettingsChange = onLyricSettingsChange,
                 lyricSettingsManager = lyricSettingsManager,
@@ -4657,6 +4757,11 @@ private fun KaraokeLandscapeLayout(
     onSynthEngineChange: (SynthesizerEngineType) -> Unit = {},
     bassMidiGain: Float = 1.45f,
     onBassMidiGainChange: (Float) -> Unit = {},
+    rustTelemetry: RustAudioTelemetry = RustAudioTelemetry(),
+    onRustMaxPolyphonyChange: (Int) -> Unit = {},
+    onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit = {},
+    onRustSampleRateChange: (Int) -> Unit = {},
+    onRustAudioPanic: () -> Unit = {},
     lyricSettingsManager: LyricSettingsManager? = null,
     onLyricSettingsChange: (LyricSettings) -> Unit = {},
     onPlayQueueSong: (SongItem) -> Unit = {},
@@ -5079,6 +5184,11 @@ private fun KaraokeLandscapeLayout(
                 onSynthEngineChange = onSynthEngineChange,
                 bassMidiGain = bassMidiGain,
                 onBassMidiGainChange = onBassMidiGainChange,
+                rustTelemetry = rustTelemetry,
+                onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+                onRustBufferProfileChange = onRustBufferProfileChange,
+                onRustSampleRateChange = onRustSampleRateChange,
+                onRustAudioPanic = onRustAudioPanic,
                 onQrClick = onQrClick,
                 onAdminPasswordClick = onAdminPasswordClick,
                 isScanningUsb = isScanningUsb,
@@ -5907,6 +6017,11 @@ private fun KaraokeSettingsDialog(
     onSynthEngineChange: (SynthesizerEngineType) -> Unit = {},
     bassMidiGain: Float = 1.45f,
     onBassMidiGainChange: (Float) -> Unit = {},
+    rustTelemetry: RustAudioTelemetry = RustAudioTelemetry(),
+    onRustMaxPolyphonyChange: (Int) -> Unit = {},
+    onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit = {},
+    onRustSampleRateChange: (Int) -> Unit = {},
+    onRustAudioPanic: () -> Unit = {},
     onDismissRequest: () -> Unit
 ) {
     var activeTutorial by remember { mutableStateOf<SettingsTutorialInfo?>(null) }
@@ -6481,6 +6596,134 @@ private fun KaraokeSettingsDialog(
                                                         color = NeonCyan,
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                                            val sfLabel = rustTelemetry.activeSoundFontName.ifBlank { activeSoundFont.name }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(VividNeonGreen.copy(alpha = 0.10f))
+                                                    .border(1.dp, VividNeonGreen.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Telemetry: SF $sfLabel • ${rustTelemetry.sampleRateHz} Hz • ${rustTelemetry.maxPolyphony} Voices • ${rustTelemetry.bufferProfile.displayName}",
+                                                    color = VividNeonGreen,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (rustTelemetry.isSoundFontLoading) {
+                                                    Text(
+                                                        text = "⏳ Loading SoundFont: ${rustTelemetry.loadingSoundFontName ?: "..."}",
+                                                        color = NeonGold,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                    LinearProgressIndicator(
+                                                        color = NeonGold,
+                                                        trackColor = Color.White.copy(alpha = 0.12f),
+                                                        modifier = Modifier.fillMaxWidth().height(3.dp)
+                                                    )
+                                                }
+
+                                                // Polyphony selector (32 / 64 / 128 / 256)
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text("Polyphony:", color = TextMuted, fontSize = 10.5.sp, modifier = Modifier.width(66.dp))
+                                                    RustAudioBufferProfile.SUPPORTED_POLYPHONY_OPTIONS.forEach { voices ->
+                                                        val selected = rustTelemetry.maxPolyphony == voices
+                                                        OutlinedButton(
+                                                            onClick = { onRustMaxPolyphonyChange(voices) },
+                                                            modifier = Modifier.weight(1f),
+                                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                                containerColor = if (selected) VividNeonGreen.copy(alpha = 0.25f) else Color.Transparent,
+                                                                contentColor = if (selected) Color.White else TextMuted
+                                                            ),
+                                                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) VividNeonGreen else Color.White.copy(alpha = 0.15f)),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text("${voices}v", fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                                        }
+                                                    }
+                                                }
+
+                                                // Buffer Profile selector (LOW_LATENCY / BALANCED / TV_BOX_SAFE)
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text("Buffer:", color = TextMuted, fontSize = 10.5.sp, modifier = Modifier.width(66.dp))
+                                                    RustAudioBufferProfile.entries.forEach { profile ->
+                                                        val selected = rustTelemetry.bufferProfile == profile
+                                                        OutlinedButton(
+                                                            onClick = { onRustBufferProfileChange(profile) },
+                                                            modifier = Modifier.weight(1f),
+                                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                                containerColor = if (selected) NeonCyan.copy(alpha = 0.25f) else Color.Transparent,
+                                                                contentColor = if (selected) Color.White else TextMuted
+                                                            ),
+                                                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) NeonCyan else Color.White.copy(alpha = 0.15f)),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text(profile.shortLabel, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                                        }
+                                                    }
+                                                }
+
+                                                // Sample Rate selector (44100 Hz vs 48000 Hz) + Manual Audio Panic
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text("Rate:", color = TextMuted, fontSize = 10.5.sp, modifier = Modifier.width(66.dp))
+                                                    RustAudioBufferProfile.SUPPORTED_SAMPLE_RATES.forEach { sr ->
+                                                        val selected = rustTelemetry.sampleRateHz == sr
+                                                        OutlinedButton(
+                                                            onClick = { onRustSampleRateChange(sr) },
+                                                            modifier = Modifier.weight(1f),
+                                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                                containerColor = if (selected) NeonGold.copy(alpha = 0.22f) else Color.Transparent,
+                                                                contentColor = if (selected) Color.White else TextMuted
+                                                            ),
+                                                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) NeonGold else Color.White.copy(alpha = 0.15f)),
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text("${sr / 1000.0}k", fontSize = 10.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                                        }
+                                                    }
+                                                }
+
+                                                OutlinedButton(
+                                                    onClick = onRustAudioPanic,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    colors = ButtonDefaults.outlinedButtonColors(
+                                                        containerColor = NeonPink.copy(alpha = 0.16f),
+                                                        contentColor = NeonPink
+                                                    ),
+                                                    border = BorderStroke(1.dp, NeonPink.copy(alpha = 0.6f)),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "🔇 Audio Panic (Silence Stuck Notes)",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold
                                                     )
                                                 }
                                             }
@@ -8516,6 +8759,8 @@ private fun SoundFontSelectionDialog(
     availableSoundFonts: List<SoundFontInfo>,
     activeSoundFont: SoundFontInfo,
     secondarySoundFont: SoundFontInfo?,
+    isLoadingSoundFont: Boolean = false,
+    loadingSoundFontName: String? = null,
     onRescan: () -> Unit = {},
     onSelectSoundFont: (SoundFontInfo) -> Unit,
     onSelectSecondarySoundFont: (SoundFontInfo?) -> Unit,
@@ -8558,6 +8803,21 @@ private fun SoundFontSelectionDialog(
                     ) {
                         Text("🔄 Rescan", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
+                }
+                if (isLoadingSoundFont) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "⏳ Loading SoundFont: ${loadingSoundFontName ?: "..."}",
+                        color = VividNeonGreen,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    LinearProgressIndicator(
+                        color = VividNeonGreen,
+                        trackColor = Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier.fillMaxWidth().height(3.dp)
+                    )
                 }
                 Spacer(modifier = Modifier.height(6.dp))
 
