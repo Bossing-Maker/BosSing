@@ -141,6 +141,21 @@ class SoundFontManager(private val context: Context) {
         }
 
         val uri = soundFont.uri ?: return null
+        if (uri.scheme == android.content.ContentResolver.SCHEME_CONTENT) {
+            val ext = if (soundFont.name.endsWith(".sf3", ignoreCase = true)) "sf3" else "sf2"
+            val cachedCustom = java.io.File(context.filesDir, "custom_sf_${uri.hashCode()}.$ext")
+            if (cachedCustom.exists() && cachedCustom.length() > 100L) {
+                return cachedCustom
+            }
+            return runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    cachedCustom.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                if (cachedCustom.exists() && cachedCustom.length() > 100L) cachedCustom else null
+            }.getOrNull()
+        }
         val path = uri.path ?: return null
         val file = java.io.File(path)
         return if (file.exists()) file else null
@@ -418,6 +433,7 @@ class SoundFontManager(private val context: Context) {
 
             activeSoundFont = info
             savePersistedSoundFont(info)
+            onSoundFontChangedListener?.invoke()
             info
         }
     }

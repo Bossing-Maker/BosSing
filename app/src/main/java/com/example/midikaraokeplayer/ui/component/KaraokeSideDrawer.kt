@@ -77,6 +77,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.midikaraokeplayer.model.MelodyGuideMode
+import com.example.midikaraokeplayer.model.RustAudioBufferProfile
+import com.example.midikaraokeplayer.model.RustAudioTelemetry
 import com.example.midikaraokeplayer.model.ScoringDifficulty
 import com.example.midikaraokeplayer.model.SongItem
 import com.example.midikaraokeplayer.model.SynthesizerEngineType
@@ -131,6 +133,11 @@ fun KaraokeSideDrawer(
     onSynthEngineChange: (SynthesizerEngineType) -> Unit = {},
     bassMidiGain: Float = 1.45f,
     onBassMidiGainChange: (Float) -> Unit = {},
+    rustTelemetry: RustAudioTelemetry = RustAudioTelemetry(),
+    onRustMaxPolyphonyChange: (Int) -> Unit = {},
+    onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit = {},
+    onRustSampleRateChange: (Int) -> Unit = {},
+    onRustAudioPanic: () -> Unit = {},
     is10FootStageModeEnabled: Boolean = true,
     onToggle10FootStageMode: (Boolean) -> Unit = {},
     concertFontScale: Float = 1.20f,
@@ -1245,6 +1252,36 @@ fun KaraokeSideDrawer(
 
                                 Spacer(modifier = Modifier.height(6.dp))
 
+                                if (rustTelemetry.isSoundFontLoading) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(VividNeonGreen.copy(alpha = 0.14f))
+                                            .border(1.dp, VividNeonGreen.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "⏳ Loading SoundFont: ${rustTelemetry.loadingSoundFontName ?: "..."}",
+                                            color = VividNeonGreen,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        LinearProgressIndicator(
+                                            color = VividNeonGreen,
+                                            trackColor = Color.White.copy(alpha = 0.12f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(3.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                }
+
                                 LazyColumn(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1992,6 +2029,97 @@ fun KaraokeSideDrawer(
                                                         val next = (bassMidiGain + 0.15f).coerceIn(0.80f, 2.50f)
                                                         onBassMidiGainChange(next)
                                                     }
+                                                )
+                                            }
+
+                                            // 9. RustySynth (Beta) Telemetry, Polyphony, Buffer Profile & Audio Panic
+                                            if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                                                val activeSfLabel = rustTelemetry.activeSoundFontName
+                                                    .ifBlank { soundFontManager?.getActiveSoundFont()?.name ?: "Default" }
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(VividNeonGreen.copy(alpha = 0.10f))
+                                                        .border(1.dp, VividNeonGreen.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "SF: $activeSfLabel • ${rustTelemetry.sampleRateHz} Hz • ${rustTelemetry.maxPolyphony}v • ${rustTelemetry.bufferProfile.shortLabel}",
+                                                        color = VividNeonGreen,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    if (rustTelemetry.isSoundFontLoading) {
+                                                        Text(
+                                                            text = "⏳ Loading ${rustTelemetry.loadingSoundFontName ?: "SoundFont"}...",
+                                                            color = NeonGold,
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        LinearProgressIndicator(
+                                                            color = NeonGold,
+                                                            trackColor = Color.White.copy(alpha = 0.12f),
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .height(2.dp)
+                                                        )
+                                                    }
+                                                }
+
+                                                val polyOptions = RustAudioBufferProfile.SUPPORTED_POLYPHONY_OPTIONS
+                                                CompactSettingRow(
+                                                    title = "Rust Polyphony",
+                                                    valueText = "${rustTelemetry.maxPolyphony} Voices",
+                                                    valueColor = VividNeonGreen,
+                                                    onPrevious = {
+                                                        val idx = polyOptions.indexOf(rustTelemetry.maxPolyphony).coerceAtLeast(0)
+                                                        val prev = polyOptions[(idx - 1 + polyOptions.size) % polyOptions.size]
+                                                        onRustMaxPolyphonyChange(prev)
+                                                    },
+                                                    onNext = {
+                                                        val idx = polyOptions.indexOf(rustTelemetry.maxPolyphony).coerceAtLeast(0)
+                                                        val next = polyOptions[(idx + 1) % polyOptions.size]
+                                                        onRustMaxPolyphonyChange(next)
+                                                    }
+                                                )
+
+                                                CompactSettingRow(
+                                                    title = "Rust Buffer Profile",
+                                                    valueText = rustTelemetry.bufferProfile.shortLabel,
+                                                    valueColor = NeonCyan,
+                                                    onPrevious = {
+                                                        onRustBufferProfileChange(rustTelemetry.bufferProfile.previous())
+                                                    },
+                                                    onNext = {
+                                                        onRustBufferProfileChange(rustTelemetry.bufferProfile.next())
+                                                    }
+                                                )
+
+                                                CompactSettingRow(
+                                                    title = "Rust Sample Rate",
+                                                    valueText = "${rustTelemetry.sampleRateHz} Hz",
+                                                    valueColor = NeonGold,
+                                                    onPrevious = {
+                                                        val nextRate = if (rustTelemetry.sampleRateHz == 48000) 44100 else 48000
+                                                        onRustSampleRateChange(nextRate)
+                                                    },
+                                                    onNext = {
+                                                        val nextRate = if (rustTelemetry.sampleRateHz == 48000) 44100 else 48000
+                                                        onRustSampleRateChange(nextRate)
+                                                    }
+                                                )
+
+                                                DrawerActionRow(
+                                                    title = "🔇 Audio Panic (Silence Stuck Notes)",
+                                                    actionText = "PANIC ›",
+                                                    accentColor = NeonPink,
+                                                    onClick = onRustAudioPanic
                                                 )
                                             }
                                         }

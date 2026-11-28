@@ -1599,6 +1599,23 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeGetAc
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeSetMaxPolyphony(
+    env: JNIEnv,
+    class: JClass,
+    voices: jint,
+) -> jboolean {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetMaxPolyphony(env, class, voices)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_nativeGetMaxPolyphony(
+    env: JNIEnv,
+    class: JClass,
+) -> jint {
+    Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetMaxPolyphony(env, class)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_ping(
     env: JNIEnv,
     class: JClass,
@@ -1983,6 +2000,22 @@ mod tests {
         assert!(synth::trigger_audio_panic_global());
         assert!(sequencer::stop_global_sequencer());
         assert!(!sequencer::is_global_sequencer_playing());
+    }
+
+    #[test]
+    fn test_android_polyphony_and_sample_rate_controls() {
+        assert!(synth::init_or_update_android_synth("", 44100));
+        assert_eq!(synth::get_global_sample_rate(), 44100);
+
+        for voices in [32, 64, 128, 256] {
+            assert!(synth::set_global_max_polyphony(voices));
+            assert_eq!(synth::get_global_max_polyphony(), voices);
+        }
+
+        assert!(synth::ensure_global_synth_sample_rate(48000));
+        assert_eq!(synth::get_global_sample_rate(), 48000);
+        assert!(synth::ensure_global_synth_sample_rate(44100));
+        assert_eq!(synth::get_global_sample_rate(), 44100);
     }
 }
 
