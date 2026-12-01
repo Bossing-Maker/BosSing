@@ -283,14 +283,14 @@ fun KaraokeLeaderboardDialog(
                 ) {
                     // Top 3 Podium
                     if (top3.isNotEmpty()) {
-                        item {
+                        item(key = "podium_section", contentType = "podium") {
                             PodiumSection(top3 = top3)
                         }
                     }
 
                     // Remaining Ranks 4 to 10
                     if (ranks4to10.isNotEmpty()) {
-                        item {
+                        item(key = "runners_up_header", contentType = "header") {
                             Text(
                                 text = "RUNNERS-UP (RANKS 4 - 10)",
                                 color = NeonCyan,
@@ -301,13 +301,17 @@ fun KaraokeLeaderboardDialog(
                             )
                         }
 
-                        itemsIndexed(ranks4to10) { index, entry ->
+                        itemsIndexed(
+                            items = ranks4to10,
+                            key = { index, entry -> "${entry.dateEpochMs}_${entry.singerName}_${entry.songTitle}_$index" },
+                            contentType = { _, _ -> "rank_row" }
+                        ) { index, entry ->
                             RankRowItem(rank = index + 4, entry = entry)
                         }
                     }
 
                     if (filteredEntries.isEmpty()) {
-                        item {
+                        item(key = "empty_leaderboard", contentType = "empty_state") {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()

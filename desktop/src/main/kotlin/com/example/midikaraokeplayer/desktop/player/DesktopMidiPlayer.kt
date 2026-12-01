@@ -2,10 +2,12 @@ package com.example.midikaraokeplayer.desktop.player
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopArcadeSound
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopBassMidiSynthesizer
 import com.example.midikaraokeplayer.desktop.audio.DesktopButtonVoiceManager
 import com.example.midikaraokeplayer.desktop.audio.DesktopMicFxEngine
 import com.example.midikaraokeplayer.desktop.audio.DesktopPerformanceRecorder
 import com.example.midikaraokeplayer.desktop.audio.DesktopPitchScorer
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalEqPreset
 import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
 import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import kotlin.math.pow
 
 /**
  * High-fidelity Desktop MIDI playback and synthesis engine.
@@ -84,25 +87,49 @@ class DesktopMidiPlayer(
     var activeSoundFontPath: String = ""
         private set
 
+    @Volatile
+    private var lastLoadedMidiBytes: ByteArray? = null
+
+    val isBassMidiAvailable: Boolean
+        get() = DesktopBassMidiSynthesizer.isAvailable
+
+    val isUsingBassMidi: Boolean
+        get() = synthEngine == "BASSMIDI" && DesktopBassMidiSynthesizer.isAvailable
+
     val isSoundFontActive: Boolean
-        get() = DesktopRustBridge.isRustLoaded && activeSoundFontPath.isNotBlank()
+        get() = activeSoundFontPath.isNotBlank() && (isUsingBassMidi || DesktopRustBridge.isRustLoaded)
 
     val activeSoundFontName: String?
         get() = if (activeSoundFontPath.isNotBlank()) File(activeSoundFontPath).name else null
 
     val activeInstrumentCount: Int
-        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount() else 0
+        get() = when {
+            isUsingBassMidi -> {
+                val bassCount = DesktopBassMidiSynthesizer.getInstrumentCount()
+                if (bassCount > 0) bassCount else DesktopRustBridge.getRustInstrumentCount()
+            }
+            DesktopRustBridge.isRustLoaded -> DesktopRustBridge.getRustInstrumentCount()
+            else -> 0
+        }
 
     val activeSoundFontInstrumentCount: Int
-        get() = if (DesktopRustBridge.isRustLoaded) DesktopRustBridge.getRustInstrumentCount() else 0
+        get() = activeInstrumentCount
 
     val isWindowsSynthActive: Boolean
-        get() = false
+        get() = isUsingBassMidi
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var progressJob: Job? = null
     private val pollerStateLock = Any()
     private val pollerEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val transportFadeGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val fadeCancelGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val fadeStateLock = Any()
+    @Volatile
+    private var activeFadeOutGain: Float = -1f
+    @Volatile
+    var isFadingOut: Boolean = false
+        private set
     private var scoreCelebrationJob: Job? = null
     private val isCelebratingScore = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -113,6 +140,22 @@ class DesktopMidiPlayer(
     var onSongStarted: ((DesktopSongItem) -> Unit)? = null
 
     var scoreCelebrationDurationMs: Long = 7500L
+
+    /** Smooth song fade-out duration (ms) on stop, pause, cancel, and song skip/switch. */
+    @Volatile
+    var fadeOutDurationMs: Long = 750L
+
+    /** Smooth song fade-in duration (ms) on resume after pause. */
+    @Volatile
+    var fadeInDurationMs: Long = 65L
+
+    /** Silent tail drain wait (ms) at zero gain so WASAPI/BASS ring buffers and reverb flush cleanly. */
+    @Volatile
+    internal var fadeDrainWaitMs: Long = 75L
+
+    @Volatile
+    internal var lastFadeOutSteps: List<Float> = emptyList()
+        private set
 
     @Volatile
     internal var lastPlayMidiOnEdt: Boolean? = null
@@ -234,6 +277,39 @@ class DesktopMidiPlayer(
         micFxEngine.isTonePresenceEnabled = enabled
     }
 
+    fun setVocalEqBands(lowDb: Float, midDb: Float, highDb: Float) {
+        micFxEngine.setVocalEqBands(lowDb, midDb, highDb)
+    }
+
+    fun setVocalEqLowDb(db: Float) {
+        micFxEngine.setVocalEqLowDb(db)
+    }
+
+    fun setVocalEqMidDb(db: Float) {
+        micFxEngine.setVocalEqMidDb(db)
+    }
+
+    fun setVocalEqHighDb(db: Float) {
+        micFxEngine.setVocalEqHighDb(db)
+    }
+
+    fun setVocalEqPreset(preset: DesktopVocalEqPreset): DesktopVocalEqPreset {
+        val applied = micFxEngine.setVocalEqPreset(preset)
+        showHudMessage("VOCAL EQ: ${applied.displayName.uppercase()}")
+        return applied
+    }
+
+    fun setVocalEqPreset(rawPreset: String?): DesktopVocalEqPreset {
+        val applied = micFxEngine.setVocalEqPreset(rawPreset)
+        showHudMessage("VOCAL EQ: ${applied.displayName.uppercase()}")
+        return applied
+    }
+
+    fun resetVocalEq() {
+        micFxEngine.resetVocalEq()
+        showHudMessage("VOCAL EQ: FLAT (0 dB)")
+    }
+
     fun setKeypadVoiceEnabled(enabled: Boolean) {
         buttonVoiceManager.isEnabled = enabled
         scoreEngine.isDigitVoiceEnabled = enabled
@@ -277,25 +353,111 @@ class DesktopMidiPlayer(
     fun setMaxPolyphony(voices: Int): Boolean {
         val clamped = voices.coerceIn(16, 512)
         maxPolyphony = clamped
-        val ok = if (DesktopRustBridge.isRustLoaded) {
+        val rustOk = if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.setMaxPolyphony(clamped)
         } else false
+        val bassOk = if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setMaxPolyphony(clamped)
+        } else false
         showHudMessage("MAX POLYPHONY: $clamped VOICES")
-        return ok
+        return if (isUsingBassMidi) bassOk else rustOk
     }
 
     fun triggerAudioPanic(): Boolean {
-        val ok = if (DesktopRustBridge.isRustLoaded) {
+        val bassOk = if (isUsingBassMidi) {
+            DesktopBassMidiSynthesizer.triggerAudioPanic()
+        } else false
+        val rustOk = if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.triggerAudioPanic()
         } else false
         showHudMessage("AUDIO PANIC: ALL NOTES SILENCED")
+        return if (isUsingBassMidi) bassOk else rustOk
+    }
+
+    fun getAvailableOutputDevices(): List<String> = DesktopAudioEngine.listOutputDevices()
+
+    fun getActiveOutputDeviceName(): String = DesktopAudioEngine.getActiveOutputDeviceName()
+
+    fun setAudioOutputDevice(deviceName: String): Boolean {
+        val cleaned = deviceName.trim()
+        val ok = if (isUsingBassMidi) {
+            stopProgressPoller()
+            DesktopAudioEngine.setOutputDevice(cleaned)
+            rebindActiveBassMidiPlayback()
+        } else {
+            DesktopAudioEngine.setOutputDevice(cleaned)
+        }
+        if (micFxEngine.isMonitorEnabled) {
+            micFxEngine.restartMonitorOutputLine()
+        }
+        val label = if (cleaned.isBlank()) {
+            val active = DesktopAudioEngine.getActiveOutputDeviceName()
+            if (active.isNotBlank()) "AUTO ($active)" else "AUTO (SYSTEM DEFAULT)"
+        } else {
+            cleaned
+        }
+        showHudMessage("AUDIO OUTPUT: $label")
         return ok
     }
 
+    fun cycleAudioOutputDevice(direction: Int = 1): String {
+        val devices = getAvailableOutputDevices()
+        val options = listOf("") + devices
+        val current = com.example.midikaraokeplayer.desktop.audio.DesktopAudioDeviceHelper.preferredOutputDeviceName
+        val curIdx = options.indexOfFirst { it.equals(current, ignoreCase = true) }.let { if (it >= 0) it else 0 }
+        val step = if (direction < 0) -1 else 1
+        val nextIdx = (curIdx + step + options.size) % options.size
+        val nextDevice = options[nextIdx]
+        setAudioOutputDevice(nextDevice)
+        return nextDevice
+    }
+
+    private fun rebindActiveBassMidiPlayback(): Boolean {
+        val bytes = lastLoadedMidiBytes
+        val st = _playbackState.value
+        val hasTrack = bytes != null && (st.currentSong != null || st.isPlaying || st.currentPositionMs > 0L)
+        val wasPlaying = st.isPlaying
+        val tempoScale = 1.0f + (st.currentTempo * 0.02f)
+
+        if (wasPlaying) stopProgressPoller()
+        var reboundPlaying = false
+        val result = synchronized(pollerStateLock) {
+            val posMs = if (hasTrack) DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(st.currentPositionMs) else 0L
+            val reinitOk = DesktopBassMidiSynthesizer.reinitialize(44100)
+            if (!reinitOk) return@synchronized false
+            if (hasTrack) {
+                ensureBassSoundFontMounted()
+                if (DesktopBassMidiSynthesizer.loadMidiBytes(bytes)) {
+                    DesktopBassMidiSynthesizer.setMaxPolyphony(maxPolyphony)
+                    DesktopBassMidiSynthesizer.setTranspose(st.currentKey)
+                    DesktopBassMidiSynthesizer.setSpeed(tempoScale)
+                    applyCurrentChannelVolumes()
+                    applyCurrentReverb()
+                    if (posMs > 0L) DesktopBassMidiSynthesizer.seekMs(posMs)
+                    val actualPos = DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(posMs)
+                    DesktopAudioEngine.resetBassPositionAnchor(actualPos)
+                    reboundPlaying = if (wasPlaying) DesktopBassMidiSynthesizer.play() else false
+                }
+            }
+            true
+        }
+        if (wasPlaying && reboundPlaying) {
+            startProgressPoller()
+        } else if (wasPlaying && hasTrack) {
+            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+        }
+        return result
+    }
+
     fun restartAudioStream(): Boolean {
-        val ok = if (DesktopRustBridge.isRustLoaded) {
+        val ok = if (isUsingBassMidi) {
+            rebindActiveBassMidiPlayback()
+        } else if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.restartAudioStream()
         } else false
+        if (micFxEngine.isMonitorEnabled) {
+            micFxEngine.restartMonitorOutputLine()
+        }
         showHudMessage(if (ok) "AUDIO STREAM RESTARTED" else "AUDIO STREAM RESTART FAILED")
         return ok
     }
@@ -348,7 +510,12 @@ class DesktopMidiPlayer(
         micFxEngine.setVocalPreset(settings.vocalPreset, applyDefaultEcho = false)
         micFxEngine.isNoiseGateEnabled = settings.isNoiseGateEnabled
         micFxEngine.noiseGateThreshold = settings.noiseGateThreshold.coerceIn(0.001f, 0.20f)
+        micFxEngine.isTonePresenceEnabled = settings.isTonePresenceEnabled
+        micFxEngine.setVocalEqBands(settings.vocalEqLowDb, settings.vocalEqMidDb, settings.vocalEqHighDb)
         micFxEngine.setMonitorEnabled(settings.isMicMonitorEnabled)
+        if (!settings.isMicEnabled && pitchScorer.micCapture.isActive) {
+            pitchScorer.stop()
+        }
         buttonVoiceManager.isEnabled = settings.isKeypadVoiceEnabled
         scoreEngine.isDigitVoiceEnabled = settings.isKeypadVoiceEnabled
         globalDuetEnabled = settings.isDuetBattleEnabled
@@ -364,9 +531,16 @@ class DesktopMidiPlayer(
         if (settings.synthEngine.isNotBlank()) {
             setSynthEngine(settings.synthEngine)
         }
+        val currentPrefOut = com.example.midikaraokeplayer.desktop.audio.DesktopAudioDeviceHelper.preferredOutputDeviceName
+        if (!currentPrefOut.equals(settings.audioOutputDeviceName.trim(), ignoreCase = true)) {
+            setAudioOutputDevice(settings.audioOutputDeviceName)
+        }
 
         if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.setMaxPolyphony(maxPolyphony)
+        }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setMaxPolyphony(maxPolyphony)
         }
         applyCurrentChannelVolumes()
         applyCurrentReverb()
@@ -374,7 +548,7 @@ class DesktopMidiPlayer(
     }
 
     /**
-     * Applies master volume, guide melody gain, vocal ducking toggle, and melody mute state to DesktopAudioEngine.
+     * Applies master volume, guide melody gain, vocal ducking toggle, and melody mute state to active audio engine.
      */
     fun applyCurrentChannelVolumes() {
         val baseMasterVol = if (_playbackState.value.isMuted) 0.0f else _playbackState.value.volume.coerceIn(0f, 1.5f)
@@ -390,11 +564,24 @@ class DesktopMidiPlayer(
             DesktopAudioEngine.setMelodyMute(activeMelodyChannel, _playbackState.value.isMelodyMuted)
             DesktopAudioEngine.setVocalDuckingEnabled(isVocalDuckingEnabled)
         }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            val duckedMaster = baseMasterVol * if (isVocalDuckingEnabled) currentDuckingFactor else 1.0f
+            DesktopBassMidiSynthesizer.setVolume(duckedMaster)
+            DesktopBassMidiSynthesizer.setMelodyControl(
+                channel = activeMelodyChannel,
+                muted = _playbackState.value.isMelodyMuted,
+                guideGain = effectiveGuideVol
+            )
+        }
     }
 
     fun applyCurrentReverb() {
+        val clamped = midiReverbLevel.coerceIn(0f, 1.0f)
         if (DesktopRustBridge.isRustLoaded) {
-            DesktopAudioEngine.setMusicReverb(midiReverbLevel.coerceIn(0f, 1.0f))
+            DesktopAudioEngine.setMusicReverb(clamped)
+        }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setReverbLevel(clamped)
         }
     }
 
@@ -405,11 +592,15 @@ class DesktopMidiPlayer(
     }
 
     /**
-     * Loads a custom SoundFont file (.sf2) into DesktopAudioEngine native synth.
+     * Loads a custom SoundFont file (.sf2) into active native synth(s).
      */
     fun loadSoundFont(sf2File: File): Boolean {
         if (!sf2File.exists() || sf2File.length() < 100) return false
-        val loaded = DesktopAudioEngine.loadSoundFont(sf2File.absolutePath)
+        val rustLoaded = DesktopAudioEngine.loadSoundFont(sf2File.absolutePath)
+        val bassLoaded = if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.loadSoundFont(sf2File)
+        } else false
+        val loaded = if (isUsingBassMidi) (bassLoaded || rustLoaded) else rustLoaded
         if (loaded) {
             activeSoundFontPath = sf2File.absolutePath
             applyCurrentChannelVolumes()
@@ -430,7 +621,11 @@ class DesktopMidiPlayer(
             return java.util.concurrent.CompletableFuture.completedFuture(false)
         }
         _playbackState.value = _playbackState.value.copy(isSoundFontLoading = true)
-        return DesktopAudioEngine.loadSoundFontAsync(sf2File.absolutePath).thenApply { loaded ->
+        return DesktopAudioEngine.loadSoundFontAsync(sf2File.absolutePath).thenApply { rustLoaded ->
+            val bassLoaded = if (DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.loadSoundFont(sf2File)
+            } else false
+            val loaded = if (isUsingBassMidi) (bassLoaded || rustLoaded) else rustLoaded
             if (loaded) {
                 activeSoundFontPath = sf2File.absolutePath
                 applyCurrentChannelVolumes()
@@ -451,7 +646,11 @@ class DesktopMidiPlayer(
 
     fun loadSoundFontBytes(sf2Data: ByteArray, sfName: String = "custom.sf2"): Boolean {
         if (sf2Data.size < 100) return false
-        val loaded = DesktopAudioEngine.loadSoundFontBytes(sf2Data)
+        val rustLoaded = DesktopAudioEngine.loadSoundFontBytes(sf2Data)
+        val bassLoaded = if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.loadSoundFontBytes(sf2Data, sfName)
+        } else false
+        val loaded = if (isUsingBassMidi) (bassLoaded || rustLoaded) else rustLoaded
         if (loaded) {
             activeSoundFontPath = sfName
             applyCurrentChannelVolumes()
@@ -471,7 +670,11 @@ class DesktopMidiPlayer(
             return java.util.concurrent.CompletableFuture.completedFuture(false)
         }
         _playbackState.value = _playbackState.value.copy(isSoundFontLoading = true)
-        return DesktopAudioEngine.loadSoundFontBytesAsync(sf2Data).thenApply { loaded ->
+        return DesktopAudioEngine.loadSoundFontBytesAsync(sf2Data).thenApply { rustLoaded ->
+            val bassLoaded = if (DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.loadSoundFontBytes(sf2Data, sfName)
+            } else false
+            val loaded = if (isUsingBassMidi) (bassLoaded || rustLoaded) else rustLoaded
             if (loaded) {
                 activeSoundFontPath = sfName
                 applyCurrentChannelVolumes()
@@ -489,21 +692,180 @@ class DesktopMidiPlayer(
 
     fun resetToDefaultSoundFont(): Boolean {
         activeSoundFontPath = ""
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.resetSoundFont()
+        }
         showHudMessage("RESTORED DEFAULT GM SOUNDBANK")
         return true
     }
 
     fun setSynthEngine(engine: String) {
         val sanitized = when (engine.trim().uppercase()) {
-            "BASSMIDI", "BASS" -> "BASSMIDI"
+            "BASSMIDI", "BASS", "BASSMIDI_HD", "BASSMIDI HD" -> "BASSMIDI"
+            "RUSTYSYNTH", "RUST", "RUSTYSYNTH + WASAPI" -> "RUSTYSYNTH"
             "FLUIDSYNTH", "FLUID" -> "FLUIDSYNTH"
             else -> "GERVILL"
         }
-        synthEngine = sanitized
+        val previous = synthEngine
+        if (previous != sanitized) {
+            switchLoadedTrackBetweenEngines(previousEngine = previous, targetEngine = sanitized)
+        } else {
+            synthEngine = sanitized
+            DesktopAudioEngine.activeSynthBackend = if (sanitized == "BASSMIDI") {
+                DesktopAudioEngine.DesktopSynthBackend.BASSMIDI
+            } else {
+                DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+            }
+        }
+    }
+
+    fun toggleSynthEngine(): String {
+        val next = if (synthEngine == "BASSMIDI") "RUSTYSYNTH" else "BASSMIDI"
+        setSynthEngine(next)
+        if (synthEngine == "BASSMIDI") {
+            if (DesktopBassMidiSynthesizer.isAvailable) {
+                ensureBassSoundFontMounted()
+                if (DesktopBassMidiSynthesizer.hasLoadedSoundFont()) {
+                    val instCount = DesktopBassMidiSynthesizer.getInstrumentCount()
+                    showHudMessage("SYNTH ENGINE: BASSMIDI HD ($instCount INST)")
+                } else {
+                    showHudMessage("BASSMIDI ACTIVE — SELECT .SF2 SOUNDFONT BANK")
+                }
+            } else {
+                showHudMessage("BASSMIDI DLLS MISSING (libs/x64) — RUSTYSYNTH FALLBACK")
+            }
+        } else {
+            showHudMessage("SYNTH ENGINE: RUSTYSYNTH + WASAPI")
+        }
+        return synthEngine
+    }
+
+    private fun ensureBassSoundFontMounted(): Boolean {
+        if (!DesktopBassMidiSynthesizer.isAvailable) return false
+        val path = activeSoundFontPath
+        if (path.isNotBlank()) {
+            if (DesktopBassMidiSynthesizer.activeSoundFontPath == path && DesktopBassMidiSynthesizer.hasLoadedSoundFont()) {
+                return true
+            }
+            val file = File(path)
+            if (file.exists() && file.isFile && DesktopBassMidiSynthesizer.loadSoundFont(file)) {
+                return true
+            }
+        }
+        if (DesktopBassMidiSynthesizer.hasLoadedSoundFont()) {
+            return true
+        }
+        // Auto-discover default .sf2/.sf3 bank so BASSMIDI never plays silent
+        val banks = com.example.midikaraokeplayer.desktop.audio.DesktopSoundFontManager.scanBanks()
+        for (bank in banks) {
+            val file = File(bank.path)
+            if (file.exists() && file.isFile && DesktopBassMidiSynthesizer.loadSoundFont(file)) {
+                activeSoundFontPath = file.absolutePath
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun switchLoadedTrackBetweenEngines(previousEngine: String, targetEngine: String) {
+        val bytes = lastLoadedMidiBytes
+        val st = _playbackState.value
+        val hasSong = bytes != null && (st.currentSong != null || st.isPlaying || st.currentPositionMs > 0L)
+        if (!hasSong) {
+            synthEngine = targetEngine
+            DesktopAudioEngine.activeSynthBackend = if (targetEngine == "BASSMIDI") {
+                DesktopAudioEngine.DesktopSynthBackend.BASSMIDI
+            } else {
+                DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+            }
+            return
+        }
+
+        val wasPlaying = st.isPlaying
+        val tempoScale = 1.0f + (st.currentTempo * 0.02f)
+
+        // Pause the progress poller BEFORE stopping the outgoing audio backend so the poller
+        // cannot observe a momentary isPlaying() == false state and end the song prematurely.
+        cancelActiveFadeOut()
+        stopProgressPoller()
+        synchronized(pollerStateLock) {
+            val liveOutgoingPosMs = if (previousEngine == "BASSMIDI" && DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(st.currentPositionMs)
+            } else {
+                DesktopAudioEngine.getPlaybackPositionMs(st.currentPositionMs).coerceAtLeast(st.currentPositionMs)
+            }.coerceIn(0L, st.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
+
+            DesktopAudioEngine.stop()
+            if (DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.stop()
+                DesktopBassMidiSynthesizer.releaseStream()
+            }
+
+            synthEngine = targetEngine
+            DesktopAudioEngine.activeSynthBackend = if (targetEngine == "BASSMIDI") {
+                DesktopAudioEngine.DesktopSynthBackend.BASSMIDI
+            } else {
+                DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+            }
+
+            var switchedOk = false
+            if (isUsingBassMidi) {
+                val sfReady = ensureBassSoundFontMounted()
+                if (sfReady && DesktopBassMidiSynthesizer.loadMidiBytes(bytes)) {
+                    DesktopBassMidiSynthesizer.setMaxPolyphony(maxPolyphony)
+                    DesktopBassMidiSynthesizer.setTranspose(st.currentKey)
+                    DesktopBassMidiSynthesizer.setSpeed(tempoScale)
+                    applyCurrentChannelVolumes()
+                    applyCurrentReverb()
+                    if (liveOutgoingPosMs > 0L) DesktopBassMidiSynthesizer.seekMs(liveOutgoingPosMs)
+                    val actualBassPos = DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(liveOutgoingPosMs)
+                    DesktopAudioEngine.resetBassPositionAnchor(actualBassPos)
+                    switchedOk = if (wasPlaying) DesktopBassMidiSynthesizer.play() else true
+                }
+                if (!switchedOk) {
+                    DesktopBassMidiSynthesizer.stop()
+                    DesktopBassMidiSynthesizer.releaseStream()
+                    showHudMessage("BASSMIDI SWITCH FAILED — KEEPING RUSTYSYNTH")
+                }
+            }
+
+            if (!switchedOk && DesktopRustBridge.isRustLoaded && DesktopAudioEngine.loadMidiBytes(bytes)) {
+                synthEngine = "RUSTYSYNTH"
+                DesktopAudioEngine.activeSynthBackend = DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+                DesktopAudioEngine.setMaxPolyphony(maxPolyphony)
+                DesktopAudioEngine.setTranspose(st.currentKey)
+                DesktopAudioEngine.setTempoScale(tempoScale)
+                applyCurrentChannelVolumes()
+                applyCurrentReverb()
+                applyCurrentBassBoost()
+                if (liveOutgoingPosMs > 0L) DesktopAudioEngine.seekMs(liveOutgoingPosMs)
+                val actualRustPos = DesktopAudioEngine.getPositionMs().coerceAtLeast(liveOutgoingPosMs)
+                DesktopAudioEngine.resetPositionAnchor(actualRustPos)
+                switchedOk = if (wasPlaying) DesktopAudioEngine.play() else true
+            }
+
+            val finalPos = if (isUsingBassMidi) {
+                DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(liveOutgoingPosMs)
+            } else {
+                DesktopAudioEngine.getPositionMs().coerceAtLeast(liveOutgoingPosMs)
+            }
+            val (active, next) = st.lyricsData.getActiveAndNextLines(finalPos)
+            _playbackState.value = _playbackState.value.copy(
+                isPlaying = wasPlaying && switchedOk,
+                currentPositionMs = finalPos,
+                activeLine = active,
+                nextLine = next,
+                sweepProgress = active?.getSweepProgress(finalPos) ?: 0f
+            )
+        }
+
+        if (wasPlaying && _playbackState.value.isPlaying) {
+            startProgressPoller()
+        }
     }
 
     /**
-     * Plays MIDI bytes directly from memory via DesktopAudioEngine native sequencer.
+     * Plays MIDI bytes directly from memory via active native sequencer (BASSMIDI HD or RustySynth + WASAPI).
      */
     @JvmOverloads
     fun playMidi(
@@ -517,7 +879,9 @@ class DesktopMidiPlayer(
         lastPlayMidiOnEdt = javax.swing.SwingUtilities.isEventDispatchThread()
         lastPlayMidiThreadName = Thread.currentThread().name
         return try {
-            stop()
+            stop(fadeOut = true)
+            cancelActiveFadeOut()
+            lastLoadedMidiBytes = midiBytes
             crowdRatingManager.resetForNewSong()
             battleVoteManager.resetForNewSong()
 
@@ -530,19 +894,43 @@ class DesktopMidiPlayer(
             }
 
             var durMs = 0L
-            var rustPlayOk = false
+            var playOk = false
+            val tempoScale = 1.0f + (_playbackState.value.currentTempo * 0.02f)
+            val attemptedBass = isUsingBassMidi
 
-            if (DesktopRustBridge.isRustLoaded) {
+            if (attemptedBass) {
+                val sfReady = ensureBassSoundFontMounted()
+                if (sfReady) {
+                    val loadedBass = DesktopBassMidiSynthesizer.loadMidiBytes(midiBytes)
+                    if (loadedBass) {
+                        DesktopBassMidiSynthesizer.setMaxPolyphony(maxPolyphony)
+                        DesktopBassMidiSynthesizer.setTranspose(_playbackState.value.currentKey)
+                        DesktopBassMidiSynthesizer.setSpeed(tempoScale)
+                        applyCurrentChannelVolumes()
+                        applyCurrentReverb()
+                        DesktopAudioEngine.resetBassPositionAnchor(0L)
+                        playOk = DesktopBassMidiSynthesizer.play()
+                        durMs = DesktopBassMidiSynthesizer.getDurationMs()
+                    }
+                } else {
+                    showHudMessage("NO .SF2 SOUNDFONT FOR BASSMIDI — USING RUSTYSYNTH")
+                }
+            }
+
+            if (!playOk && DesktopRustBridge.isRustLoaded) {
                 val loadedRust = DesktopAudioEngine.loadMidiBytes(midiBytes)
                 if (loadedRust) {
                     DesktopAudioEngine.setTranspose(_playbackState.value.currentKey)
-                    val tempoScale = 1.0f + (_playbackState.value.currentTempo * 0.02f)
                     DesktopAudioEngine.setTempoScale(tempoScale)
                     applyCurrentChannelVolumes()
                     applyCurrentReverb()
                     applyCurrentBassBoost()
-                    rustPlayOk = DesktopAudioEngine.play()
+                    playOk = DesktopAudioEngine.play()
                     durMs = DesktopAudioEngine.getDurationMs()
+                    if (playOk && attemptedBass) {
+                        synthEngine = "RUSTYSYNTH"
+                        DesktopAudioEngine.activeSynthBackend = DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+                    }
                 }
             }
 
@@ -592,7 +980,7 @@ class DesktopMidiPlayer(
             val (initialCountdown, initialUpcomingIdx) = computePreLyricCountdown(0L, parsedLyrics, isCountdownEnabled)
 
             _playbackState.value = _playbackState.value.copy(
-                isPlaying = rustPlayOk,
+                isPlaying = playOk,
                 currentPositionMs = 0L,
                 durationMs = durMs,
                 currentSong = songItem,
@@ -610,40 +998,311 @@ class DesktopMidiPlayer(
             )
 
             startProgressPoller()
-            rustPlayOk
+            playOk
         } catch (e: Exception) {
             false
         }
     }
 
-    fun pause() {
+    private enum class FadeOutcome {
+        SKIPPED,
+        COMPLETED,
+        SUPERSEDED_BY_FADE_OUT,
+        CANCELLED_BY_RESUME_OR_VOLUME
+    }
+
+    private fun cancelActiveFadeOut() {
+        synchronized(fadeStateLock) {
+            fadeCancelGen.incrementAndGet()
+            transportFadeGen.incrementAndGet()
+            isFadingOut = false
+            activeFadeOutGain = -1f
+        }
+    }
+
+    /**
+     * Smoothly tapers active music volume down to 0 over [fadeOutDurationMs] using a perceptual
+     * exponential power curve `(1 - t)^2.2` so Stop, Pause, Cancel, and Skip transitions are
+     * audibly smooth over both WASAPI/RustySynth ring buffers and BASSMIDI streams (including Bluetooth).
+     * Concurrent fade-out calls never jump gain back up to 100%, continuing monotonically from
+     * [activeFadeOutGain].
+     */
+    private fun performSmoothSongFadeOut(): FadeOutcome {
+        val durationMs = fadeOutDurationMs.coerceIn(0L, 2500L)
+        val st = _playbackState.value
+        val baseMasterVol = if (st.isMuted) 0.0f else st.volume.coerceIn(0f, 1.5f)
+        val usingBass = isUsingBassMidi && DesktopBassMidiSynthesizer.isAvailable
+        val backendPlaying = if (usingBass) {
+            DesktopBassMidiSynthesizer.isPlaying()
+        } else {
+            DesktopRustBridge.isRustLoaded && DesktopAudioEngine.isPlaying()
+        }
+
+        val myCancelGen: Long
+        val myGen: Long
+        val startGain: Float
+        val wasAlreadyFading: Boolean
+        synchronized(fadeStateLock) {
+            wasAlreadyFading = isFadingOut && activeFadeOutGain >= 0f
+            if (durationMs <= 0L || (!st.isPlaying && !wasAlreadyFading) || baseMasterVol <= 0.001f || !backendPlaying) {
+                isFadingOut = false
+                activeFadeOutGain = -1f
+                return FadeOutcome.SKIPPED
+            }
+            myCancelGen = fadeCancelGen.get()
+            myGen = transportFadeGen.incrementAndGet()
+            startGain = if (wasAlreadyFading) minOf(baseMasterVol, activeFadeOutGain) else baseMasterVol
+            isFadingOut = true
+            activeFadeOutGain = startGain
+        }
+
+        if (startGain <= 0.001f) {
+            if (DesktopRustBridge.isRustLoaded) DesktopAudioEngine.setMasterMusicVolume(0.0f)
+            if (usingBass) DesktopBassMidiSynthesizer.setTransientOutputVolume(0.0f)
+            lastFadeOutSteps = listOf(0.0f)
+            return if (fadeCancelGen.get() != myCancelGen) {
+                FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME
+            } else if (transportFadeGen.get() != myGen) {
+                FadeOutcome.SUPERSEDED_BY_FADE_OUT
+            } else {
+                FadeOutcome.COMPLETED
+            }
+        }
+
+        stopProgressPoller()
+
+        val steps = (durationMs / 15L).toInt().coerceIn(5, 60)
+        val stepSleepMs = (durationMs / steps).coerceAtLeast(4L)
+        val duckFactor = if (isVocalDuckingEnabled) currentDuckingFactor else 1.0f
+        val recordedSteps = ArrayList<Float>(steps)
+
+        for (step in 1..steps) {
+            if (fadeCancelGen.get() != myCancelGen) {
+                lastFadeOutSteps = recordedSteps
+                return FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME
+            }
+            if (transportFadeGen.get() != myGen) {
+                lastFadeOutSteps = recordedSteps
+                return FadeOutcome.SUPERSEDED_BY_FADE_OUT
+            }
+
+            val progress = step.toFloat() / steps.toFloat()
+            val taper = if (step == steps) 0.0f else (1.0f - progress).pow(2.2f).coerceIn(0f, 1f)
+            val gain = (startGain * taper).coerceIn(0f, 1.5f)
+            synchronized(fadeStateLock) {
+                if (fadeCancelGen.get() != myCancelGen) {
+                    lastFadeOutSteps = recordedSteps
+                    return FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME
+                }
+                if (transportFadeGen.get() != myGen) {
+                    lastFadeOutSteps = recordedSteps
+                    return FadeOutcome.SUPERSEDED_BY_FADE_OUT
+                }
+                activeFadeOutGain = gain
+            }
+            recordedSteps.add(gain)
+
+            if (DesktopRustBridge.isRustLoaded) {
+                DesktopAudioEngine.setMasterMusicVolume(gain)
+            }
+            if (usingBass) {
+                val bassGain = (gain * duckFactor).coerceIn(0f, 1.5f)
+                if (step < steps) {
+                    // Use BASS_ChannelSlideAttribute per step so BASS interpolates smoothly between
+                    // exponential keyframes instead of cancelling itself via BASS_ChannelSetAttribute.
+                    DesktopBassMidiSynthesizer.slideVolumeTo(bassGain, stepSleepMs.toInt())
+                } else {
+                    DesktopBassMidiSynthesizer.setTransientOutputVolume(0.0f)
+                }
+            }
+            if (step < steps) {
+                try {
+                    Thread.sleep(stepSleepMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    lastFadeOutSteps = recordedSteps
+                    return FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME
+                }
+            }
+        }
+        lastFadeOutSteps = recordedSteps
+        return when {
+            fadeCancelGen.get() != myCancelGen -> FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME
+            transportFadeGen.get() != myGen -> FadeOutcome.SUPERSEDED_BY_FADE_OUT
+            else -> FadeOutcome.COMPLETED
+        }
+    }
+
+    /**
+     * Keeps output gain at zero while WASAPI / BASS ring buffers and RustySynth reverb tails
+     * drain silently, then restores saved channel volumes + reverb without a tail pop-back.
+     */
+    private fun drainSilentlyAndRestoreVolumes(cancelSnapshot: Long) {
+        if (DesktopRustBridge.isRustLoaded) {
+            DesktopAudioEngine.setMasterMusicVolume(0.0f)
+            DesktopAudioEngine.setMusicReverb(0.0f)
+        }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setTransientOutputVolume(0.0f)
+        }
+        val totalWaitMs = fadeDrainWaitMs.coerceIn(0L, 250L)
+        var remaining = totalWaitMs
+        while (remaining > 0L) {
+            if (fadeCancelGen.get() != cancelSnapshot) return
+            val slice = remaining.coerceAtMost(15L)
+            try {
+                Thread.sleep(slice)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+            remaining -= slice
+        }
+        if (fadeCancelGen.get() != cancelSnapshot) return
+        synchronized(fadeStateLock) {
+            if (fadeCancelGen.get() != cancelSnapshot) return
+            isFadingOut = false
+            activeFadeOutGain = -1f
+        }
+        applyCurrentChannelVolumes()
+        applyCurrentReverb()
+    }
+
+    @JvmOverloads
+    fun pause(fadeOut: Boolean = true) {
+        val cancelSnapshot = fadeCancelGen.get()
+        val outcome = if (fadeOut) performSmoothSongFadeOut() else FadeOutcome.SKIPPED
+        if (outcome == FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME ||
+            outcome == FadeOutcome.SUPERSEDED_BY_FADE_OUT
+        ) {
+            return
+        }
+        val didFade = (outcome == FadeOutcome.COMPLETED)
         synchronized(pollerStateLock) {
             stopProgressPoller()
-            DesktopAudioEngine.pause()
+            if (didFade && isUsingBassMidi && DesktopBassMidiSynthesizer.isAvailable) {
+                // Brief settle at 0.0f before pausing BASS stream so mixer outputs silent samples cleanly
+                try { Thread.sleep(35L) } catch (_: InterruptedException) {}
+            }
+            if (isUsingBassMidi) {
+                DesktopBassMidiSynthesizer.pause()
+            } else {
+                DesktopAudioEngine.pause()
+            }
             _playbackState.value = _playbackState.value.copy(isPlaying = false)
+        }
+        if (didFade) {
+            drainSilentlyAndRestoreVolumes(cancelSnapshot)
+        } else {
+            synchronized(fadeStateLock) {
+                isFadingOut = false
+                activeFadeOutGain = -1f
+            }
         }
     }
 
     fun resume() {
+        cancelActiveFadeOut()
+        val myCancelSnapshot = fadeCancelGen.get()
+        val st = _playbackState.value
+        val targetMasterVol = if (st.isMuted) 0.0f else st.volume.coerceIn(0f, 1.5f)
+        val fadeInMs = fadeInDurationMs.coerceIn(0L, 300L)
+        val doFadeIn = fadeInMs > 0L && targetMasterVol > 0.001f
+
         val resumed = synchronized(pollerStateLock) {
-            val ok = DesktopAudioEngine.play()
+            applyCurrentReverb()
+            applyCurrentBassBoost()
+            if (doFadeIn) {
+                if (DesktopRustBridge.isRustLoaded) {
+                    DesktopAudioEngine.setMasterMusicVolume(0.0f)
+                }
+                if (DesktopBassMidiSynthesizer.isAvailable) {
+                    DesktopBassMidiSynthesizer.setTransientOutputVolume(0.0f)
+                }
+            } else {
+                applyCurrentChannelVolumes()
+            }
+            val ok = if (isUsingBassMidi) {
+                DesktopAudioEngine.resetBassPositionAnchor(DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(0L))
+                DesktopBassMidiSynthesizer.play(restoreSavedVolume = !doFadeIn)
+            } else {
+                DesktopAudioEngine.play()
+            }
             if (ok) {
                 _playbackState.value = _playbackState.value.copy(isPlaying = true)
             }
             ok
         }
+
         if (resumed) {
+            if (doFadeIn) {
+                val steps = (fadeInMs / 15L).toInt().coerceIn(3, 12)
+                val stepSleepMs = (fadeInMs / steps).coerceAtLeast(4L)
+                val duckFactor = if (isVocalDuckingEnabled) currentDuckingFactor else 1.0f
+                for (step in 1..steps) {
+                    if (fadeCancelGen.get() != myCancelSnapshot) return
+                    val frac = step.toFloat() / steps.toFloat()
+                    val g = (targetMasterVol * frac).coerceIn(0f, 1.5f)
+                    if (DesktopRustBridge.isRustLoaded) {
+                        DesktopAudioEngine.setMasterMusicVolume(g)
+                    }
+                    if (isUsingBassMidi && DesktopBassMidiSynthesizer.isAvailable) {
+                        val bg = (g * duckFactor).coerceIn(0f, 1.5f)
+                        if (step < steps) {
+                            DesktopBassMidiSynthesizer.slideVolumeTo(bg, stepSleepMs.toInt())
+                        } else {
+                            DesktopBassMidiSynthesizer.setTransientOutputVolume(bg)
+                        }
+                    }
+                    if (step < steps) {
+                        try { Thread.sleep(stepSleepMs) } catch (_: InterruptedException) { break }
+                    }
+                }
+            }
+            if (fadeCancelGen.get() == myCancelSnapshot) {
+                applyCurrentChannelVolumes()
+            }
             startProgressPoller()
+        } else {
+            applyCurrentChannelVolumes()
         }
     }
 
-    fun stop() {
+    @JvmOverloads
+    fun stop(fadeOut: Boolean = true) {
         isCelebratingScore.set(false)
         scoreCelebrationJob?.cancel()
         scoreCelebrationJob = null
+        val cancelSnapshot: Long
+        val outcome: FadeOutcome
+        if (fadeOut) {
+            cancelSnapshot = fadeCancelGen.get()
+            outcome = performSmoothSongFadeOut()
+            if (outcome == FadeOutcome.CANCELLED_BY_RESUME_OR_VOLUME ||
+                outcome == FadeOutcome.SUPERSEDED_BY_FADE_OUT
+            ) {
+                return
+            }
+        } else {
+            cancelActiveFadeOut()
+            cancelSnapshot = fadeCancelGen.get()
+            outcome = FadeOutcome.SKIPPED
+        }
+        val didFade = (outcome == FadeOutcome.COMPLETED)
         synchronized(pollerStateLock) {
             stopProgressPoller()
+            lastLoadedMidiBytes = null
+            if (didFade && isUsingBassMidi && DesktopBassMidiSynthesizer.isAvailable) {
+                try { Thread.sleep(35L) } catch (_: InterruptedException) {}
+            }
             DesktopAudioEngine.stop()
+            if (DesktopRustBridge.isRustLoaded && didFade) {
+                DesktopAudioEngine.triggerAudioPanic()
+            }
+            if (DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.stop()
+                DesktopBassMidiSynthesizer.releaseStream()
+            }
             scoreEngine.configureTrackBattle(
                 enabled = globalDuetEnabled,
                 player1Name = globalDuetP1,
@@ -663,11 +1322,39 @@ class DesktopMidiPlayer(
                 activePartyDare = null
             )
         }
+        if (didFade) {
+            drainSilentlyAndRestoreVolumes(cancelSnapshot)
+        } else {
+            synchronized(fadeStateLock) {
+                isFadingOut = false
+                activeFadeOutGain = -1f
+            }
+            applyCurrentChannelVolumes()
+            applyCurrentReverb()
+        }
+    }
+
+    /**
+     * Cancels the currently active song with a smooth fade-out.
+     */
+    @JvmOverloads
+    fun cancelSong(showHud: Boolean = true): Boolean {
+        val hadActive = _playbackState.value.isPlaying || _playbackState.value.currentSong != null
+        stop(fadeOut = true)
+        if (hadActive && showHud) {
+            showHudMessage("SONG CANCELLED")
+        }
+        return hadActive
     }
 
     fun seek(positionMs: Long) {
         val clampedMs = positionMs.coerceIn(0L, _playbackState.value.durationMs.coerceAtLeast(0L))
-        DesktopAudioEngine.seekMs(clampedMs)
+        if (isUsingBassMidi) {
+            DesktopBassMidiSynthesizer.seekMs(clampedMs)
+            DesktopAudioEngine.resetBassPositionAnchor(DesktopBassMidiSynthesizer.getPositionMs().coerceAtLeast(0L))
+        } else {
+            DesktopAudioEngine.seekMs(clampedMs)
+        }
         val lyrics = _playbackState.value.lyricsData
         val (active, next) = lyrics.getActiveAndNextLines(clampedMs)
         val sweep = active?.getSweepProgress(clampedMs) ?: 0f
@@ -717,7 +1404,17 @@ class DesktopMidiPlayer(
 
     private fun stopSequencerForCelebration() {
         stopProgressPoller()
+        val cancelSnapshot = fadeCancelGen.get()
+        val outcome = performSmoothSongFadeOut()
         DesktopAudioEngine.stop()
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.stop()
+        }
+        if (outcome == FadeOutcome.COMPLETED) {
+            drainSilentlyAndRestoreVolumes(cancelSnapshot)
+        } else {
+            applyCurrentChannelVolumes()
+        }
         _playbackState.value = _playbackState.value.copy(
             isPlaying = false,
             currentPositionMs = 0L,
@@ -733,11 +1430,19 @@ class DesktopMidiPlayer(
                 DesktopAudioEngine.setMelodyMute(ch, true)
             }
         }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            for (ch in 0 until 16) {
+                DesktopBassMidiSynthesizer.setChannelMute(ch, true)
+            }
+        }
     }
 
     fun silenceChannel(ch: Int) {
         if (DesktopRustBridge.isRustLoaded) {
             DesktopAudioEngine.setMelodyMute(ch, true)
+        }
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setChannelMute(ch, true)
         }
     }
 
@@ -746,6 +1451,9 @@ class DesktopMidiPlayer(
         if (_playbackState.value.currentKey != clamped) {
             _playbackState.value = _playbackState.value.copy(currentKey = clamped)
             DesktopAudioEngine.setTranspose(clamped)
+            if (DesktopBassMidiSynthesizer.isAvailable) {
+                DesktopBassMidiSynthesizer.setTranspose(clamped)
+            }
             pitchScorer.updatePlaybackContext(_playbackState.value.currentPositionMs, _playbackState.value.lyricsData, clamped)
             val sign = if (clamped > 0) "+$clamped" else if (clamped < 0) "$clamped" else "ORIGINAL (0)"
             showHudMessage("KEY TRANSPOSE: $sign")
@@ -757,6 +1465,9 @@ class DesktopMidiPlayer(
         _playbackState.value = _playbackState.value.copy(currentTempo = clamped)
         val factor = 1.0f + (clamped * 0.02f)
         DesktopAudioEngine.setTempoScale(factor)
+        if (DesktopBassMidiSynthesizer.isAvailable) {
+            DesktopBassMidiSynthesizer.setSpeed(factor)
+        }
         val pct = clamped * 2
         val sign = if (pct > 0) "+$pct%" else if (pct < 0) "$pct%" else "STANDARD (0%)"
         showHudMessage("TEMPO: $sign")
@@ -765,6 +1476,7 @@ class DesktopMidiPlayer(
     fun setMelodyMute(muted: Boolean) {
         _playbackState.value = _playbackState.value.copy(isMelodyMuted = muted)
         DesktopAudioEngine.setMelodyMute(activeMelodyChannel, muted)
+        applyCurrentChannelVolumes()
         showHudMessage("MELODY GUIDE: ${if (muted) "MUTED (SOLO)" else "ENABLED (GUIDE)"}")
     }
 
@@ -817,6 +1529,7 @@ class DesktopMidiPlayer(
     }
 
     fun setVolume(vol: Float) {
+        cancelActiveFadeOut()
         val clamped = vol.coerceIn(0f, 1.5f)
         _playbackState.value = _playbackState.value.copy(
             volume = clamped,
@@ -826,6 +1539,7 @@ class DesktopMidiPlayer(
     }
 
     fun setMasterMuted(muted: Boolean) {
+        cancelActiveFadeOut()
         _playbackState.value = _playbackState.value.copy(isMuted = muted)
         applyCurrentChannelVolumes()
         showHudMessage(if (muted) "MASTER AUDIO: MUTED" else "MASTER AUDIO: UNMUTED (${(_playbackState.value.volume * 100).toInt()}%)")
@@ -964,7 +1678,7 @@ class DesktopMidiPlayer(
         performanceRecorder.close()
         micFxEngine.close()
         buttonVoiceManager.close()
-        stop()
+        stop(fadeOut = false)
         DesktopAudioEngine.shutdown()
         pitchScorer.stop()
         scope.cancel()
@@ -975,15 +1689,29 @@ class DesktopMidiPlayer(
         val epoch = pollerEpoch.incrementAndGet()
         progressJob = scope.launch {
             while (isActive && pollerEpoch.get() == epoch) {
-                val isPlaying = DesktopAudioEngine.isPlaying()
-                val posMs = DesktopAudioEngine.getPositionMs().coerceAtLeast(0L)
-                val durMs = DesktopAudioEngine.getDurationMs().let {
+                val usingBass = isUsingBassMidi
+                val isPlaying = if (usingBass) {
+                    DesktopBassMidiSynthesizer.isPlaying()
+                } else {
+                    DesktopAudioEngine.isPlaying()
+                }
+                val posMs = (if (usingBass) {
+                    DesktopBassMidiSynthesizer.getPositionMs()
+                } else {
+                    DesktopAudioEngine.getPositionMs()
+                }).coerceAtLeast(0L)
+                val durMs = (if (usingBass) {
+                    DesktopBassMidiSynthesizer.getDurationMs()
+                } else {
+                    DesktopAudioEngine.getDurationMs()
+                }).let {
                     if (it > 0L) it else _playbackState.value.durationMs
                 }
 
                 if (isPlaying) {
                     val lyrics = _playbackState.value.lyricsData
-                    pitchScorer.updatePlaybackContext(posMs, lyrics, _playbackState.value.currentKey)
+                    val livePitchPosMs = DesktopAudioEngine.getPlaybackPositionMs(posMs)
+                    pitchScorer.updatePlaybackContext(livePitchPosMs, lyrics, _playbackState.value.currentKey)
 
                     // Real-time vocal ducking smoothing
                     if (isVocalDuckingEnabled) {
@@ -1033,7 +1761,12 @@ class DesktopMidiPlayer(
                     }
 
                     synchronized(pollerStateLock) {
-                        if (isActive && pollerEpoch.get() == epoch && DesktopAudioEngine.isPlaying()) {
+                        val stillPlaying = if (isUsingBassMidi) {
+                            DesktopBassMidiSynthesizer.isPlaying()
+                        } else {
+                            DesktopAudioEngine.isPlaying()
+                        }
+                        if (isActive && pollerEpoch.get() == epoch && stillPlaying) {
                             _playbackState.value = _playbackState.value.copy(
                                 currentPositionMs = posMs,
                                 durationMs = durMs,
@@ -1047,7 +1780,11 @@ class DesktopMidiPlayer(
                             )
                         }
                     }
-                } else if (pollerEpoch.get() == epoch && _playbackState.value.isPlaying && _playbackState.value.currentPositionMs > 1500L) {
+                } else if (
+                    pollerEpoch.get() == epoch &&
+                    _playbackState.value.isPlaying &&
+                    (_playbackState.value.currentPositionMs > 1500L || (usingBass && DesktopBassMidiSynthesizer.isComplete()))
+                ) {
                     triggerScoreCelebration()
                     break
                 }

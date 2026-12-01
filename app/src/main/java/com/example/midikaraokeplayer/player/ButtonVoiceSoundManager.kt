@@ -9,6 +9,8 @@ import android.util.Log
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * High-performance, low-latency audio manager for numeric keypad button voices (0-9).
@@ -55,6 +57,14 @@ class ButtonVoiceSoundManager(private val context: Context) {
             prefs?.edit()?.putBoolean(KEY_VOICE_ENABLED, value)?.apply()
         }
 
+    private val soundPoolLock = Any()
+    private val fallbackLock = Any()
+    private val fallbackGen = AtomicLong(0L)
+    private val fallbackExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ButtonVoiceFallback").apply { isDaemon = true }
+    }
+    @Volatile
+    private var isReleased = false
     private var soundPool: SoundPool? = null
     private val soundIdMap = ConcurrentHashMap<Char, Int>()
     private val loadedSoundIds = ConcurrentHashMap<Int, Boolean>()
@@ -126,16 +136,21 @@ class ButtonVoiceSoundManager(private val context: Context) {
      * then extracts and loads bundled APK assets into SoundPool.
      */
     fun preloadSounds() {
-        val pool = soundPool ?: return
-        Thread {
+        synchronized(soundPoolLock) {
+            if (isReleased || soundPool == null) return
+        }
+        Thread({
             for (digit in '0'..'9') {
+                if (isReleased) break
                 if (soundIdMap.containsKey(digit)) continue
 
                 // 1. External SD card override
                 val file = findVoiceFile(digit)
                 if (file != null && file.exists() && file.length() > 0) {
                     try {
-                        val soundId = pool.load(file.absolutePath, 1)
+                        val soundId = synchronized(soundPoolLock) {
+                            if (isReleased) 0 else soundPool?.load(file.absolutePath, 1) ?: 0
+                        }
                         if (soundId > 0) {
                             soundIdMap[digit] = soundId
                             continue
@@ -149,7 +164,9 @@ class ButtonVoiceSoundManager(private val context: Context) {
                 try {
                     val cacheFile = getInternalAssetCacheFile(digit)
                     if (cacheFile.exists() && cacheFile.length() > 0L) {
-                        val soundId = pool.load(cacheFile.absolutePath, 1)
+                        val soundId = synchronized(soundPoolLock) {
+                            if (isReleased) 0 else soundPool?.load(cacheFile.absolutePath, 1) ?: 0
+                        }
                         if (soundId > 0) {
                             soundIdMap[digit] = soundId
                             continue
@@ -159,7 +176,7 @@ class ButtonVoiceSoundManager(private val context: Context) {
                     Log.e(TAG, "Error loading cached asset voice for digit $digit", e)
                 }
             }
-        }.start()
+        }, "ButtonVoicePreloader").start()
     }
 
     /**
@@ -294,34 +311,70 @@ class ButtonVoiceSoundManager(private val context: Context) {
     }
 
     private fun playFallback(digit: Char) {
-        val file = findVoiceFile(digit) ?: getInternalAssetCacheFile(digit)
-        if (!file.exists() || file.length() == 0L) return
-        try {
-            fallbackPlayer?.reset()
-            fallbackPlayer?.release()
-            fallbackPlayer = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                        .build()
-                )
-                FileInputStream(file).use { fis ->
-                    setDataSource(fis.fd, 0L, file.length())
-                }
-                setVolume(1.0f, 1.0f)
-                setOnCompletionListener { mp ->
-                    mp.reset()
-                    mp.release()
-                    if (fallbackPlayer == mp) {
-                        fallbackPlayer = null
+        if (isReleased || fallbackExecutor.isShutdown) return
+        val myGen = fallbackGen.incrementAndGet()
+        runCatching {
+            fallbackExecutor.execute {
+                if (isReleased || fallbackGen.get() != myGen) return@execute
+                val file = findVoiceFile(digit) ?: getInternalAssetCacheFile(digit)
+                if (!file.exists() || file.length() == 0L) return@execute
+                var player: MediaPlayer? = null
+                try {
+                    player = MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                                .build()
+                        )
+                        FileInputStream(file).use { fis ->
+                            setDataSource(fis.fd, 0L, file.length())
+                        }
+                        setVolume(1.0f, 1.0f)
+                        setOnCompletionListener { mp ->
+                            synchronized(fallbackLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (fallbackPlayer === mp) {
+                                    fallbackPlayer = null
+                                }
+                            }
+                        }
+                        setOnErrorListener { mp, _, _ ->
+                            synchronized(fallbackLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (fallbackPlayer === mp) {
+                                    fallbackPlayer = null
+                                }
+                            }
+                            true
+                        }
+                        prepare()
                     }
+                    synchronized(fallbackLock) {
+                        if (isReleased || fallbackGen.get() != myGen) {
+                            runCatching { player.release() }
+                            return@execute
+                        }
+                        runCatching {
+                            fallbackPlayer?.let { prev ->
+                                if (prev.isPlaying) prev.stop()
+                                prev.reset()
+                                prev.release()
+                            }
+                        }
+                        fallbackPlayer = player
+                        player.start()
+                    }
+                } catch (e: Exception) {
+                    runCatching { player?.release() }
+                    synchronized(fallbackLock) {
+                        if (fallbackPlayer === player) fallbackPlayer = null
+                    }
+                    Log.e(TAG, "Fallback MediaPlayer failed for digit $digit: ${file.absolutePath}", e)
                 }
-                prepare()
-                start()
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Fallback MediaPlayer failed for digit $digit: ${file.absolutePath}", e)
         }
     }
 
@@ -329,18 +382,21 @@ class ButtonVoiceSoundManager(private val context: Context) {
      * Stops any currently playing button voice sound.
      */
     fun stopCurrentVoice() {
+        fallbackGen.incrementAndGet()
         try {
             if (currentStreamId != 0) {
                 soundPool?.stop(currentStreamId)
                 currentStreamId = 0
             }
-            fallbackPlayer?.let { player ->
-                if (player.isPlaying) {
-                    player.stop()
+            synchronized(fallbackLock) {
+                fallbackPlayer?.let { player ->
+                    if (player.isPlaying) {
+                        player.stop()
+                    }
+                    player.reset()
+                    player.release()
+                    fallbackPlayer = null
                 }
-                player.reset()
-                player.release()
-                fallbackPlayer = null
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping current voice", e)
@@ -351,14 +407,18 @@ class ButtonVoiceSoundManager(private val context: Context) {
      * Releases all SoundPool and MediaPlayer resources.
      */
     fun release() {
+        isReleased = true
         stopCurrentVoice()
-        try {
-            soundPool?.release()
-            soundPool = null
-            soundIdMap.clear()
-            loadedSoundIds.clear()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing ButtonVoiceSoundManager", e)
+        runCatching { fallbackExecutor.shutdownNow() }
+        synchronized(soundPoolLock) {
+            try {
+                soundPool?.release()
+                soundPool = null
+                soundIdMap.clear()
+                loadedSoundIds.clear()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing ButtonVoiceSoundManager", e)
+            }
         }
     }
 }

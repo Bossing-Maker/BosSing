@@ -17,24 +17,30 @@ android {
         versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     signingConfigs {
         create("release") {
             val envPath = System.getenv("KEYSTORE_FILE")
+            val ksPassword = System.getenv("KEYSTORE_PASSWORD")
+            val ksAlias = System.getenv("KEY_ALIAS")
+            val ksKeyPassword = System.getenv("KEY_PASSWORD")
             val ksFile = when {
                 !envPath.isNullOrBlank() && File(envPath).isAbsolute -> File(envPath)
                 !envPath.isNullOrBlank() && rootProject.file(envPath).exists() -> rootProject.file(envPath)
                 !envPath.isNullOrBlank() && file(envPath).exists() -> file(envPath)
-                rootProject.file("bossing-release.jks").exists() -> rootProject.file("bossing-release.jks")
-                file("bossing-release.jks").exists() -> file("bossing-release.jks")
                 else -> null
             }
-            if (ksFile != null && ksFile.exists()) {
+            if (ksFile != null && ksFile.exists() &&
+                !ksPassword.isNullOrBlank() && !ksAlias.isNullOrBlank() && !ksKeyPassword.isNullOrBlank()
+            ) {
                 storeFile = ksFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "bossing123"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "bossing"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "bossing123"
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
             }
         }
     }
@@ -44,6 +50,7 @@ android {
             optimization {
                 enable = true
             }
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

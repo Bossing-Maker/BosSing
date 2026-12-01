@@ -56,6 +56,8 @@ object BosSingZipExtractor {
 
         return try {
             if (!targetDir.exists()) targetDir.mkdirs()
+            val canonicalTargetDir = targetDir.canonicalFile
+            val canonicalTargetPrefix = canonicalTargetDir.path + File.separator
 
             ZipFile(zipFile).use { zf ->
                 val totalEntries = zf.size().coerceAtLeast(1)
@@ -66,23 +68,31 @@ object BosSingZipExtractor {
                 while (entriesEnum.hasMoreElements()) {
                     val entry = entriesEnum.nextElement()
                     val rawName = entry.name.replace('\\', '/')
-                    val entryName = rawName.removePrefix("BosSing/").removePrefix("/")
+                    val entryName = rawName.removePrefix("BosSing/").trimStart('/')
 
-                    if (entryName.isNotBlank() && !entryName.contains("..")) {
-                        val outFile = File(targetDir, entryName)
-                        val parent = outFile.parentFile
+                    if (entryName.isNotBlank()) {
+                        val outFile = File(canonicalTargetDir, entryName)
+                        val canonicalOut = outFile.canonicalFile
+                        val isContained = canonicalOut.path.startsWith(canonicalTargetPrefix) ||
+                            (entry.isDirectory && canonicalOut.path == canonicalTargetDir.path)
+                        if (!isContained) {
+                            Log.e(TAG, "Blocked Zip Slip path traversal entry: $rawName")
+                            throw SecurityException("Blocked unsafe zip entry path: $rawName")
+                        }
+
+                        val parent = canonicalOut.parentFile
                         if (parent != null && !parent.exists()) {
                             parent.mkdirs()
                         }
 
                         if (entry.isDirectory) {
-                            outFile.mkdirs()
+                            canonicalOut.mkdirs()
                         } else {
-                            if (outFile.exists()) {
-                                runCatching { outFile.delete() }
+                            if (canonicalOut.exists()) {
+                                runCatching { canonicalOut.delete() }
                             }
                             zf.getInputStream(entry).use { input ->
-                                FileOutputStream(outFile).use { fos ->
+                                FileOutputStream(canonicalOut).use { fos ->
                                     var len: Int
                                     while (input.read(buffer).also { len = it } > 0) {
                                         fos.write(buffer, 0, len)
@@ -112,6 +122,8 @@ object BosSingZipExtractor {
     ): Boolean {
         return try {
             if (!targetDir.exists()) targetDir.mkdirs()
+            val canonicalTargetDir = targetDir.canonicalFile
+            val canonicalTargetPrefix = canonicalTargetDir.path + File.separator
 
             ZipInputStream(inputStream).use { zis ->
                 var entry: ZipEntry? = zis.nextEntry
@@ -120,21 +132,29 @@ object BosSingZipExtractor {
 
                 while (entry != null) {
                     val rawName = entry.name.replace('\\', '/')
-                    val entryName = rawName.removePrefix("BosSing/").removePrefix("/")
-                    if (entryName.isNotBlank() && !entryName.contains("..")) {
-                        val outFile = File(targetDir, entryName)
-                        val parent = outFile.parentFile
+                    val entryName = rawName.removePrefix("BosSing/").trimStart('/')
+                    if (entryName.isNotBlank()) {
+                        val outFile = File(canonicalTargetDir, entryName)
+                        val canonicalOut = outFile.canonicalFile
+                        val isContained = canonicalOut.path.startsWith(canonicalTargetPrefix) ||
+                            (entry.isDirectory && canonicalOut.path == canonicalTargetDir.path)
+                        if (!isContained) {
+                            Log.e(TAG, "Blocked Zip Slip path traversal stream entry: $rawName")
+                            throw SecurityException("Blocked unsafe zip stream entry path: $rawName")
+                        }
+
+                        val parent = canonicalOut.parentFile
                         if (parent != null && !parent.exists()) {
                             parent.mkdirs()
                         }
 
                         if (entry.isDirectory) {
-                            outFile.mkdirs()
+                            canonicalOut.mkdirs()
                         } else {
-                            if (outFile.exists()) {
-                                runCatching { outFile.delete() }
+                            if (canonicalOut.exists()) {
+                                runCatching { canonicalOut.delete() }
                             }
-                            FileOutputStream(outFile).use { fos ->
+                            FileOutputStream(canonicalOut).use { fos ->
                                 var len: Int
                                 while (zis.read(buffer).also { len = it } > 0) {
                                     fos.write(buffer, 0, len)

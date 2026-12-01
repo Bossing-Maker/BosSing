@@ -23,7 +23,7 @@ class BgvManager(private val context: Context) {
         private set
 
     init {
-        refreshVideoList()
+        purgeStaleExtractedBgvs()
     }
 
     /**
@@ -121,10 +121,6 @@ class BgvManager(private val context: Context) {
         isMp4KaraokeMode = false
     )
 
-    init {
-        purgeStaleExtractedBgvs()
-    }
-
     /**
      * Purges any legacy video files copied to internal filesDir in prior versions to save flash storage.
      */
@@ -152,9 +148,9 @@ class BgvManager(private val context: Context) {
     fun getDefaultSongBgv(): VideoBackgroundInfo = defaultBundledBgvInfo
 
     /**
-     * Retrieves the official animated "Select A Song" stage banner video URI directly from uncompressed assets.
+     * Retrieves the official default stage banner video URI directly from uncompressed assets.
      */
-    fun getSelectASongBannerUri(): Uri = Uri.parse("asset:///defaultbgv/select_a_song.mp4")
+    fun getSelectASongBannerUri(): Uri = Uri.parse("asset:///defaultbgv/cyber_punk.mp4")
 
     fun getDefaultLandscapeBgv(): VideoBackgroundInfo = defaultBundledBgvInfo
     fun getDefaultPortraitBgv(): VideoBackgroundInfo = defaultBundledBgvInfo

@@ -160,7 +160,7 @@ object BosSingDirectoryManager {
                                BOSSING SINGER PERFORMANCE RECORDINGS DIRECTORY
                     ===================================================================
 
-                    Live singer performances recorded during karaoke sessions are saved here as .mp3 files.
+                    Live singer performances recorded during karaoke sessions are saved here as .wav files.
                     """.trimIndent()
                 )
 

@@ -134,6 +134,7 @@ fun SongLibraryDialog(
 ) {
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var searchQuery by remember { mutableStateOf("") }
+    var debouncedSearchQuery by remember { mutableStateOf("") }
     var sortOption by remember { mutableStateOf(SongSortOption.TITLE_ASC) }
     var showSortMenu by remember { mutableStateOf(false) }
     var songToDelete by remember { mutableStateOf<SongItem?>(null) }
@@ -147,6 +148,15 @@ fun SongLibraryDialog(
         } catch (_: Exception) {}
     }
 
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank()) {
+            debouncedSearchQuery = searchQuery
+        } else {
+            kotlinx.coroutines.delay(130L)
+            debouncedSearchQuery = searchQuery
+        }
+    }
+
     // Observe library StateFlows so any additions, deletions, queue changes, or favorites immediately trigger recomposition
     val songs by libraryManager.songs.collectAsState()
     val queue by libraryManager.queue.collectAsState()
@@ -158,7 +168,7 @@ fun SongLibraryDialog(
 
     val displayedSongs by produceState<List<SongItem>>(
         initialValue = emptyList(),
-        searchQuery,
+        debouncedSearchQuery,
         selectedTab,
         sortOption,
         songs,
@@ -171,7 +181,7 @@ fun SongLibraryDialog(
     ) {
         value = withContext(Dispatchers.Default) {
             libraryManager.getFilteredSongs(
-                query = searchQuery,
+                query = debouncedSearchQuery,
                 tab = selectedTab,
                 sort = sortOption
             )
@@ -647,7 +657,8 @@ fun SongLibraryDialog(
                     ) {
                         itemsIndexed(
                             displayedSongs,
-                            key = { index, song -> if (selectedTab == SongLibraryTab.QUEUE) "${song.id}_$index" else song.id }
+                            key = { index, song -> if (selectedTab == SongLibraryTab.QUEUE) "${song.id}_$index" else song.id },
+                            contentType = { _, _ -> if (selectedTab == SongLibraryTab.QUEUE) "queue_song" else "song" }
                         ) { index, song ->
                             SongListItem(
                                 index = index,

@@ -256,18 +256,28 @@ class DjSoundboardManager(
         }
     }
 
+    private val loadLock = Any()
+    @Volatile
+    private var isSoundsLoaded = false
+    @Volatile
     private var soundPool: SoundPool? = null
     private val soundIdMap = ConcurrentHashMap<String, Int>()
     private val soundFileMap = ConcurrentHashMap<String, File>()
     private val loadedSoundIds = ConcurrentHashMap<Int, Boolean>()
     private val availableSounds = CopyOnWriteArrayList<String>()
+    private val activeFallbackPlayers = CopyOnWriteArrayList<MediaPlayer>()
+    private val initExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "DjSoundboardWorker").apply { isDaemon = true }
+    }
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
 
     init {
-        initSoundPool()
+        initExecutor.execute {
+            initSoundPool()
+            loadSounds()
+        }
         initTextToSpeech()
-        loadSounds()
     }
 
     private fun initSoundPool() {
@@ -362,27 +372,51 @@ class DjSoundboardManager(
     /**
      * Dynamically loads all detected `.mp3` files into SoundPool.
      */
-    fun loadSounds() {
-        soundIdMap.clear()
-        soundFileMap.clear()
-        availableSounds.clear()
-
-        val mp3Files = scanSoundFiles()
-        if (mp3Files.isNotEmpty()) {
-            for (file in mp3Files) {
-                val title = file.nameWithoutExtension.trim()
-                val key = title.lowercase()
-                soundFileMap[key] = file
-                availableSounds.add(title)
-                loadToSoundPool(key, file)
+    fun loadSounds(forceReload: Boolean = false) {
+        synchronized(loadLock) {
+            if (!forceReload && isSoundsLoaded && soundIdMap.isNotEmpty()) {
+                return
             }
-        } else {
-            // Fallback to standard soundboard names if storage is empty
-            val defaultNames = listOf("2beses", "buseng", "buzzer", "fahhh", "horn", "iyot", "kupal", "laugh")
-            availableSounds.addAll(defaultNames)
-            generateAirhornWav(context.cacheDir)?.let { loadToSoundPool("horn", it) }
-            generateRimshotWav(context.cacheDir)?.let { loadToSoundPool("buzzer", it) }
-            generateLaughWav(context.cacheDir)?.let { loadToSoundPool("laugh", it) }
+            val sp = soundPool
+            if (sp != null && soundIdMap.isNotEmpty()) {
+                for (oldId in soundIdMap.values) {
+                    runCatching { sp.unload(oldId) }
+                }
+            }
+            soundIdMap.clear()
+            loadedSoundIds.clear()
+            soundFileMap.clear()
+            availableSounds.clear()
+
+            val mp3Files = scanSoundFiles()
+            if (mp3Files.isNotEmpty()) {
+                for (file in mp3Files) {
+                    val title = file.nameWithoutExtension.trim()
+                    val key = title.lowercase()
+                    soundFileMap[key] = file
+                    availableSounds.add(title)
+                    loadToSoundPool(key, file)
+                }
+            } else {
+                // Fallback to clean procedural soundboard effects if storage is empty
+                val defaultNames = listOf("airhorn", "buzzer", "laugh")
+                availableSounds.addAll(defaultNames)
+                generateAirhornWav(context.cacheDir)?.let {
+                    soundFileMap["airhorn"] = it
+                    soundFileMap["horn"] = it
+                    loadToSoundPool("airhorn", it)
+                    loadToSoundPool("horn", it)
+                }
+                generateRimshotWav(context.cacheDir)?.let {
+                    soundFileMap["buzzer"] = it
+                    loadToSoundPool("buzzer", it)
+                }
+                generateLaughWav(context.cacheDir)?.let {
+                    soundFileMap["laugh"] = it
+                    loadToSoundPool("laugh", it)
+                }
+            }
+            isSoundsLoaded = true
         }
     }
 
@@ -404,7 +438,7 @@ class DjSoundboardManager(
     }
 
     /**
-     * Plays a sound effect instantly by file title (e.g. "2beses", "buseng", "horn").
+     * Plays a sound effect instantly by file title (e.g. "airhorn", "buzzer", "laugh").
      * First attempts ultra-low latency (<20ms) SoundPool playback.
      * If SoundPool has not finished buffering or fails, falls back to direct MediaPlayer playback.
      */
@@ -413,7 +447,7 @@ class DjSoundboardManager(
 
         // 1. Try SoundPool playback first
         val spId = soundIdMap[cleanKey]
-        if (spId != null) {
+        if (spId != null && loadedSoundIds[spId] == true) {
             try {
                 val streamId = soundPool?.play(spId, 1.0f, 1.0f, 1, 0, 1.0f) ?: 0
                 if (streamId > 0) return true
@@ -425,8 +459,9 @@ class DjSoundboardManager(
         // 2. Direct MediaPlayer playback on file
         val file = soundFileMap[cleanKey] ?: findSoundFile("$cleanKey.mp3") ?: findSoundFile(soundId)
         if (file != null && file.exists()) {
+            var player: MediaPlayer? = null
             try {
-                MediaPlayer().apply {
+                player = MediaPlayer().apply {
                     setDataSource(file.absolutePath)
                     setAudioAttributes(
                         AudioAttributes.Builder()
@@ -434,16 +469,25 @@ class DjSoundboardManager(
                             .setUsage(AudioAttributes.USAGE_GAME)
                             .build()
                     )
-                    setOnCompletionListener { it.release() }
+                    setOnCompletionListener { mp ->
+                        activeFallbackPlayers.remove(mp)
+                        runCatching { mp.reset() }
+                        runCatching { mp.release() }
+                    }
                     setOnErrorListener { mp, _, _ ->
-                        mp.release()
+                        activeFallbackPlayers.remove(mp)
+                        runCatching { mp.reset() }
+                        runCatching { mp.release() }
                         true
                     }
                     prepare()
+                    activeFallbackPlayers.add(this)
                     start()
                 }
                 return true
             } catch (e: Exception) {
+                player?.let { activeFallbackPlayers.remove(it) }
+                runCatching { player?.release() }
                 Log.w(TAG, "MediaPlayer fallback error for ${file.name}: ${e.message}")
             }
         }
@@ -496,9 +540,19 @@ class DjSoundboardManager(
             soundPool?.autoPause()
             tts?.stop()
         } catch (_: Exception) {}
+        activeFallbackPlayers.forEach { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+                mp.reset()
+                mp.release()
+            }
+        }
+        activeFallbackPlayers.clear()
     }
 
     fun release() {
+        stopSound()
+        runCatching { initExecutor.shutdownNow() }
         try {
             soundPool?.release()
             soundPool = null

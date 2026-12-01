@@ -3,11 +3,11 @@ package com.example.midikaraokeplayer.player
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
-import android.net.Uri
 import android.util.Log
 import com.example.midikaraokeplayer.model.ScoringDifficulty
 import java.io.File
 import java.io.FileInputStream
+import java.util.concurrent.Executors
 
 /**
  * Manages playback of Karaoke Score sound effects and instant Cheer/Applause audio.
@@ -42,7 +42,15 @@ class ScoreSoundManager(private val context: Context) {
             prefs.edit().putBoolean("low_score_sound_enabled", value).apply()
         }
 
+    private val playerLock = Any()
     private var mediaPlayer: MediaPlayer? = null
+    @Volatile
+    private var playbackGeneration: Long = 0L
+    private val soundExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ScoreSoundWorker").apply {
+            isDaemon = true
+        }
+    }
 
     /**
      * Finds a sound file in BosSing/Score Sounds/ or BosSing/Score Sound/ across storage locations.
@@ -50,16 +58,19 @@ class ScoreSoundManager(private val context: Context) {
     fun findSoundFile(fileName: String): File? {
         val candidates = mutableListOf<File>()
 
-        // 1. Standard internal/emulated storage paths
+        // 1. Standard internal/emulated storage paths (check ScoreSound, Score Sounds, and Score Sound)
+        candidates.add(File("/storage/emulated/0/BosSing/ScoreSound", fileName))
         candidates.add(File("/storage/emulated/0/BosSing/Score Sounds", fileName))
         candidates.add(File("/storage/emulated/0/BosSing/Score Sound", fileName))
         candidates.add(File("/storage/emulated/0/BosSing", fileName))
+        candidates.add(File("/sdcard/BosSing/ScoreSound", fileName))
         candidates.add(File("/sdcard/BosSing/Score Sounds", fileName))
         candidates.add(File("/sdcard/BosSing/Score Sound", fileName))
         candidates.add(File("/sdcard/BosSing", fileName))
 
         // 2. Android external storage directory
         android.os.Environment.getExternalStorageDirectory()?.let { root ->
+            candidates.add(File(root, "BosSing/ScoreSound/$fileName"))
             candidates.add(File(root, "BosSing/Score Sounds/$fileName"))
             candidates.add(File(root, "BosSing/Score Sound/$fileName"))
             candidates.add(File(root, "BosSing/$fileName"))
@@ -69,6 +80,7 @@ class ScoreSoundManager(private val context: Context) {
         context.getExternalFilesDirs(null).filterNotNull().forEach { extDir ->
             val rootPath = extDir.absolutePath.substringBefore("/Android/data")
             if (rootPath.isNotEmpty()) {
+                candidates.add(File(rootPath, "BosSing/ScoreSound/$fileName"))
                 candidates.add(File(rootPath, "BosSing/Score Sounds/$fileName"))
                 candidates.add(File(rootPath, "BosSing/Score Sound/$fileName"))
                 candidates.add(File(rootPath, "BosSing/$fileName"))
@@ -77,6 +89,7 @@ class ScoreSoundManager(private val context: Context) {
 
         // 4. App-specific directories fallback
         context.getExternalFilesDir(null)?.let {
+            candidates.add(File(it, "BosSing/ScoreSound/$fileName"))
             candidates.add(File(it, "BosSing/Score Sounds/$fileName"))
             candidates.add(File(it, "BosSing/$fileName"))
         }
@@ -89,6 +102,8 @@ class ScoreSoundManager(private val context: Context) {
 
         // Case-insensitive fallback
         for (dirPath in listOf(
+            "/storage/emulated/0/BosSing/ScoreSound",
+            "/sdcard/BosSing/ScoreSound",
             "/storage/emulated/0/BosSing/Score Sounds",
             "/sdcard/BosSing/Score Sounds",
             "/storage/emulated/0/BosSing",
@@ -105,67 +120,142 @@ class ScoreSoundManager(private val context: Context) {
     }
 
     /**
-     * Plays a sound file cleanly with USAGE_ASSISTANCE_SONIFICATION / USAGE_MEDIA.
+     * Plays a sound file off the UI thread with generation-checked synchronization.
      */
-    private fun playFile(file: File, volume: Float = 1.0f) {
-        stopSound()
-        try {
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
-                )
-                FileInputStream(file).use { fis ->
-                    setDataSource(fis.fd, 0L, file.length())
-                }
-                setVolume(volume, volume)
-                setOnCompletionListener { mp ->
-                    mp.reset()
-                    mp.release()
-                    if (mediaPlayer == mp) {
-                        mediaPlayer = null
+    private fun playFileAsync(file: File, volume: Float = 1.0f) {
+        val myGen: Long
+        synchronized(playerLock) {
+            stopSoundLocked()
+            myGen = ++playbackGeneration
+        }
+        if (soundExecutor.isShutdown) return
+        runCatching {
+            soundExecutor.execute {
+                var player: MediaPlayer? = null
+                try {
+                    player = MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .build()
+                        )
+                        FileInputStream(file).use { fis ->
+                            setDataSource(fis.fd, 0L, file.length())
+                        }
+                        setVolume(volume, volume)
+                        setOnCompletionListener { mp ->
+                            synchronized(playerLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (mediaPlayer === mp) {
+                                    mediaPlayer = null
+                                }
+                            }
+                        }
+                        setOnErrorListener { mp, _, _ ->
+                            synchronized(playerLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (mediaPlayer === mp) {
+                                    mediaPlayer = null
+                                }
+                            }
+                            true
+                        }
+                        prepare()
                     }
+                    synchronized(playerLock) {
+                        if (playbackGeneration != myGen) {
+                            runCatching { player.release() }
+                            return@execute
+                        }
+                        stopSoundLocked(incrementGen = false)
+                        mediaPlayer = player
+                        player.start()
+                    }
+                } catch (e: Exception) {
+                    runCatching { player?.release() }
+                    synchronized(playerLock) {
+                        if (mediaPlayer === player) mediaPlayer = null
+                    }
+                    Log.e(TAG, "Error playing sound file: ${file.absolutePath}", e)
                 }
-                prepare()
-                start()
             }
-            mediaPlayer = player
-        } catch (e: Exception) {
-            Log.e(TAG, "Error playing sound file: ${file.absolutePath}", e)
+        }
+    }
+
+    private fun assetExists(assetPath: String): Boolean {
+        return try {
+            context.assets.openFd(assetPath).use { true }
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun playAsset(assetPath: String, volume: Float = 1.0f): Boolean {
-        stopSound()
-        return try {
-            val afd = context.assets.openFd(assetPath)
-            val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
-                )
-                setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                afd.close()
-                setVolume(volume, volume)
-                setOnCompletionListener { mp ->
-                    mp.reset()
-                    mp.release()
-                    if (mediaPlayer == mp) {
-                        mediaPlayer = null
+        if (!assetExists(assetPath)) return false
+        val myGen: Long
+        synchronized(playerLock) {
+            stopSoundLocked()
+            myGen = ++playbackGeneration
+        }
+        if (soundExecutor.isShutdown) return false
+        runCatching {
+            soundExecutor.execute {
+                var player: MediaPlayer? = null
+                try {
+                    player = MediaPlayer()
+                    context.assets.openFd(assetPath).use { afd ->
+                        player.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .build()
+                        )
+                        player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                    }
+                    player.apply {
+                        setVolume(volume, volume)
+                        setOnCompletionListener { mp ->
+                            synchronized(playerLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (mediaPlayer === mp) {
+                                    mediaPlayer = null
+                                }
+                            }
+                        }
+                        setOnErrorListener { mp, _, _ ->
+                            synchronized(playerLock) {
+                                runCatching { mp.reset() }
+                                runCatching { mp.release() }
+                                if (mediaPlayer === mp) {
+                                    mediaPlayer = null
+                                }
+                            }
+                            true
+                        }
+                        prepare()
+                    }
+                    synchronized(playerLock) {
+                        if (playbackGeneration != myGen) {
+                            runCatching { player.release() }
+                            return@execute
+                        }
+                        stopSoundLocked(incrementGen = false)
+                        mediaPlayer = player
+                        player.start()
+                    }
+                } catch (_: Exception) {
+                    runCatching { player?.release() }
+                    synchronized(playerLock) {
+                        if (mediaPlayer === player) mediaPlayer = null
                     }
                 }
-                prepare()
-                start()
             }
-            mediaPlayer = player
-            true
-        } catch (_: Exception) {
-            false
         }
+        return true
     }
 
     /**
@@ -176,7 +266,7 @@ class ScoreSoundManager(private val context: Context) {
         // 1. External SD Card Override (/sdcard/BosSing/ScoreSound/)
         val externalFile = findSoundFile(fileName)
         if (externalFile != null) {
-            playFile(externalFile, volume)
+            playFileAsync(externalFile, volume)
             return true
         }
 
@@ -214,7 +304,7 @@ class ScoreSoundManager(private val context: Context) {
         // 1. External SD Card Override (/sdcard/BosSing/SoundFX/)
         val externalFile = findReactionFile(fileName)
         if (externalFile != null) {
-            playFile(externalFile, volume)
+            playFileAsync(externalFile, volume)
             return true
         }
 
@@ -292,10 +382,10 @@ class ScoreSoundManager(private val context: Context) {
         Log.w(TAG, "Score sound file not found for score $score (searched $targetNames)")
     }
 
-    /**
-     * Stops any currently playing score or cheer sound.
-     */
-    fun stopSound() {
+    private fun stopSoundLocked(incrementGen: Boolean = true) {
+        if (incrementGen) {
+            playbackGeneration++
+        }
         try {
             mediaPlayer?.let { player ->
                 if (player.isPlaying) {
@@ -312,9 +402,17 @@ class ScoreSoundManager(private val context: Context) {
     }
 
     /**
+     * Stops any currently playing score or cheer sound.
+     */
+    fun stopSound() = synchronized(playerLock) {
+        stopSoundLocked()
+    }
+
+    /**
      * Releases media resources.
      */
     fun release() {
         stopSound()
+        runCatching { soundExecutor.shutdownNow() }
     }
 }

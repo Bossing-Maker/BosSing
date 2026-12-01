@@ -1,6 +1,9 @@
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.zip.ZipInputStream
 import javax.inject.Inject
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.file.DirectoryProperty
@@ -21,7 +24,7 @@ kotlin {
 
 application {
     mainClass.set("com.example.midikaraokeplayer.desktop.MainKt")
-    applicationDefaultJvmArgs = listOf("-Xms128m", "-Xmx1024m")
+    applicationDefaultJvmArgs = listOf("-Xms128m", "-Xmx1024m", "-Dsun.java2d.d3d=false", "-Dsun.java2d.noddraw=true")
 }
 
 dependencies {
@@ -30,6 +33,7 @@ dependencies {
     implementation("org.json:json:20240303")
     implementation("org.xerial:sqlite-jdbc:3.46.0.0")
     implementation("javazoom:jlayer:1.0.1")
+    implementation("net.java.dev.jna:jna:5.19.1")
     implementation("org.openjfx:javafx-base:17.0.10:win")
     implementation("org.openjfx:javafx-graphics:17.0.10:win")
     implementation("org.openjfx:javafx-controls:17.0.10:win")
@@ -317,8 +321,8 @@ tasks.named<CreateStartScripts>("startScripts") {
                 "for %%i in (\"%APP_HOME%\") do set APP_HOME=%%~fi\r\ncd /d \"%APP_HOME%\""
             )
             content = content.replace(
-                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\"",
-                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\" \"-Dbossing.app.dir=%APP_HOME%\""
+                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\" \"-Dsun.java2d.d3d=false\" \"-Dsun.java2d.noddraw=true\"",
+                "set DEFAULT_JVM_OPTS=\"-Xms128m\" \"-Xmx1024m\" \"-Dsun.java2d.d3d=false\" \"-Dsun.java2d.noddraw=true\" \"-Dbossing.app.dir=%APP_HOME%\""
             )
             content = content.replace(
                 "@rem Find java.exe\r\nif defined JAVA_HOME goto findJavaFromJavaHome",
@@ -348,6 +352,8 @@ tasks.named<CreateStartScripts>("startScripts") {
 }
 
 val rustReleaseDir = layout.projectDirectory.dir("../rust_core/target/release")
+val bassLibsDir = layout.projectDirectory.dir("libs/x64")
+val bassRootDir = layout.projectDirectory
 
 distributions {
     main {
@@ -357,6 +363,20 @@ distributions {
             }
             from(rustReleaseDir) {
                 include("rust_core.dll", "librust_core.so", "librust_core.dylib")
+                into("bin")
+            }
+            from(bassLibsDir) {
+                include("bass.dll", "bassmidi.dll", "libbass.so", "libbassmidi.so", "libbass.dylib", "libbassmidi.dylib")
+            }
+            from(bassLibsDir) {
+                include("bass.dll", "bassmidi.dll", "libbass.so", "libbassmidi.so", "libbass.dylib", "libbassmidi.dylib")
+                into("bin")
+            }
+            from(bassRootDir) {
+                include("bass.dll", "bassmidi.dll")
+            }
+            from(bassRootDir) {
+                include("bass.dll", "bassmidi.dll")
                 into("bin")
             }
         }
@@ -394,13 +414,92 @@ val copyRustDll = tasks.register<Copy>("copyRustDll") {
     into(layout.buildDirectory.dir("install/desktop/bin"))
 }
 
+val copyBassDlls = tasks.register<Copy>("copyBassDlls") {
+    into(layout.buildDirectory.dir("install/desktop"))
+    from(bassLibsDir) {
+        include("bass.dll", "bassmidi.dll", "libbass.so", "libbassmidi.so", "libbass.dylib", "libbassmidi.dylib")
+    }
+    from(bassRootDir) {
+        include("bass.dll", "bassmidi.dll")
+    }
+    into("bin") {
+        from(bassLibsDir) {
+            include("bass.dll", "bassmidi.dll", "libbass.so", "libbassmidi.so", "libbass.dylib", "libbassmidi.dylib")
+        }
+        from(bassRootDir) {
+            include("bass.dll", "bassmidi.dll")
+        }
+    }
+}
+
+tasks.register("fetchBassDlls") {
+    group = "audio"
+    description = "Downloads official Un4seen Win64 bass.dll and bassmidi.dll into desktop/libs/x64/"
+    val targetLibsDir = bassLibsDir.asFile
+
+    doLast {
+        val outDir = targetLibsDir
+        outDir.mkdirs()
+
+        fun isWin64Pe(bytes: ByteArray): Boolean {
+            if (bytes.size < 512) return false
+            if ((bytes[0].toInt() and 0xFF) != 0x4D || (bytes[1].toInt() and 0xFF) != 0x5A) return false
+            val peOff = (bytes[0x3C].toInt() and 0xFF) or
+                ((bytes[0x3D].toInt() and 0xFF) shl 8) or
+                ((bytes[0x3E].toInt() and 0xFF) shl 16) or
+                ((bytes[0x3F].toInt() and 0xFF) shl 24)
+            if (peOff <= 0 || peOff + 6 >= bytes.size) return false
+            if (bytes[peOff] != 'P'.code.toByte() || bytes[peOff + 1] != 'E'.code.toByte() || bytes[peOff + 2] != 0.toByte() || bytes[peOff + 3] != 0.toByte()) return false
+            val machine = (bytes[peOff + 4].toInt() and 0xFF) or ((bytes[peOff + 5].toInt() and 0xFF) shl 8)
+            return machine == 0x8664
+        }
+
+        fun fetchDllFromZip(zipUrl: String, dllName: String) {
+            val destFile = File(outDir, dllName)
+            println("Downloading $dllName from $zipUrl ...")
+            val conn = (URI(zipUrl).toURL().openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "BosSingKaraokePC-Gradle/1.0")
+            }
+            conn.inputStream.use { rawIn ->
+                ZipInputStream(rawIn).use { zis ->
+                    var entry = zis.nextEntry
+                    var found = false
+                    while (entry != null) {
+                        val norm = entry.name.replace('\\', '/').trimStart('/')
+                        if (!entry.isDirectory && norm.equals("x64/$dllName", ignoreCase = true)) {
+                            val bytes = zis.readBytes()
+                            if (!isWin64Pe(bytes)) {
+                                throw GradleException("Extracted $norm is not a valid Windows x64 (0x8664) PE DLL!")
+                            }
+                            destFile.writeBytes(bytes)
+                            println("✅ Installed Win64 $dllName (${bytes.size / 1024} KB) -> ${destFile.absolutePath}")
+                            found = true
+                            break
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                    if (!found) {
+                        throw GradleException("Could not find x64/$dllName inside $zipUrl")
+                    }
+                }
+            }
+        }
+
+        fetchDllFromZip("https://www.un4seen.com/files/bass24.zip", "bass.dll")
+        fetchDllFromZip("https://www.un4seen.com/files/bassmidi24.zip", "bassmidi.dll")
+    }
+}
+
 tasks.named<Test>("test") {
-    dependsOn(copyRustDll)
+    dependsOn(copyRustDll, copyBassDlls)
 }
 
 tasks.named<Sync>("installDist") {
     dependsOn(buildRustDesktop)
-    finalizedBy(copyRustDll)
+    finalizedBy(copyRustDll, copyBassDlls)
     val checkDll = rustReleaseDir.file("rust_core.dll").asFile
     doFirst {
         if (!checkDll.exists()) {
@@ -429,7 +528,7 @@ tasks.register<BundleDesktopRuntimeTask>("bundleRuntime") {
 }
 
 tasks.register("packageExe") {
-    dependsOn("installDist", "bundleRuntime", "copyRustDll", "compileWindowsLauncher", "compileWindowsInstaller")
+    dependsOn("installDist", "bundleRuntime", "copyRustDll", "copyBassDlls", "compileWindowsLauncher", "compileWindowsInstaller")
 }
 
 

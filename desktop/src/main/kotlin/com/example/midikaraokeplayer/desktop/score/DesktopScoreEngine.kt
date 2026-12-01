@@ -321,10 +321,15 @@ class DesktopScoreEngine(
     }
 
     /**
-     * Plays a live party DJ sound effect (Airhorn, Applause, Laugh, Buzzer, etc.)
+     * Plays a live party DJ sound effect (Airhorn, Laugh, Buzzer, Kupal, Iyot, etc.)
      */
     fun playSoundFx(name: String): Boolean {
-        val clean = name.lowercase().trim().removeSuffix(".mp3")
+        val clean = name.lowercase().trim()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .removeSuffix(".mp3")
+            .trim()
+        if (clean.isBlank()) return false
         val fileName = "$clean.mp3"
 
         if (clean == "applause" || clean == "cheer") {
@@ -337,6 +342,10 @@ class DesktopScoreEngine(
             File(rootDir, "SoundFX"),
             File(rootDir, "Assets/SoundFX"),
             File(appDir, "Assets/SoundFX"),
+            File(appDir, "SoundFX"),
+            File(appDir, "build/install/desktop/Assets/SoundFX"),
+            File(appDir, "desktop/build/install/desktop/Assets/SoundFX"),
+            File(appDir, "release_staging/BosSingKaraokePC/Assets/SoundFX"),
             File("E:/BosSingKaraokePC/Assets/SoundFX"),
             File("E:/BosSingKaraokePC/SoundFX")
         )

@@ -1093,6 +1093,71 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_Desktop
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeListRustOutputDevices(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jobjectArray {
+    #[cfg(not(target_os = "android"))]
+    let devices = audio_out::list_output_devices();
+    #[cfg(target_os = "android")]
+    let devices: Vec<String> = Vec::new();
+
+    let string_class = match env.find_class("java/lang/String") {
+        Ok(c) => c,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let empty_str = match env.new_string("") {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let arr = match env.new_object_array(devices.len() as i32, string_class, empty_str) {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    for (idx, dev_name) in devices.iter().enumerate() {
+        if let Ok(jstr) = env.new_string(dev_name) {
+            let _ = env.set_object_array_element(&arr, idx as i32, jstr);
+        }
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeGetActiveRustOutputDevice(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    #[cfg(not(target_os = "android"))]
+    let name = audio_out::get_active_output_device_name();
+    #[cfg(target_os = "android")]
+    let name = String::new();
+    match env.new_string(name) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeSetRustOutputDevice(
+    mut env: JNIEnv,
+    _class: JClass,
+    device_name: JString,
+) -> jboolean {
+    let name_str: String = match env.get_string(&device_name) {
+        Ok(s) => match s.to_str() {
+            Ok(v) => v.to_string(),
+            Err(_) => String::new(),
+        },
+        Err(_) => String::new(),
+    };
+    #[cfg(not(target_os = "android"))]
+    let ok = audio_out::set_output_device_name(&name_str);
+    #[cfg(target_os = "android")]
+    let ok = false;
+    if ok { 1 } else { 0 }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_midikaraokeplayer_desktop_bridge_DesktopRustBridge_nativeLoadRustMidiBytes(
     env: JNIEnv,
     _class: JClass,
@@ -1491,7 +1556,7 @@ pub extern "system" fn Java_com_example_midikaraokeplayer_RustBridge_renderAndro
             i16_guard.resize(len, 0);
         }
         let frames = render_android_audio_frames_into_slice(&mut i16_guard[..len]);
-        let samples = frames * 2;
+        let samples = (frames * 2).min(len);
         if samples > 0 {
             let _ = env.set_short_array_region(&array, 0, &i16_guard[..samples]);
         }

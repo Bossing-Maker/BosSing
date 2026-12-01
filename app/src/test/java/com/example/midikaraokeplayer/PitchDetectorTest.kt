@@ -173,4 +173,27 @@ class PitchDetectorTest {
             assertTrue("Frequency should be near 880Hz: ${it.frequencyHz}", it.frequencyHz in 870f..890f)
         }
     }
+
+    @Test
+    fun testScratchBufferReuseAcrossVaryingSizesAndSilence() {
+        val detector = PitchDetector(sampleRate = 44100)
+
+        val first512 = generateSineWave(440f, sampleRate = 44100, length = 512)
+        val res1 = detector.detectPitch(first512)
+        assertNotNull("First 512-sample call should detect A4", res1)
+        assertEquals("A4", res1?.noteName)
+
+        val second1024 = generateSineWave(261.63f, sampleRate = 44100, length = 1024)
+        val res2 = detector.detectPitch(second1024)
+        assertNotNull("Larger 1024-sample call should detect C4", res2)
+        assertEquals("C4", res2?.noteName)
+
+        val silence512 = ShortArray(512) { 0 }
+        assertNull("Silence after larger voiced buffer must return null without stale scratch data", detector.detectPitch(silence512))
+
+        val third512 = generateSineWave(329.63f, sampleRate = 44100, length = 512)
+        val res3 = detector.detectPitch(third512)
+        assertNotNull("Subsequent 512-sample call should detect E4", res3)
+        assertEquals("E4", res3?.noteName)
+    }
 }

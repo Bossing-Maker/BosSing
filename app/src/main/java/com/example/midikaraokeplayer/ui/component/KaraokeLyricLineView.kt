@@ -113,12 +113,14 @@ fun KaraokeLyricLineView(
     val strokeWidthInner = strokeWidthOuter * 0.5f
     val lineHeight = (fontSize.value * 1.3f).sp
 
-    // Deep high-legibility drop shadow
-    val lyricDropShadow = Shadow(
-        color = Color.Black.copy(alpha = 0.95f),
-        offset = Offset(3f, 4f),
-        blurRadius = 8f
-    )
+    // Crisp high-contrast drop shadow for broadcast visibility over video backgrounds
+    val lyricDropShadow = remember {
+        Shadow(
+            color = Color.Black.copy(alpha = 0.95f),
+            offset = Offset(3f, 4f),
+            blurRadius = 8f
+        )
+    }
 
     var firstCharRect by remember(text) { mutableStateOf<Rect?>(null) }
     val onTextLayoutCallback: (TextLayoutResult) -> Unit = { layoutResult ->
@@ -273,55 +275,63 @@ fun KaraokeLyricLineView(
     }
 
     val highlightedCount = charProgress.toInt().coerceIn(0, charCount)
+    val isSingingCurrentChar = effectivePositionMs >= displayLine.timestampMs &&
+        effectivePositionMs < displayLine.endTimestampMs &&
+        highlightedCount < charCount
 
-    // Build letter-by-letter colored AnnotatedString with Radio Canada Bold
-    val annotatedString = buildAnnotatedString {
-        for (i in 0 until charCount) {
-            val charStr = text[i].toString()
-
-            when {
-                i < highlightedCount -> {
-                    // Already sung letters
-                    withStyle(
-                        SpanStyle(
-                            color = lineActiveColor,
-                            fontWeight = fontWeight,
-                            fontFamily = fontFamily,
-                            shadow = lyricDropShadow
-                        )
-                    ) {
-                        append(charStr)
-                    }
+    // Memoize AnnotatedString by character index so 60Hz ticks that stay on the same character
+    // do zero string/span allocations, and use at most 3 substring spans instead of per-char spans.
+    val annotatedString = remember(
+        text,
+        highlightedCount,
+        isSingingCurrentChar,
+        lineActiveColor,
+        lineSingingColor,
+        fontWeight,
+        fontFamily
+    ) {
+        buildAnnotatedString {
+            if (highlightedCount > 0) {
+                withStyle(
+                    SpanStyle(
+                        color = lineActiveColor,
+                        fontWeight = fontWeight,
+                        fontFamily = fontFamily
+                    )
+                ) {
+                    append(text, 0, highlightedCount)
                 }
-                i == highlightedCount && effectivePositionMs >= displayLine.timestampMs && effectivePositionMs < displayLine.endTimestampMs -> {
-                    // Current letter being sung
-                    withStyle(
-                        SpanStyle(
-                            color = lineSingingColor,
-                            fontWeight = fontWeight,
-                            fontFamily = fontFamily,
-                            shadow = Shadow(
-                                color = lineSingingColor.copy(alpha = 0.8f),
-                                offset = Offset(2f, 3f),
-                                blurRadius = 10f
-                            )
-                        )
-                    ) {
-                        append(charStr)
-                    }
+            }
+            if (isSingingCurrentChar) {
+                withStyle(
+                    SpanStyle(
+                        color = lineSingingColor,
+                        fontWeight = fontWeight,
+                        fontFamily = fontFamily
+                    )
+                ) {
+                    append(text, highlightedCount, highlightedCount + 1)
                 }
-                else -> {
-                    // Upcoming letters within active line: Pure White
+                if (highlightedCount + 1 < charCount) {
                     withStyle(
                         SpanStyle(
                             color = TextWhite,
                             fontWeight = fontWeight,
-                            fontFamily = fontFamily,
-                            shadow = lyricDropShadow
+                            fontFamily = fontFamily
                         )
                     ) {
-                        append(charStr)
+                        append(text, highlightedCount + 1, charCount)
                     }
+                }
+            } else if (highlightedCount < charCount) {
+                withStyle(
+                    SpanStyle(
+                        color = TextWhite,
+                        fontWeight = fontWeight,
+                        fontFamily = fontFamily
+                    )
+                ) {
+                    append(text, highlightedCount, charCount)
                 }
             }
         }
@@ -331,7 +341,7 @@ fun KaraokeLyricLineView(
         modifier = modifier,
         contentAlignment = Alignment.Center
     ) {
-        // Layer 1 (Back): Solid Black Outer Stroke with Deep Drop Shadow
+        // Layer 1 (Back): Solid Black Outer Stroke with Drop Shadow
         Text(
             text = text,
             color = Color.Black,
@@ -371,7 +381,7 @@ fun KaraokeLyricLineView(
                 )
             )
         )
-        // Layer 3 (Front): Foreground Fill with Letter-by-Letter Highlights & Drop Shadow
+        // Layer 3 (Front): Foreground Fill with Letter-by-Letter Highlights
         Text(
             text = annotatedString,
             fontSize = fontSize,
@@ -382,8 +392,7 @@ fun KaraokeLyricLineView(
             overflow = TextOverflow.Ellipsis,
             lineHeight = lineHeight,
             style = TextStyle(
-                drawStyle = Fill,
-                shadow = lyricDropShadow
+                drawStyle = Fill
             )
         )
 

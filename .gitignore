@@ -36,9 +36,6 @@ release_staging/
 release_verification/
 
 # Backup scripts & signing secrets
-*.bak
-*.jks
-keystore_base64.txt
 
 # Heavy karaoke data files (never bundle into APK / git)
 *shubidx*

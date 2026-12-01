@@ -111,7 +111,11 @@ fun LyricFontSelectionDialog(
                         .fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(fontList) { fontOption ->
+                    items(
+                        items = fontList,
+                        key = { it.id },
+                        contentType = { if (it.isCustom) "custom_font" else "builtin_font" }
+                    ) { fontOption ->
                         val isSelected = selectedOption?.id == fontOption.id
 
                         Row(

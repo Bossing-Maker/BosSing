@@ -3,7 +3,7 @@ package com.example.midikaraokeplayer.desktop.audio
 import java.io.ByteArrayInputStream
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioInputStream
-import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.LineEvent
 import kotlin.math.exp
 import kotlin.math.sin
 
@@ -12,6 +12,33 @@ import kotlin.math.sin
  * Generates classic videoke coin chime, credit sounds, and arcade alert tones with zero external files.
  */
 object DesktopArcadeSound {
+
+    private fun playMonoPcmBuffer(monoBuf: ByteArray, sampleRate: Float, totalSamples: Int) {
+        val stereoFormat = AudioFormat(sampleRate, 16, 2, true, false)
+        val monoFormat = AudioFormat(sampleRate, 16, 1, true, false)
+        val clip = DesktopAudioDeviceHelper.openClip(stereoFormat)
+            ?: DesktopAudioDeviceHelper.openClip(monoFormat)
+            ?: return
+
+        clip.addLineListener { event ->
+            if (event.type == LineEvent.Type.STOP) {
+                runCatching { clip.close() }
+            }
+        }
+
+        val useStereo = runCatching {
+            val stereoBytes = DesktopAudioDeviceHelper.upmixMono16LeToStereo16Le(monoBuf)
+            val ais = AudioInputStream(ByteArrayInputStream(stereoBytes), stereoFormat, totalSamples.toLong())
+            clip.open(ais)
+            true
+        }.getOrDefault(false)
+
+        if (!useStereo) {
+            val ais = AudioInputStream(ByteArrayInputStream(monoBuf), monoFormat, totalSamples.toLong())
+            clip.open(ais)
+        }
+        clip.start()
+    }
 
     /**
      * Synthesizes and plays the authentic 2-tone arcade coin chime (B5 988 Hz -> E6 1319 Hz).
@@ -41,12 +68,10 @@ object DesktopArcadeSound {
                     buf[i * 2 + 1] = ((sampleVal shr 8) and 0xFF).toByte()
                 }
 
-                val format = AudioFormat(sampleRate, 16, 1, true, false)
-                val ais = AudioInputStream(ByteArrayInputStream(buf), format, totalSamples.toLong())
-                val clip = AudioSystem.getClip()
-                clip.open(ais)
-                clip.start()
-            } catch (_: Exception) {}
+                playMonoPcmBuffer(buf, sampleRate, totalSamples)
+            } catch (e: Exception) {
+                System.err.println("⚠️ Arcade coin chime audio error: ${e.message}")
+            }
         }, "ArcadeCoinChime").apply {
             isDaemon = true
             start()
@@ -71,12 +96,10 @@ object DesktopArcadeSound {
                     buf[i * 2 + 1] = ((sampleVal shr 8) and 0xFF).toByte()
                 }
 
-                val format = AudioFormat(sampleRate, 16, 1, true, false)
-                val ais = AudioInputStream(ByteArrayInputStream(buf), format, totalSamples.toLong())
-                val clip = AudioSystem.getClip()
-                clip.open(ais)
-                clip.start()
-            } catch (_: Exception) {}
+                playMonoPcmBuffer(buf, sampleRate, totalSamples)
+            } catch (e: Exception) {
+                System.err.println("⚠️ Arcade buzzer audio error: ${e.message}")
+            }
         }, "ArcadeBuzzerTone").apply {
             isDaemon = true
             start()

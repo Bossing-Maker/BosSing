@@ -720,9 +720,11 @@ class DesktopCoreEngineTest {
 
     @Test
     fun testBgvVideoDiscoveryAndCycling() {
-        val targetDir = if (File("E:/BosSingKaraokePC/Assets").exists()) File("E:/BosSingKaraokePC/Assets")
-            else if (File("E:/BosSingKaraokePC").exists()) File("E:/BosSingKaraokePC")
-            else File("E:/BosSing")
+        val targetDir = listOf(
+            File("E:/BosSingKaraokePC/Assets"),
+            File("E:/BosSingKaraokePC"),
+            File("E:/BosSing")
+        ).firstOrNull { it.exists() && it.isDirectory } ?: return
         val repo = DesktopBlobSongLibraryRepository(targetDir, scanGlobalDirectories = false)
         val videos = repo.findBgvVideos()
         if (videos.isNotEmpty()) {
@@ -767,9 +769,11 @@ class DesktopCoreEngineTest {
         val player = DesktopMidiPlayer()
         assertNotNull("MidiPlayer must initialize", player)
 
-        val targetDir = if (File("E:/BosSingKaraokePC/Assets").exists()) File("E:/BosSingKaraokePC/Assets")
-            else if (File("E:/BosSingKaraokePC").exists()) File("E:/BosSingKaraokePC")
-            else File("E:/BosSing")
+        val targetDir = listOf(
+            File("E:/BosSingKaraokePC/Assets"),
+            File("E:/BosSingKaraokePC"),
+            File("E:/BosSing")
+        ).firstOrNull { it.exists() && it.isDirectory } ?: return
         val repo = DesktopBlobSongLibraryRepository(targetDir, scanGlobalDirectories = false)
         if (repo.initialize()) {
             val sf = repo.findSoundFontFile()
@@ -892,9 +896,12 @@ class DesktopCoreEngineTest {
         assertTrue("HTML must contain Numpad tab", html.contains("tab-numpad"))
         assertTrue("HTML must contain Favorites tab", html.contains("tab-favs"))
         assertTrue("HTML must contain Airhorn pad", html.contains("AIRHORN"))
-        assertTrue("HTML must contain Applause pad", html.contains("APPLAUSE"))
+        assertTrue("HTML must contain Kupal pad", html.contains("KUPAL"))
+        assertTrue("HTML must contain Iyot pad", html.contains("IYOT"))
+        assertFalse("HTML must not contain Applause pad", html.contains("triggerFx('applause')"))
+        assertFalse("HTML must not contain Cheer pad", html.contains("triggerFx('cheer')"))
 
-        // 2. Test DJ Soundboard API endpoint
+        // 2. Test DJ Soundboard API endpoints (horn, kupal, iyot)
         val soundConn = URL("$baseUrl/api/soundfx").openConnection() as HttpURLConnection
         soundConn.requestMethod = "POST"
         soundConn.doOutput = true
@@ -902,6 +909,22 @@ class DesktopCoreEngineTest {
         assertEquals(200, soundConn.responseCode)
         val soundRes = soundConn.inputStream.bufferedReader().use { it.readText() }
         assertTrue("SoundFX response must contain horn", soundRes.contains("horn"))
+
+        val kupalConn = URL("$baseUrl/api/soundfx").openConnection() as HttpURLConnection
+        kupalConn.requestMethod = "POST"
+        kupalConn.doOutput = true
+        kupalConn.outputStream.bufferedWriter().use { it.write("""{"sound":"kupal"}""") }
+        assertEquals(200, kupalConn.responseCode)
+        val kupalRes = kupalConn.inputStream.bufferedReader().use { it.readText() }
+        assertTrue("SoundFX response must contain kupal", kupalRes.contains("kupal"))
+
+        val iyotConn = URL("$baseUrl/api/soundfx").openConnection() as HttpURLConnection
+        iyotConn.requestMethod = "POST"
+        iyotConn.doOutput = true
+        iyotConn.outputStream.bufferedWriter().use { it.write("""{"sound":"iyot"}""") }
+        assertEquals(200, iyotConn.responseCode)
+        val iyotRes = iyotConn.inputStream.bufferedReader().use { it.readText() }
+        assertTrue("SoundFX response must contain iyot", iyotRes.contains("iyot"))
 
         // 3. Test Queue Management (Reserve, Move, Remove, Clear)
         val rsvConn = URL("$baseUrl/api/reserve").openConnection() as HttpURLConnection
@@ -1346,7 +1369,9 @@ class DesktopCoreEngineTest {
             // 4. Test Default behavior when no file exists
             val missingFile = File(tempDir, "non_existent.json")
             val defaultSettings = DesktopStageSettingsManager.loadSettings(missingFile)
-            assertTrue("Default settings must have isPitchGuideEnabled = true", defaultSettings.isPitchGuideEnabled)
+            assertFalse("Default settings must have isPitchGuideEnabled = false", defaultSettings.isPitchGuideEnabled)
+            assertFalse("Default settings must have isDuetBattleEnabled = false (Solo)", defaultSettings.isDuetBattleEnabled)
+            assertTrue("Default settings must have isBgvEnabled = true", defaultSettings.isBgvEnabled)
             assertEquals("#FFD700", defaultSettings.lyricHighlightColorHex)
         } finally {
             tempDir.deleteRecursively()
@@ -4635,12 +4660,11 @@ class DesktopCoreEngineTest {
         val player = DesktopMidiPlayer()
 
         try {
-            val realSfCandidate = listOf(
+            val realSfCandidate = sequenceOf(
                 File("src/test/resources/test_synth.sf2"),
                 File("../release_staging/BosSingKaraokePC/Assets/SoundFonts/GeneralUser_GS_v1.471.sf2"),
-                File("build/install/desktop/Assets/SoundFonts/GeneralUser_GS_v1.471.sf2"),
-                DesktopBlobSongLibraryRepository(File(".")).findSoundFontFile()
-            ).firstOrNull { it != null && it.exists() && it.isFile && it.length() > 1000L }
+                File("build/install/desktop/Assets/SoundFonts/GeneralUser_GS_v1.471.sf2")
+            ).firstOrNull { it.exists() && it.isFile && it.length() > 1000L }
 
             val alphaBank = File(sfDir, "AlphaStage.sf2").apply {
                 writeBytes(ByteArray(4096) { idx ->
@@ -5023,10 +5047,12 @@ class DesktopCoreEngineTest {
             assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("docker0", "DockerNAT"))
             assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("br-abc123", "Bridge"))
             assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("wg0", "WireGuard Tunnel"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("radmin0", "Radmin VPN"))
+            assertTrue(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("Clash", "Clash Meta Tunnel"))
             assertFalse(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("wlan0", "Intel(R) Wi-Fi 6 AX201 160MHz"))
             assertFalse(DesktopKaraokeHttpServer.isVirtualOrIgnoredInterface("eth1", "Realtek PCIe GbE Family Controller"))
 
-            val preferredIp = DesktopKaraokeHttpServer.selectPreferredLanIpv4(
+            val rankedIps = DesktopKaraokeHttpServer.rankLanCandidates(
                 listOf(
                     DesktopKaraokeHttpServer.NetworkInterfaceCandidate("lo", "Loopback Pseudo-Interface 1", "127.0.0.1", isUp = true, isLoopback = true),
                     DesktopKaraokeHttpServer.NetworkInterfaceCandidate("eth9", "Link Local", "169.254.12.34", isUp = true, isLoopback = false),
@@ -5036,6 +5062,8 @@ class DesktopCoreEngineTest {
                     DesktopKaraokeHttpServer.NetworkInterfaceCandidate("eth1", "Realtek PCIe GbE Family Controller", "10.0.0.22", isUp = true, isLoopback = false)
                 )
             )
+            assertEquals(listOf("192.168.1.45", "10.0.0.22"), rankedIps.map { it.ipAddress })
+            val preferredIp = DesktopKaraokeHttpServer.selectPreferredLanIpv4(rankedIps)
             assertEquals("192.168.1.45", preferredIp)
 
             // 4. Verify Live HTTP Web Remote Endpoints (QR SVG, Priority RSV, Control Actions, Soundboard, Lyrics, Leaderboard, Admin Verify)
@@ -5177,11 +5205,19 @@ class DesktopCoreEngineTest {
             // Soundboard list & trigger, Lyrics, Leaderboard, Admin Verify (both password & key)
             val (sbListCode, sbListBody) = httpGet("/api/soundboard/list")
             assertEquals(200, sbListCode)
-            assertTrue(org.json.JSONArray(sbListBody).length() >= 4)
+            val sbArr = org.json.JSONArray(sbListBody)
+            assertEquals(8, sbArr.length())
+            val sbIds = (0 until sbArr.length()).map { sbArr.getJSONObject(it).getString("id") }
+            assertTrue("Soundboard list must contain kupal", "kupal" in sbIds)
+            assertTrue("Soundboard list must contain iyot", "iyot" in sbIds)
+            assertFalse("Soundboard list must not contain applause", "applause" in sbIds)
+            assertFalse("Soundboard list must not contain cheer", "cheer" in sbIds)
 
             val (sbCode, sbBody) = httpPost("/api/soundboard", """{"sound":"horn"}""")
             assertEquals(200, sbCode)
             assertEquals("horn", org.json.JSONObject(sbBody).optString("sound"))
+            assertEquals(200, httpPost("/api/soundboard", """{"sound":"kupal"}""").first)
+            assertEquals(200, httpPost("/api/soundboard", """{"sound":"iyot"}""").first)
 
             val (lyrCode, lyrBody) = httpGet("/api/lyrics")
             assertEquals(200, lyrCode)
@@ -5216,6 +5252,10 @@ class DesktopCoreEngineTest {
         val tempRoot = java.nio.file.Files.createTempDirectory("bossing_drawer_parity").toFile()
         val repo = repository ?: return
         val player = midiPlayer ?: return
+        val prevCountdown = player.isCountdownEnabled
+        val prevDuet = player.scoreEngine.duetBattleState.value
+        val primarySettingsFile = DesktopStageSettingsManager.getPrimarySettingsFile()
+        val primaryBackup = if (primarySettingsFile.exists()) primarySettingsFile.readBytes() else null
         val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
         try {
             val syncedSnapshots = mutableListOf<DesktopStageSettings>()
@@ -5242,22 +5282,43 @@ class DesktopCoreEngineTest {
             stageWin.handleSettingsClick(300, 150)
             assertFalse(stageWin.stageSettings.isBgvEnabled)
 
-            // Toggle Lyric Contrast Scrim (Row 4, Y ~ 325)
-            stageWin.handleSettingsClick(300, 325)
-            assertTrue(stageWin.stageSettings.isLyricScrimEnabled)
+            // Drag Lyric Size % slider (Row 4, Y ~ 376) to max -> 2.0f (200%)
+            stageWin.handleSettingsClick(366, 376)
+            assertEquals(2.0f, stageWin.stageSettings.lyricFontScale, 0.02f)
 
-            // Cycle Lyric Style Preset right (Row 6, Y ~ 460, x in 358..384)
+            // Drag Lyric Vertical Position slider (Row 5, Y ~ 426) to max -> 1.0f
+            stageWin.handleSettingsClick(366, 426)
+            assertEquals(1.0f, stageWin.stageSettings.lyricVerticalPos, 0.02f)
+
+            // Drag Lyric Sync Offset slider (Row 6, Y ~ 476) to max -> +250 ms
+            stageWin.handleSettingsClick(366, 476)
+            assertEquals(250, stageWin.stageSettings.lyricSyncOffsetMs)
+
+            // Drag Lyric Contrast Scrim % slider (Row 7, Y ~ 526)
+            stageWin.handleSettingsClick(200, 526)
+            assertTrue(stageWin.stageSettings.isLyricScrimEnabled)
+            assertTrue(stageWin.stageSettings.lyricScrimLevel in 0.45f..0.55f)
+
+            // Cycle Lyric Style Preset right (Row 8, Y ~ 573, x in 358..384)
             val initialPreset = stageWin.stageSettings.lyricStylePreset
-            stageWin.handleSettingsClick(370, 460)
+            stageWin.handleSettingsClick(370, 573)
             assertNotEquals(initialPreset, stageWin.stageSettings.lyricStylePreset)
 
-            // Drag Outline/Glow slider to 100% -> 2.0f intensity (Row 8, Y ~ 550)
-            stageWin.handleSettingsClick(366, 550)
+            // Drag Outline/Glow slider to 100% -> 2.0f intensity (Row 10, Y ~ 664)
+            stageWin.handleSettingsClick(366, 664)
             assertEquals(2.0f, stageWin.stageSettings.lyricOutlineGlowIntensity, 0.05f)
 
-            // Toggle Pre-Lyric Countdown (Row 9, Y ~ 600)
-            stageWin.handleSettingsClick(300, 600)
+            // Toggle Pre-Lyric Countdown (Row 11, Y ~ 711)
+            stageWin.handleSettingsClick(300, 711)
             assertFalse(stageWin.stageSettings.isCountdownEnabled)
+
+            // Click Lyrics Adjuster Reset button (Y ~ 335, X ~ 340)
+            stageWin.handleSettingsClick(340, 335)
+            assertEquals(1.0f, stageWin.stageSettings.lyricFontScale, 0.01f)
+            assertEquals(0.25f, stageWin.stageSettings.lyricVerticalPos, 0.01f)
+            assertEquals(0, stageWin.stageSettings.lyricSyncOffsetMs)
+            assertEquals(0.0f, stageWin.stageSettings.lyricScrimLevel, 0.01f)
+            assertEquals(1.0f, stageWin.stageSettings.lyricOutlineGlowIntensity, 0.01f)
 
             // 2. AUDIO sub-tab (catTab = 1)
             stageWin.handleSettingsClick(200, 70) // select Audio chip
@@ -5300,6 +5361,13 @@ class DesktopCoreEngineTest {
             assertEquals("BosSingAdmin", stageWin.stageSettings.remoteAdminPassword)
             assertTrue("Sync callback should have received updated settings", syncedSnapshots.last().remoteAdminPassword == "BosSingAdmin")
         } finally {
+            player.setCountdownEnabled(prevCountdown)
+            player.scoreEngine.configureDuetBattle(prevDuet.isEnabled, prevDuet.player1Name, prevDuet.player2Name)
+            if (primaryBackup != null) {
+                primarySettingsFile.writeBytes(primaryBackup)
+            } else if (primarySettingsFile.exists()) {
+                primarySettingsFile.delete()
+            }
             stageWin.dispose()
             tempRoot.deleteRecursively()
         }
@@ -6290,6 +6358,752 @@ class DesktopCoreEngineTest {
             httpServer.stop()
             player.close()
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testStageDefaultsScrimLevelsAndAutoFitLyrics() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("stage_defaults_scrim_autofit").toFile()
+        val settingsFile = File(tempRoot, "bossing_pc_settings.json")
+        val repo = repository ?: return
+        val player = midiPlayer ?: return
+        val primarySettingsFile = DesktopStageSettingsManager.getPrimarySettingsFile()
+        val primaryBackup = if (primarySettingsFile.exists()) primarySettingsFile.readBytes() else null
+        if (primarySettingsFile.exists()) {
+            primarySettingsFile.delete()
+        }
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
+
+        try {
+            // 1. Verify fresh defaults: Duet Battle OFF (Solo), Pre-Lyric Countdown ON, Pitch Ribbon OFF, BGV ON, Scrim OFF (0.0f)
+            val defaults = DesktopStageSettings()
+            assertFalse("Sing Mode default must be SOLO (isDuetBattleEnabled = false)", defaults.isDuetBattleEnabled)
+            assertTrue("Pre-Lyric Countdown default must be ON", defaults.isCountdownEnabled)
+            assertFalse("Live Pitch Ribbon default must be OFF", defaults.isPitchGuideEnabled)
+            assertTrue("Background Video default must be ON", defaults.isBgvEnabled)
+            assertFalse("Lyric Contrast Scrim default must be OFF", defaults.isLyricScrimEnabled)
+            assertEquals(0.0f, defaults.lyricScrimLevel, 0.001f)
+            assertEquals(0.0f, defaults.effectiveLyricScrimLevel, 0.001f)
+            assertTrue("MidiPlayer countdown default must be ON", player.isCountdownEnabled)
+            assertFalse("ScoreEngine duet battle default must be OFF (Solo)", player.scoreEngine.duetBattleState.value.isEnabled)
+
+            // 2. Verify adjustable Lyric Contrast Scrim persistence & legacy boolean fallback
+            val medScrim = DesktopStageSettings(isLyricScrimEnabled = true, lyricScrimLevel = 0.50f)
+            DesktopStageSettingsManager.saveSettings(medScrim, settingsFile)
+            val reloadedMed = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertTrue(reloadedMed.isLyricScrimEnabled)
+            assertEquals(0.50f, reloadedMed.lyricScrimLevel, 0.01f)
+            assertEquals(0.50f, reloadedMed.effectiveLyricScrimLevel, 0.01f)
+
+            // Legacy JSON containing only isLyricScrimEnabled=true (no lyricScrimLevel field) falls back cleanly to 0.65f
+            settingsFile.writeText("""{"isLyricScrimEnabled": true}""")
+            val legacyTrue = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertTrue(legacyTrue.isLyricScrimEnabled)
+            assertEquals(0.65f, legacyTrue.lyricScrimLevel, 0.01f)
+
+            // 2b. Verify Lyrics Adjuster persistence & label formatters
+            val adjusterSettings = DesktopStageSettings(
+                lyricFontScale = 1.60f,
+                lyricVerticalPos = 0.72f,
+                lyricSyncOffsetMs = -85
+            )
+            DesktopStageSettingsManager.saveSettings(adjusterSettings, settingsFile)
+            val reloadedAdjuster = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(1.60f, reloadedAdjuster.lyricFontScale, 0.01f)
+            assertEquals(0.72f, reloadedAdjuster.lyricVerticalPos, 0.01f)
+            assertEquals(-85, reloadedAdjuster.lyricSyncOffsetMs)
+            assertEquals("160%", DesktopStageSettingsManager.formatLyricSizeLabel(reloadedAdjuster.lyricFontScale))
+            assertEquals("72% (High)", DesktopStageSettingsManager.formatLyricVerticalPosLabel(reloadedAdjuster.lyricVerticalPos))
+            assertEquals("-85 ms", DesktopStageSettingsManager.formatLyricSyncOffsetLabel(reloadedAdjuster.lyricSyncOffsetMs))
+
+            // 3. Verify Display Tab Lyrics Adjuster Scrim % slider adjusts continuously from 0% to 100% (Row 7, Y ~ 526)
+            stageWin.stageSettings = DesktopStageSettings()
+            stageWin.settingsScrollOffset = 0
+            stageWin.handleSettingsClick(40, 70) // Display tab
+
+            // Drag to ~50% (x = 199)
+            stageWin.handleSettingsClick(199, 526)
+            assertEquals(0.50f, stageWin.stageSettings.lyricScrimLevel, 0.03f)
+            assertTrue(stageWin.stageSettings.isLyricScrimEnabled)
+            assertEquals("50%", DesktopStageSettingsManager.formatLyricScrimLabel(stageWin.stageSettings.lyricScrimLevel))
+
+            // Drag to 100% (x = 366)
+            stageWin.handleSettingsClick(366, 526)
+            assertEquals(1.0f, stageWin.stageSettings.lyricScrimLevel, 0.01f)
+            assertTrue(stageWin.stageSettings.isLyricScrimEnabled)
+            assertEquals("100%", DesktopStageSettingsManager.formatLyricScrimLabel(stageWin.stageSettings.lyricScrimLevel))
+
+            // Drag back to 0% / OFF (x = 32)
+            stageWin.handleSettingsClick(32, 526)
+            assertEquals(0.0f, stageWin.stageSettings.lyricScrimLevel, 0.01f)
+            assertFalse(stageWin.stageSettings.isLyricScrimEnabled)
+            assertEquals("OFF (0%)", DesktopStageSettingsManager.formatLyricScrimLabel(stageWin.stageSettings.lyricScrimLevel))
+
+            // 4. Verify Auto-Fit Lyric Font Sizing scales boldly on 1080p/720p, enlarges with Lyric Size > 100%, & shrinks safely for long lines
+            val short1080p = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computeAutoFitLyricFontSize(
+                stageWidth = 1920.0,
+                stageHeight = 1080.0,
+                fontScale = 1.0f,
+                isCountingDown = false,
+                hasScrim = false
+            ) { px -> 14 * (px * 0.56) }
+            assertTrue("Short line on 1080p must auto-scale boldly >= 100px (was $short1080p)", short1080p >= 100.0)
+
+            val short1080pBoosted = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computeAutoFitLyricFontSize(
+                stageWidth = 1920.0,
+                stageHeight = 1080.0,
+                fontScale = 1.6f,
+                isCountingDown = false,
+                hasScrim = false
+            ) { px -> 14 * (px * 0.56) }
+            assertTrue("Boosting Lyric Size to 160% must enlarge rendered font (100%=$short1080p, 160%=$short1080pBoosted)", short1080pBoosted > short1080p + 20.0)
+
+            val short720p = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computeAutoFitLyricFontSize(
+                stageWidth = 1280.0,
+                stageHeight = 720.0,
+                fontScale = 1.0f,
+                isCountingDown = false,
+                hasScrim = false
+            ) { px -> 14 * (px * 0.56) }
+            assertTrue("Short line on 720p must auto-scale boldly >= 80px (was $short720p)", short720p >= 80.0)
+
+            val longLine1080p = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computeAutoFitLyricFontSize(
+                stageWidth = 1920.0,
+                stageHeight = 1080.0,
+                fontScale = 1.0f,
+                isCountingDown = true,
+                hasScrim = true
+            ) { px -> 78 * (px * 0.58) }
+            val renderedLongW = 78 * (longLine1080p * 0.58) + (longLine1080p * 0.22)
+            assertTrue("Long line must shrink cleanly to fit within 1920px stage width (renderedW=$renderedLongW)", renderedLongW <= (1920.0 - 96.0))
+            assertTrue("Long line should still stay legible (>= 30px, was $longLine1080p)", longLine1080p >= 30.0)
+
+            // 5. Verify syllable-by-syllable timing: fast syllables never inflate/overlap, case-insensitive match & pixel sweep fraction
+            val fastPayload = """
+                DIV:500
+                TEMPO:0,500000
+                TOKEN:1000	HOLD 
+                TOKEN:1080	ME 
+                TOKEN:1160	NOW
+            """.trimIndent()
+            val fastData = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.parseRustLyricsPayload(fastPayload)
+            assertEquals(1, fastData.lines.size)
+            val fastLine = fastData.lines[0]
+            assertEquals("Fast first syllable duration must match exact 80ms gap", 80L, fastLine.syllables[0].durationMs)
+            assertEquals("Fast second syllable duration must match exact 80ms gap", 80L, fastLine.syllables[1].durationMs)
+            assertEquals(1080L, fastLine.resolveSyllableEndMs(0))
+            assertEquals(1160L, fastLine.resolveSyllableEndMs(1))
+
+            // Case-insensitive computeCharProgress when sentence-case text differs from uppercase syllable tokens
+            val progressAtSecondStart = stageWin.computeCharProgress(fastLine, "Hold me now", 1080L)
+            assertEquals(5.0f, progressAtSecondStart, 0.05f)
+            val progressMidSecond = stageWin.computeCharProgress(fastLine, "Hold me now", 1120L)
+            assertEquals(6.5f, progressMidSecond, 0.05f)
+
+            // Pixel width sweep fraction accurately maps narrow vs wide glyphs
+            val widths = doubleArrayOf(0.0, 10.0, 20.0, 30.0, 40.0, 80.0, 120.0) // 4 narrow chars (40px) + 2 wide chars (80px)
+            val pixelFracAt4 = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computePixelSweepFraction(4.0f, widths)
+            assertEquals(40.0 / 120.0, pixelFracAt4, 0.001)
+        } finally {
+            if (primaryBackup != null) {
+                primarySettingsFile.writeBytes(primaryBackup)
+            } else if (primarySettingsFile.exists()) {
+                primarySettingsFile.delete()
+            }
+            stageWin.dispose()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testBinarySearchLyricsAndMelodyLookup() {
+        val emptyData = com.example.midikaraokeplayer.desktop.model.DesktopLyricsData()
+        assertEquals(Pair(null, null), emptyData.getActiveAndNextLines(1000L))
+        assertNull(emptyData.getActiveMelodyNote(1000L))
+
+        val lines = (0 until 200).map { i ->
+            val start = 5000L + i * 3000L
+            com.example.midikaraokeplayer.desktop.model.DesktopLyricLine(
+                timestampMs = start,
+                text = "Line $i",
+                durationMs = 2000L
+            )
+        }
+        val notes = (0 until 500).map { i ->
+            com.example.midikaraokeplayer.desktop.model.DesktopMelodyNote(
+                noteNumber = 60 + (i % 12),
+                startMs = 5000L + i * 1000L,
+                durationMs = 400L
+            )
+        }
+        val data = com.example.midikaraokeplayer.desktop.model.DesktopLyricsData(
+            lines = lines,
+            melodyNotes = notes
+        )
+
+        // Before first line's 1500ms pre-activation window
+        val beforeFirst = data.getActiveAndNextLines(2000L)
+        assertNull(beforeFirst.first)
+        assertEquals("Line 0", beforeFirst.second?.text)
+
+        // Inside first line's 1500ms pre-activation window (5000 - 1500 = 3500)
+        val firstPre = data.getActiveAndNextLines(3600L)
+        assertEquals("Line 0", firstPre.first?.text)
+        assertEquals("Line 1", firstPre.second?.text)
+
+        // Line 100 starts at 5000 + 100 * 3000 = 305000, prev ends at 304000, entry = 304000
+        val line100Mid = data.getActiveAndNextLines(305500L)
+        assertEquals("Line 100", line100Mid.first?.text)
+        assertEquals("Line 101", line100Mid.second?.text)
+
+        // Past last line
+        val afterLast = data.getActiveAndNextLines(900000L)
+        assertEquals("Line 199", afterLast.first?.text)
+        assertNull(afterLast.second)
+
+        // Exact melody note match at i=250 (startMs = 255000, endMs = 255400)
+        assertEquals(notes[250], data.getActiveMelodyNote(255200L))
+        // Within +80ms trailing tolerance (255450 <= 255480)
+        assertEquals(notes[250], data.getActiveMelodyNote(255450L))
+        // Within -80ms leading tolerance (254950 >= 254920)
+        assertEquals(notes[250], data.getActiveMelodyNote(254950L))
+        // Outside tolerance gap between notes
+        assertNull(data.getActiveMelodyNote(255700L))
+
+        // Unsorted melody list fallback also works cleanly
+        val unsorted = com.example.midikaraokeplayer.desktop.model.DesktopLyricsData(
+            melodyNotes = listOf(notes[10], notes[2], notes[5])
+        )
+        assertEquals(notes[5], unsorted.getActiveMelodyNote(notes[5].startMs + 100L))
+    }
+
+    @Test
+    fun testEnhancedLrcSyllablesGlobalMidiLyricPriorityAndStageBgvSync() {
+        // 1. Enhanced LRC (<mm:ss.xx>) must parse exact syllable timestamps and clean text
+        val enhancedLrc = """
+            [ti:Syllable Test]
+            [offset:100]
+            [00:02.00]<00:02.00>Al<00:02.40>ways <00:02.90>and <00:03.30>for<00:03.70>ev<00:04.00>er
+            [00:06.00]Plain line fallback
+        """.trimIndent()
+        val parsedEnhanced = com.example.midikaraokeplayer.desktop.lyrics.LrcParser.parseString(enhancedLrc)
+        assertEquals(2, parsedEnhanced.lines.size)
+        val firstLine = parsedEnhanced.lines[0]
+        assertEquals("Always and forever", firstLine.text)
+        assertEquals(2100L, firstLine.timestampMs) // 2000 + 100ms offset
+        assertEquals(6, firstLine.syllables.size)
+        assertEquals("Al", firstLine.syllables[0].text)
+        assertEquals(2100L, firstLine.syllables[0].startMs)
+        assertEquals(400L, firstLine.syllables[0].durationMs)
+        assertEquals("ways ", firstLine.syllables[1].text)
+        assertEquals(2500L, firstLine.syllables[1].startMs)
+        assertEquals("er", firstLine.syllables[5].text)
+        assertEquals(4100L, firstLine.syllables[5].startMs)
+        assertTrue(parsedEnhanced.lines[1].syllables.isEmpty())
+
+        // 2. MIDI extractor must prioritize 0x05 Lyric track globally over stray 0x01 Text events on another track
+        fun writeVarLen(out: java.io.ByteArrayOutputStream, value: Int) {
+            var v = value
+            val bytes = mutableListOf<Int>()
+            bytes.add(v and 0x7F)
+            v = v ushr 7
+            while (v > 0) {
+                bytes.add((v and 0x7F) or 0x80)
+                v = v ushr 7
+            }
+            for (b in bytes.reversed()) out.write(b)
+        }
+        fun buildTrack(builder: (java.io.ByteArrayOutputStream) -> Unit): ByteArray {
+            val body = java.io.ByteArrayOutputStream()
+            builder(body)
+            body.write(0x00); body.write(0xFF); body.write(0x2F); body.write(0x00)
+            val data = body.toByteArray()
+            val trk = java.io.ByteArrayOutputStream()
+            trk.write("MTrk".toByteArray(StandardCharsets.US_ASCII))
+            trk.write((data.size ushr 24) and 0xFF)
+            trk.write((data.size ushr 16) and 0xFF)
+            trk.write((data.size ushr 8) and 0xFF)
+            trk.write(data.size and 0xFF)
+            trk.write(data)
+            return trk.toByteArray()
+        }
+        val track1TextNoise = buildTrack { t ->
+            writeVarLen(t, 480)
+            val txt = "STRAY TRACK1 CHORD".toByteArray(StandardCharsets.US_ASCII)
+            t.write(0xFF); t.write(0x01); writeVarLen(t, txt.size); t.write(txt)
+        }
+        val track2Lyrics = buildTrack { t ->
+            writeVarLen(t, 480)
+            val s1 = "Hel".toByteArray(StandardCharsets.US_ASCII)
+            t.write(0xFF); t.write(0x05); writeVarLen(t, s1.size); t.write(s1)
+            writeVarLen(t, 240)
+            val s2 = "lo".toByteArray(StandardCharsets.US_ASCII)
+            t.write(0xFF); t.write(0x05); writeVarLen(t, s2.size); t.write(s2)
+        }
+        val midiOut = java.io.ByteArrayOutputStream()
+        midiOut.write("MThd".toByteArray(StandardCharsets.US_ASCII))
+        midiOut.write(byteArrayOf(0, 0, 0, 6, 0, 1, 0, 2, 0x01, 0xE0.toByte()))
+        midiOut.write(track1TextNoise)
+        midiOut.write(track2Lyrics)
+        val extractedMidi = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.parseMidiBytes(midiOut.toByteArray())
+        assertEquals(1, extractedMidi.lines.size)
+        assertEquals("Hello", extractedMidi.lines[0].text)
+        assertFalse("Stray 0x01 text from Track 1 must not pollute 0x05 lyrics", extractedMidi.lines[0].text.contains("STRAY"))
+
+        // 3. Stage window key handling, BGV toggle state update, and calibrated audio-visual lead
+        val tempRoot = java.nio.file.Files.createTempDirectory("stage_fxstage_test").toFile()
+        val repo = DesktopBlobSongLibraryRepository(tempRoot)
+        repo.initialize()
+        val player = DesktopMidiPlayer()
+        val server = DesktopKaraokeHttpServer(port = 0, repository = repo, midiPlayer = player)
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
+        try {
+            assertTrue(
+                "Calibrated VOCAL_ATTACK_LEAD_MS should compensate for audio buffer delay (<= 0ms, was ${com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.VOCAL_ATTACK_LEAD_MS})",
+                com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.VOCAL_ATTACK_LEAD_MS <= 0L
+            )
+            stageWin.handleKeyPressed(java.awt.event.KeyEvent.VK_TAB)
+            assertTrue("TAB shortcut must toggle drawer open", stageWin.isDrawerOpen)
+            stageWin.handleKeyPressed(java.awt.event.KeyEvent.VK_ESCAPE)
+            assertFalse("ESC shortcut must close drawer", stageWin.isDrawerOpen)
+            stageWin.updateStageSettings(persist = false) { it.copy(isBgvEnabled = false) }
+            assertFalse(stageWin.stageSettings.isBgvEnabled)
+            stageWin.updateStageSettings(persist = false) { it.copy(isBgvEnabled = true) }
+            assertTrue(stageWin.stageSettings.isBgvEnabled)
+        } finally {
+            stageWin.dispose()
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testBassMidiAndRustySynthEngineToggleIntegration() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("bassmidi_toggle_test").toFile()
+        val settingsFile = File(tempRoot, "bossing_pc_settings.json")
+        val player = DesktopMidiPlayer()
+        try {
+            // 1. Verify JNA BASS native wrapper constants & candidate directory discovery
+            assertEquals(0x10401, com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.BASS_CONFIG_MIDI_VOICES)
+            assertEquals(0x12008, com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.BASS_ATTRIB_MIDI_SPEED)
+            assertEquals(0x12009, com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.BASS_ATTRIB_MIDI_REVERB)
+            assertEquals(0x10000, com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.MIDI_EVENT_MIXLEVEL)
+            assertEquals(0x10001, com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.MIDI_EVENT_TRANSPOSE)
+            val candidateDirs = com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.getCandidateDirectories()
+            assertTrue("Candidate DLL directories must include libs/x64", candidateDirs.any { it.path.replace('\\', '/').contains("libs/x64") })
+
+            val hasLocalWin64Dlls = File("E:/MidiKaraokePlayer/desktop/libs/x64/bass.dll").isFile &&
+                File("E:/MidiKaraokePlayer/desktop/libs/x64/bassmidi.dll").isFile
+            if (hasLocalWin64Dlls) {
+                assertTrue(
+                    "DesktopBassNative.isAvailable must be true when bass.dll & bassmidi.dll exist (${com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.lastLoadError})",
+                    com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.isAvailable
+                )
+                assertTrue("BASS_GetVersion must be > 0", (com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.bass?.BASS_GetVersion() ?: 0) > 0)
+                assertTrue("BASS_MIDI_GetVersion must be > 0", (com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.bassMidi?.BASS_MIDI_GetVersion() ?: 0) > 0)
+            }
+
+            // 2. Verify DesktopStageSettings defaults & round-trip for RUSTYSYNTH / BASSMIDI
+            val defaultSettings = com.example.midikaraokeplayer.desktop.model.DesktopStageSettings()
+            assertEquals("RUSTYSYNTH", defaultSettings.synthEngine)
+
+            player.applyStageSettings(defaultSettings)
+            assertEquals("RUSTYSYNTH", player.synthEngine)
+            assertEquals(
+                DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH,
+                DesktopAudioEngine.activeSynthBackend
+            )
+
+            // 3. Toggle between RUSTYSYNTH and BASSMIDI cleanly
+            val toggledToBass = player.toggleSynthEngine()
+            assertEquals("BASSMIDI", toggledToBass)
+            assertEquals("BASSMIDI", player.synthEngine)
+            assertEquals(
+                DesktopAudioEngine.DesktopSynthBackend.BASSMIDI,
+                DesktopAudioEngine.activeSynthBackend
+            )
+            if (hasLocalWin64Dlls) {
+                assertTrue("isUsingBassMidi must be true when DLLs exist and BASSMIDI is selected", player.isUsingBassMidi)
+                assertTrue("EngineTelemetry must report BASSMIDI HD", DesktopAudioEngine.getEngineTelemetry().engineName.contains("BASSMIDI"))
+            }
+
+            // Playback must succeed via BASSMIDI (if DLLs present) or RustySynth fallback (if DLLs absent)
+            val midiBytes = buildSyntheticKaraokeMidiBytes()
+            assertTrue("Playback must succeed via active backend", player.playMidi(midiBytes))
+            if (hasLocalWin64Dlls) {
+                assertTrue("DesktopBassMidiSynthesizer must be initialized & playing", com.example.midikaraokeplayer.desktop.audio.DesktopBassMidiSynthesizer.isPlaying())
+            }
+            player.setKey(2)
+            player.setTempo(4)
+            player.setMelodyMute(true)
+            player.triggerAudioPanic()
+
+            // Toggle back to RUSTYSYNTH cleanly mid-track
+            val toggledToRust = player.toggleSynthEngine()
+            assertEquals("RUSTYSYNTH", toggledToRust)
+            assertEquals("RUSTYSYNTH", player.synthEngine)
+            assertEquals(
+                DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH,
+                DesktopAudioEngine.activeSynthBackend
+            )
+            assertFalse("isUsingBassMidi must be false when RUSTYSYNTH is active", player.isUsingBassMidi)
+
+            // 4. Verify UI click on Settings -> Audio -> Row 8 (Y=570) toggles & persists synthEngine
+            val repo = DesktopBlobSongLibraryRepository(tempRoot)
+            repo.initialize()
+            val server = DesktopKaraokeHttpServer(port = 0, repository = repo, midiPlayer = player)
+            val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
+            try {
+                stageWin.updateStageSettings(persist = false) {
+                    it.copy(settingsCategoryTab = 1, synthEngine = "RUSTYSYNTH")
+                }
+                player.applyStageSettings(stageWin.stageSettings)
+                assertEquals("RUSTYSYNTH", player.synthEngine)
+
+                // Click Row 8 right arrow (x=370, y=570) -> switches to BASSMIDI
+                stageWin.handleSettingsClick(370, 570)
+                assertEquals("BASSMIDI", stageWin.stageSettings.synthEngine)
+                assertEquals("BASSMIDI", player.synthEngine)
+
+                // Click Row 8 left arrow (x=250, y=570) -> switches back to RUSTYSYNTH
+                stageWin.handleSettingsClick(250, 570)
+                assertEquals("RUSTYSYNTH", stageWin.stageSettings.synthEngine)
+                assertEquals("RUSTYSYNTH", player.synthEngine)
+            } finally {
+                stageWin.dispose()
+            }
+
+            // Verify explicit BASSMIDI persistence round-trip
+            val savedBass = defaultSettings.copy(synthEngine = "BASSMIDI")
+            com.example.midikaraokeplayer.desktop.model.DesktopStageSettingsManager.saveSettings(savedBass, targetFile = settingsFile)
+            val loadedBass = com.example.midikaraokeplayer.desktop.model.DesktopStageSettingsManager.loadSettings(targetFile = settingsFile)
+            assertEquals("BASSMIDI", loadedBass.synthEngine)
+        } finally {
+            player.setSynthEngine("RUSTYSYNTH")
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testWebRemoteAdminSynthEngineToggle() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("bossing_web_synth_toggle").toFile()
+        val repo = DesktopBlobSongLibraryRepository(tempRoot)
+        repo.initialize()
+        val player = DesktopMidiPlayer()
+        val server = DesktopKaraokeHttpServer(port = 0, repository = repo, midiPlayer = player)
+        var persistedSettings = com.example.midikaraokeplayer.desktop.model.DesktopStageSettings(
+            synthEngine = "RUSTYSYNTH",
+            remoteAdminPassword = "StagePass99"
+        )
+        server.onGetStageSettings = { persistedSettings }
+        server.onUpdateStageSettings = { transform ->
+            persistedSettings = transform(persistedSettings)
+            player.applyStageSettings(persistedSettings)
+        }
+        try {
+            player.applyStageSettings(persistedSettings)
+            server.start()
+            val baseUrl = "http://127.0.0.1:${server.activePort}"
+
+            fun httpGet(path: String): Pair<Int, String> {
+                val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                val code = conn.responseCode
+                val stream = if (code >= 400) conn.errorStream else conn.inputStream
+                val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                return code to body
+            }
+
+            fun httpPost(path: String, jsonBody: String): Pair<Int, String> {
+                val conn = URL("$baseUrl$path").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(jsonBody.toByteArray(StandardCharsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code >= 400) conn.errorStream else conn.inputStream
+                val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                return code to body
+            }
+
+            // 1. HTML exposes Host-Admin-only synth button (hidden by default)
+            val (htmlCode, htmlBody) = httpGet("/")
+            assertEquals(200, htmlCode)
+            assertTrue(htmlBody.contains("deckAdminSynthRow"))
+            assertTrue(htmlBody.contains("btnSynthEngineRemote"))
+            assertTrue(htmlBody.contains("btnAdminModalSynth"))
+            assertTrue(htmlBody.contains("toggle_synth_engine"))
+
+            // 2. /api/status exposes synthEngine, isBassMidiAvailable, isUsingBassMidi
+            val (stCode, stBody) = httpGet("/api/status")
+            assertEquals(200, stCode)
+            val stJson = org.json.JSONObject(stBody)
+            assertEquals("RUSTYSYNTH", stJson.getString("synthEngine"))
+            assertTrue(stJson.has("isBassMidiAvailable"))
+            assertFalse(stJson.getBoolean("isUsingBassMidi"))
+
+            // 3. Guest cannot toggle or set synth engine (403 Forbidden)
+            val (guestToggleCode, guestToggleBody) = httpPost("/api/control", """{"action":"toggle_synth_engine"}""")
+            assertEquals(403, guestToggleCode)
+            assertFalse(org.json.JSONObject(guestToggleBody).getBoolean("success"))
+            assertEquals(403, httpPost("/api/control", """{"action":"synth_engine","engine":"BASSMIDI"}""").first)
+            assertEquals("RUSTYSYNTH", persistedSettings.synthEngine)
+
+            // 4. Host Admin can toggle RUSTYSYNTH -> BASSMIDI and persist settings
+            val (adminToggleCode, adminToggleBody) = httpPost(
+                "/api/control",
+                """{"action":"toggle_synth_engine","adminKey":"StagePass99"}"""
+            )
+            assertEquals(200, adminToggleCode)
+            val toggleJson = org.json.JSONObject(adminToggleBody)
+            assertTrue(toggleJson.getBoolean("success"))
+            assertEquals("BASSMIDI", toggleJson.getString("synthEngine"))
+            assertEquals("BASSMIDI", player.synthEngine)
+            assertEquals("BASSMIDI", persistedSettings.synthEngine)
+
+            // 5. Explicit synth_engine action switches back to RUSTYSYNTH cleanly
+            val (adminSetCode, adminSetBody) = httpPost(
+                "/api/control",
+                """{"action":"synth_engine:RUSTYSYNTH","adminKey":"StagePass99"}"""
+            )
+            assertEquals(200, adminSetCode)
+            val setJson = org.json.JSONObject(adminSetBody)
+            assertEquals("RUSTYSYNTH", setJson.getString("synthEngine"))
+            assertEquals("RUSTYSYNTH", player.synthEngine)
+            assertEquals("RUSTYSYNTH", persistedSettings.synthEngine)
+        } finally {
+            server.stop()
+            player.setSynthEngine("RUSTYSYNTH")
+            player.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testDesktopLyricHighlightPositionAndPaletteResolution() {
+        val prevBackend = DesktopAudioEngine.activeSynthBackend
+        try {
+            // 1. Regression: BASSMIDI mode must never stomp fallbackPositionMs to 0L by reading idle RustySynth
+            DesktopAudioEngine.activeSynthBackend = DesktopAudioEngine.DesktopSynthBackend.BASSMIDI
+            DesktopAudioEngine.resetBassPositionAnchor(0L)
+            val bassFallback = DesktopAudioEngine.getPlaybackPositionMs(4250L)
+            assertTrue(
+                "BASSMIDI mode must return positive BASS position or fallbackPositionMs (was $bassFallback)",
+                bassFallback >= 4250L
+            )
+
+            // 2. Regression: RustySynth idle/paused at 0L must also preserve non-zero fallbackPositionMs
+            DesktopAudioEngine.activeSynthBackend = DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH
+            val rustFallback = DesktopAudioEngine.getPlaybackPositionMs(3100L)
+            assertTrue(
+                "Idle RustySynth mode must preserve fallbackPositionMs when sequencer is at 0L (was $rustFallback)",
+                rustFallback >= 3100L
+            )
+        } finally {
+            DesktopAudioEngine.activeSynthBackend = prevBackend
+        }
+
+        // 3. Regression: resolvedHighlightColorHex honors custom Palette hexes over preset.activeHex
+        val defaultSettings = DesktopStageSettings()
+        assertEquals("#FFD700", defaultSettings.resolvedHighlightColorHex)
+
+        val magentaPalette = DesktopStageSettings(
+            lyricStylePreset = "BosSing Classic",
+            lyricHighlightColorHex = "#FF007F"
+        )
+        assertEquals("#FF007F", magentaPalette.resolvedHighlightColorHex)
+
+        val alphaPalette = DesktopStageSettings(
+            lyricStylePreset = "Neon Cyber",
+            lyricHighlightColorHex = "#CC00F5FF"
+        )
+        assertEquals("#CC00F5FF", alphaPalette.resolvedHighlightColorHex)
+
+        val invalidHexFallback = DesktopStageSettings(
+            lyricStylePreset = "BosSing Classic",
+            lyricHighlightColorHex = "not-a-color"
+        )
+        assertEquals(invalidHexFallback.resolvedStylePreset.activeHex, invalidHexFallback.resolvedHighlightColorHex)
+
+        // 4. Regression: playMidi keeps synthEngine & activeSynthBackend consistent even if BASSMIDI falls back to RustySynth
+        val repo = repository!!
+        val player = DesktopMidiPlayer()
+        val primarySettingsFile = DesktopStageSettingsManager.getPrimarySettingsFile()
+        val primaryBackup = if (primarySettingsFile.exists()) primarySettingsFile.readBytes() else null
+        if (primarySettingsFile.exists()) {
+            primarySettingsFile.delete()
+        }
+        try {
+            player.setSynthEngine("BASSMIDI")
+            val song = repo.findSongByNumber(1001)!!
+            val midiBytes = repo.extractMidiBytes(song)!!
+            player.playMidi(midiBytes, song)
+            val state = player.playbackState.value
+            if (DesktopAudioEngine.isUsingBassMidi) {
+                assertEquals("BASSMIDI", player.synthEngine)
+                assertEquals(DesktopAudioEngine.DesktopSynthBackend.BASSMIDI, DesktopAudioEngine.activeSynthBackend)
+            } else {
+                assertEquals("RUSTYSYNTH", player.synthEngine)
+                assertEquals(DesktopAudioEngine.DesktopSynthBackend.RUSTYSYNTH, DesktopAudioEngine.activeSynthBackend)
+            }
+            assertTrue("Song lyrics should load with timed lines", state.lyricsData.lines.isNotEmpty())
+        } finally {
+            player.stop()
+            player.setSynthEngine("RUSTYSYNTH")
+            player.close()
+        }
+
+        // 5. Regression: lyric sweep progress advances smoothly from 0 -> mid -> full across formatted line
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, midiPlayer!!, server)
+        try {
+            val payload = """
+                DIV:480
+                TEMPO:0,500000
+                TOKEN:2000	SING 
+                TOKEN:2400	WITH 
+                TOKEN:2800	ME
+            """.trimIndent()
+            val lyrics = com.example.midikaraokeplayer.desktop.lyrics.DesktopLyricsExtractor.parseRustLyricsPayload(payload)
+            val line = lyrics.lines.single()
+            val displayText = com.example.midikaraokeplayer.desktop.lyrics.LyricSentenceCaseFormatter.formatText(line.text)
+            assertEquals("Sing with me", displayText)
+
+            val pBefore = stageWin.computeCharProgress(line, displayText, 1900L)
+            val pStart = stageWin.computeCharProgress(line, displayText, 2200L)
+            val pMid = stageWin.computeCharProgress(line, displayText, 2600L)
+            val pEnd = stageWin.computeCharProgress(line, displayText, 3600L)
+
+            assertEquals(0f, pBefore, 0.001f)
+            assertTrue("Mid-first-syllable progress should be > 0 (was $pStart)", pStart > 0f)
+            assertTrue("Progress should advance monotonically ($pStart < $pMid < $pEnd)", pMid > pStart && pEnd > pMid)
+            assertEquals(displayText.length.toFloat(), pEnd, 0.001f)
+
+            val widths = DoubleArray(displayText.length + 1) { idx -> idx * 20.0 }
+            val fracMid = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computePixelSweepFraction(pMid, widths)
+            assertTrue("Pixel sweep fraction should be strictly between 0 and 1 (was $fracMid)", fracMid in 0.01..0.99)
+        } finally {
+            stageWin.dispose()
+            if (primaryBackup != null) {
+                primarySettingsFile.writeBytes(primaryBackup)
+            } else if (primarySettingsFile.exists()) {
+                primarySettingsFile.delete()
+            }
+        }
+    }
+
+    @Test
+    fun testBassMidiLivePositionAndEngineSwitch() {
+        val tempDir = java.nio.file.Files.createTempDirectory("bassmidi_live_switch_test").toFile()
+        val settingsFile = File(tempDir, "bossing_pc_settings.json")
+        val player = DesktopMidiPlayer()
+        val repo = repository!!
+        val song = repo.findSongByNumber(1001)!!
+        val midiBytes = buildSyntheticKaraokeMidiBytes()
+        try {
+            // 1. Regression: Legacy "BASSMIDI HD" setting must resolve to "BASSMIDI", NEVER "RUSTYSYNTH"
+            settingsFile.writeText("""{"synthEngine": "BASSMIDI HD"}""")
+            val loadedSettings = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals("BASSMIDI", loadedSettings.synthEngine)
+
+            player.setSynthEngine("BASSMIDI HD")
+            assertEquals("BASSMIDI", player.synthEngine)
+            assertEquals(DesktopAudioEngine.DesktopSynthBackend.BASSMIDI, DesktopAudioEngine.activeSynthBackend)
+
+            // 2. Playing a song directly in BASSMIDI must advance live position & lyric sweep progress
+            assertTrue("BASSMIDI playback should start cleanly", player.playMidi(midiBytes, song))
+            player.seek(1400L)
+            Thread.sleep(350)
+            val stBass = player.playbackState.value
+            val engPosBass = DesktopAudioEngine.getPlaybackPositionMs(stBass.currentPositionMs)
+            assertTrue("Song must remain playing in BASSMIDI", stBass.isPlaying)
+            assertFalse("Score card must not appear mid-song in BASSMIDI", stBass.isScoreVisible)
+            assertTrue("Playback position must advance past 1400ms in BASSMIDI (was $engPosBass)", engPosBass >= 1450L)
+            assertTrue("Lyric sweepProgress must be > 0 during active phrase in BASSMIDI (was ${stBass.sweepProgress})", stBass.sweepProgress > 0f)
+
+            // 3. Switching from RUSTYSYNTH -> BASSMIDI mid-song (past 1500ms) must NOT stop the song
+            player.stop()
+            player.setSynthEngine("RUSTYSYNTH")
+            assertTrue("RustySynth playback should start cleanly", player.playMidi(midiBytes, song))
+            player.seek(1650L)
+            Thread.sleep(150)
+            assertTrue("RustySynth should be playing > 1500ms before switch", player.playbackState.value.isPlaying && player.playbackState.value.currentPositionMs >= 1650L)
+
+            val afterToBass = player.toggleSynthEngine()
+            assertEquals("BASSMIDI", afterToBass)
+            Thread.sleep(350)
+            val stAfterBassSwitch = player.playbackState.value
+            assertTrue("Switching to BASSMIDI mid-song must NOT stop playback", stAfterBassSwitch.isPlaying)
+            assertFalse("Switching to BASSMIDI mid-song must NOT trigger score screen", stAfterBassSwitch.isScoreVisible)
+            assertTrue("Playback position after switching to BASSMIDI must keep advancing (was ${stAfterBassSwitch.currentPositionMs})", stAfterBassSwitch.currentPositionMs >= 1650L)
+
+            // 4. Switching back BASSMIDI -> RUSTYSYNTH mid-song must also stay playing smoothly
+            val afterToRust = player.toggleSynthEngine()
+            assertEquals("RUSTYSYNTH", afterToRust)
+            Thread.sleep(250)
+            val stAfterRustSwitch = player.playbackState.value
+            assertTrue("Switching back to RUSTYSYNTH mid-song must NOT stop playback", stAfterRustSwitch.isPlaying)
+            assertFalse("Switching back to RUSTYSYNTH mid-song must NOT trigger score screen", stAfterRustSwitch.isScoreVisible)
+        } finally {
+            player.stop()
+            player.setSynthEngine("RUSTYSYNTH")
+            player.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testMicDefaultOffAndCompactSingerModal() {
+        val tempDir = java.nio.file.Files.createTempDirectory("mic_default_off_test").toFile()
+        val settingsFile = File(tempDir, "bossing_pc_settings.json")
+        val repo = repository!!
+        val player = midiPlayer ?: return
+        val primarySettingsFile = DesktopStageSettingsManager.getPrimarySettingsFile()
+        val primaryBackup = if (primarySettingsFile.exists()) primarySettingsFile.readBytes() else null
+        val stageWin = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow(repo, player, server)
+        try {
+            // 1. Default DesktopStageSettings & legacy JSON without isMicEnabled must default to OFF (false)
+            assertFalse("DesktopStageSettings default isMicEnabled must be false", DesktopStageSettings().isMicEnabled)
+            settingsFile.writeText("""{"masterVolume": 0.8}""")
+            val loaded = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertFalse("Loaded settings without isMicEnabled key must default to false", loaded.isMicEnabled)
+
+            // 2. Audio Mixer & DSP mic active indicator must match pitchScorer live/score state (never report ON when screen shows MIC OFF)
+            player.pitchScorer.stop()
+            stageWin.stageSettings = stageWin.stageSettings.copy(isMicEnabled = true)
+            assertFalse("isMicInputActive must be false when capture & scoreState are off", stageWin.isMicInputActive())
+            assertFalse("Stage screen scoreState.isMicEnabled must remain false", player.pitchScorer.scoreState.value.isMicEnabled)
+
+            // 3. Compact singer modal & stage banner HTML/Swing verification
+            val remoteHtml = com.example.midikaraokeplayer.desktop.server.DesktopKaraokeHtmlTemplates.buildRemoteHtml()
+            assertTrue("Check-in modal must use compact-singer-modal styling", remoteHtml.contains("""<div class="modal-card compact-singer-modal" style="border-color:var(--accent-blue);">"""))
+            assertTrue("Roster modal must use compact-singer-modal styling", remoteHtml.contains("""<div class="modal-card compact-singer-modal" style="border-color:var(--accent-green);">"""))
+
+            val stageHtml = com.example.midikaraokeplayer.desktop.server.DesktopKaraokeHtmlTemplates.buildStageHtml()
+            assertTrue("Stage intro-banner must cap max-width to 440px", stageHtml.contains("max-width: min(440px, 78vw);"))
+
+            val img = java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+            val g2 = img.createGraphics()
+            try {
+                g2.font = java.awt.Font("Segoe UI", java.awt.Font.BOLD, 16)
+                val clipped = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.clipTextToWidth(
+                    "Very Long Singer Name That Needs Compact Clipping",
+                    g2.fontMetrics,
+                    140f
+                )
+                assertTrue("Clipped text must end with ellipsis", clipped.endsWith("..."))
+                assertTrue("Clipped text must fit within maxWidth", g2.fontMetrics.stringWidth(clipped) <= 140)
+            } finally {
+                g2.dispose()
+            }
+        } finally {
+            stageWin.dispose()
+            if (primaryBackup != null) {
+                primarySettingsFile.writeBytes(primaryBackup)
+            } else if (primarySettingsFile.exists()) {
+                primarySettingsFile.delete()
+            }
+            tempDir.deleteRecursively()
         }
     }
 }

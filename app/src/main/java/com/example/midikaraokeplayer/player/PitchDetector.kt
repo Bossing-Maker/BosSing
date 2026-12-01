@@ -55,6 +55,10 @@ class PitchDetector(
         }
     }
 
+    private val scratchLock = Any()
+    private var scratchAudio = FloatArray(0)
+    private var scratchYin = FloatArray(0)
+
     /**
      * Analyzes a 16-bit PCM mono audio buffer and extracts the fundamental singing pitch.
      * Normalizes short samples to [-1.0f, +1.0f] float space to eliminate floating-point precision loss.
@@ -104,110 +108,119 @@ class PitchDetector(
             }
         }
 
-        // 1. Convert to normalized float array [-1.0f, +1.0f] and compute RMS
-        var sumSquare = 0.0
-        val audio = FloatArray(length)
-        for (i in 0 until length) {
-            val s = buffer[i] / 32768.0f
-            audio[i] = s
-            sumSquare += s * s
-        }
-        val rms = sqrt(sumSquare / length).toFloat()
-        if (rms < minRmsThreshold) {
-            return null
-        }
-
-        val halfLen = length / 2
-        val yinBuffer = FloatArray(halfLen)
-
-        // Step 1: Squared difference function (TarsosDSP Step 2)
-        for (tau in 1 until halfLen) {
-            var diff = 0.0f
-            for (i in 0 until halfLen) {
-                val delta = audio[i] - audio[i + tau]
-                diff += delta * delta
+        synchronized(scratchLock) {
+            if (scratchAudio.size < length) {
+                scratchAudio = FloatArray(length)
             }
-            yinBuffer[tau] = diff
-        }
+            val audio = scratchAudio
 
-        // Step 2: Cumulative mean normalized difference function (TarsosDSP Step 3)
-        yinBuffer[0] = 1.0f
-        var runningSum = 0.0f
-        for (tau in 1 until halfLen) {
-            runningSum += yinBuffer[tau]
-            yinBuffer[tau] = if (runningSum > 0f) {
-                (yinBuffer[tau] * tau) / runningSum
-            } else {
-                1.0f
+            // 1. Convert to normalized float array [-1.0f, +1.0f] and compute RMS
+            var sumSquare = 0.0
+            for (i in 0 until length) {
+                val s = buffer[i] / 32768.0f
+                audio[i] = s
+                sumSquare += s * s
             }
-        }
-
-        // Step 3: Absolute thresholding constrained to human vocal range [45 Hz .. 1200 Hz] (TarsosDSP Step 4)
-        val minTau = (sampleRate / 1200).coerceAtLeast(3)
-        val maxTau = minOf(halfLen - 1, (sampleRate / 45))
-        if (minTau >= maxTau) return null
-
-        var tauEstimate = -1
-        for (tau in minTau until maxTau) {
-            if (yinBuffer[tau] < threshold) {
-                var localMin = tau
-                while (localMin + 1 < maxTau && yinBuffer[localMin + 1] < yinBuffer[localMin]) {
-                    localMin++
-                }
-                tauEstimate = localMin
-                break
-            }
-        }
-
-        if (tauEstimate == -1) {
-            // Secondary fallback search for dip below 0.65f (handles noise / vocal rasp)
-            var minVal = 1.0f
-            var minTauEst = -1
-            for (tau in minTau until maxTau) {
-                if (yinBuffer[tau] < minVal) {
-                    minVal = yinBuffer[tau]
-                    minTauEst = tau
-                }
-            }
-            if (minTauEst != -1 && minVal < 0.65f) {
-                tauEstimate = minTauEst
-            } else {
+            val rms = sqrt(sumSquare / length).toFloat()
+            if (rms < minRmsThreshold) {
                 return null
             }
-        }
 
-        // Step 4: Parabolic interpolation (TarsosDSP Step 5)
-        val betterTau: Float
-        if (tauEstimate < 1 || tauEstimate >= halfLen - 1) {
-            betterTau = tauEstimate.toFloat()
-        } else {
-            val s0 = yinBuffer[tauEstimate - 1]
-            val s1 = yinBuffer[tauEstimate]
-            val s2 = yinBuffer[tauEstimate + 1]
-            val denom = 2.0f * (2.0f * s1 - s2 - s0)
-            betterTau = if (denom != 0.0f) {
-                tauEstimate + (s2 - s0) / denom
-            } else {
-                tauEstimate.toFloat()
+            val halfLen = length / 2
+            if (scratchYin.size < halfLen) {
+                scratchYin = FloatArray(halfLen)
             }
+            val yinBuffer = scratchYin
+
+            // Step 1: Squared difference function (TarsosDSP Step 2)
+            for (tau in 1 until halfLen) {
+                var diff = 0.0f
+                for (i in 0 until halfLen) {
+                    val delta = audio[i] - audio[i + tau]
+                    diff += delta * delta
+                }
+                yinBuffer[tau] = diff
+            }
+
+            // Step 2: Cumulative mean normalized difference function (TarsosDSP Step 3)
+            yinBuffer[0] = 1.0f
+            var runningSum = 0.0f
+            for (tau in 1 until halfLen) {
+                runningSum += yinBuffer[tau]
+                yinBuffer[tau] = if (runningSum > 0f) {
+                    (yinBuffer[tau] * tau) / runningSum
+                } else {
+                    1.0f
+                }
+            }
+
+            // Step 3: Absolute thresholding constrained to human vocal range [45 Hz .. 1200 Hz] (TarsosDSP Step 4)
+            val minTau = (sampleRate / 1200).coerceAtLeast(3)
+            val maxTau = minOf(halfLen - 1, (sampleRate / 45))
+            if (minTau >= maxTau) return null
+
+            var tauEstimate = -1
+            for (tau in minTau until maxTau) {
+                if (yinBuffer[tau] < threshold) {
+                    var localMin = tau
+                    while (localMin + 1 < maxTau && yinBuffer[localMin + 1] < yinBuffer[localMin]) {
+                        localMin++
+                    }
+                    tauEstimate = localMin
+                    break
+                }
+            }
+
+            if (tauEstimate == -1) {
+                // Secondary fallback search for dip below 0.65f (handles noise / vocal rasp)
+                var minVal = 1.0f
+                var minTauEst = -1
+                for (tau in minTau until maxTau) {
+                    if (yinBuffer[tau] < minVal) {
+                        minVal = yinBuffer[tau]
+                        minTauEst = tau
+                    }
+                }
+                if (minTauEst != -1 && minVal < 0.65f) {
+                    tauEstimate = minTauEst
+                } else {
+                    return null
+                }
+            }
+
+            // Step 4: Parabolic interpolation (TarsosDSP Step 5)
+            val betterTau: Float
+            if (tauEstimate < 1 || tauEstimate >= halfLen - 1) {
+                betterTau = tauEstimate.toFloat()
+            } else {
+                val s0 = yinBuffer[tauEstimate - 1]
+                val s1 = yinBuffer[tauEstimate]
+                val s2 = yinBuffer[tauEstimate + 1]
+                val denom = 2.0f * (2.0f * s1 - s2 - s0)
+                betterTau = if (denom != 0.0f) {
+                    tauEstimate + (s2 - s0) / denom
+                } else {
+                    tauEstimate.toFloat()
+                }
+            }
+
+            val freq = sampleRate.toFloat() / betterTau
+            if (freq < 45f || freq > 1400f) return null
+
+            val midiFloat = frequencyToMidi(freq)
+            val roundedMidi = midiFloat.roundToInt().coerceIn(0, 127)
+            val cents = (midiFloat - roundedMidi) * 100.0f
+            val clarity = (1.0f - yinBuffer[tauEstimate]).coerceIn(0f, 1f)
+
+            return PitchResult(
+                frequencyHz = freq,
+                midiNote = midiFloat,
+                noteNumber = roundedMidi,
+                noteName = midiToNoteName(roundedMidi),
+                centsOff = cents,
+                clarity = clarity,
+                rmsEnergy = rms
+            )
         }
-
-        val freq = sampleRate.toFloat() / betterTau
-        if (freq < 45f || freq > 1400f) return null
-
-        val midiFloat = frequencyToMidi(freq)
-        val roundedMidi = midiFloat.roundToInt().coerceIn(0, 127)
-        val cents = (midiFloat - roundedMidi) * 100.0f
-        val clarity = (1.0f - yinBuffer[tauEstimate]).coerceIn(0f, 1f)
-
-        return PitchResult(
-            frequencyHz = freq,
-            midiNote = midiFloat,
-            noteNumber = roundedMidi,
-            noteName = midiToNoteName(roundedMidi),
-            centsOff = cents,
-            clarity = clarity,
-            rmsEnergy = rms
-        )
     }
 }

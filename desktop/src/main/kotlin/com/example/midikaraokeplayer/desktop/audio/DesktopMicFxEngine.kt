@@ -3,10 +3,13 @@ package com.example.midikaraokeplayer.desktop.audio
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.sound.sampled.AudioFormat
-import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Vocal Reverb & Echo presets for Desktop BosSing Karaoke.
@@ -89,8 +92,188 @@ data class DesktopMicFxDspResult(
 )
 
 /**
+ * 3-Band Vocal Equalizer presets (Low 120Hz Shelf, Mid 1.25kHz Peaking, High 4.5kHz Shelf).
+ */
+enum class DesktopVocalEqPreset(
+    val id: String,
+    val displayName: String,
+    val lowDb: Float,
+    val midDb: Float,
+    val highDb: Float
+) {
+    FLAT("flat", "Flat (0dB)", 0.0f, 0.0f, 0.0f),
+    WARM("warm", "Warm Ballad", 3.5f, 1.0f, -1.5f),
+    BRIGHT("bright", "Crystal Air", -1.5f, 2.0f, 4.5f),
+    KARAOKE("karaoke", "Videoke Punch", 2.5f, 3.0f, 3.5f),
+    PRESENCE("presence", "Stage Cut", -2.5f, 4.5f, 3.0f),
+    CUSTOM("custom", "Custom", 0.0f, 0.0f, 0.0f);
+
+    companion object {
+        val selectablePresets: List<DesktopVocalEqPreset> = listOf(
+            FLAT, WARM, BRIGHT, KARAOKE, PRESENCE
+        )
+
+        fun fromString(raw: String?): DesktopVocalEqPreset {
+            val clean = raw?.trim()?.lowercase() ?: return FLAT
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.id.equals(clean, ignoreCase = true) ||
+                    it.displayName.equals(clean, ignoreCase = true)
+            } ?: FLAT
+        }
+
+        fun matchingPreset(lowDb: Float, midDb: Float, highDb: Float): DesktopVocalEqPreset {
+            return selectablePresets.firstOrNull { preset ->
+                abs(preset.lowDb - lowDb) <= 0.25f &&
+                    abs(preset.midDb - midDb) <= 0.25f &&
+                    abs(preset.highDb - highDb) <= 0.25f
+            } ?: CUSTOM
+        }
+    }
+}
+
+/**
+ * Non-allocating 2nd-order IIR Biquad filter (Transposed Direct Form II) using
+ * Robert Bristow-Johnson Audio EQ Cookbook shelving/peaking coefficients.
+ */
+class VocalEqBiquad(
+    private val type: BandType,
+    private val centerHz: Float,
+    private val q: Float
+) {
+    enum class BandType { LOW_SHELF, PEAKING, HIGH_SHELF }
+
+    private var b0 = 1.0f
+    private var b1 = 0.0f
+    private var b2 = 0.0f
+    private var a1 = 0.0f
+    private var a2 = 0.0f
+    private var z1 = 0.0f
+    private var z2 = 0.0f
+    var isBypassed: Boolean = true
+        private set
+
+    fun configure(sampleRate: Int, gainDb: Float) {
+        val clampedDb = if (gainDb.isFinite()) gainDb.coerceIn(-12.0f, 12.0f) else 0.0f
+        if (abs(clampedDb) < 0.05f) {
+            b0 = 1.0f
+            b1 = 0.0f
+            b2 = 0.0f
+            a1 = 0.0f
+            a2 = 0.0f
+            isBypassed = true
+            return
+        }
+
+        val sr = sampleRate.coerceIn(16000, 192000).toDouble()
+        val fc = centerHz.toDouble().coerceIn(20.0, sr * 0.45)
+        val w0 = 2.0 * PI * fc / sr
+        val cosW0 = cos(w0)
+        val sinW0 = sin(w0)
+        val alpha = sinW0 / (2.0 * q.toDouble().coerceIn(0.2, 8.0))
+        val amp = 10.0.pow(clampedDb.toDouble() / 40.0)
+
+        val rawB0: Double
+        val rawB1: Double
+        val rawB2: Double
+        val rawA0: Double
+        val rawA1: Double
+        val rawA2: Double
+
+        when (type) {
+            BandType.LOW_SHELF -> {
+                val twoSqrtAAlpha = 2.0 * sqrt(amp) * alpha
+                rawB0 = amp * ((amp + 1.0) - (amp - 1.0) * cosW0 + twoSqrtAAlpha)
+                rawB1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cosW0)
+                rawB2 = amp * ((amp + 1.0) - (amp - 1.0) * cosW0 - twoSqrtAAlpha)
+                rawA0 = (amp + 1.0) + (amp - 1.0) * cosW0 + twoSqrtAAlpha
+                rawA1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cosW0)
+                rawA2 = (amp + 1.0) + (amp - 1.0) * cosW0 - twoSqrtAAlpha
+            }
+            BandType.PEAKING -> {
+                rawB0 = 1.0 + alpha * amp
+                rawB1 = -2.0 * cosW0
+                rawB2 = 1.0 - alpha * amp
+                rawA0 = 1.0 + alpha / amp
+                rawA1 = -2.0 * cosW0
+                rawA2 = 1.0 - alpha / amp
+            }
+            BandType.HIGH_SHELF -> {
+                val twoSqrtAAlpha = 2.0 * sqrt(amp) * alpha
+                rawB0 = amp * ((amp + 1.0) + (amp - 1.0) * cosW0 + twoSqrtAAlpha)
+                rawB1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cosW0)
+                rawB2 = amp * ((amp + 1.0) + (amp - 1.0) * cosW0 - twoSqrtAAlpha)
+                rawA0 = (amp + 1.0) - (amp - 1.0) * cosW0 + twoSqrtAAlpha
+                rawA1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cosW0)
+                rawA2 = (amp + 1.0) - (amp - 1.0) * cosW0 - twoSqrtAAlpha
+            }
+        }
+
+        val invA0 = if (abs(rawA0) > 1e-9) 1.0 / rawA0 else 1.0
+        b0 = (rawB0 * invA0).toFloat()
+        b1 = (rawB1 * invA0).toFloat()
+        b2 = (rawB2 * invA0).toFloat()
+        a1 = (rawA1 * invA0).toFloat()
+        a2 = (rawA2 * invA0).toFloat()
+        isBypassed = false
+    }
+
+    fun processSample(x: Float): Float {
+        if (isBypassed) return x
+        val y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return if (y.isFinite()) y else x
+    }
+
+    fun resetState() {
+        z1 = 0.0f
+        z2 = 0.0f
+    }
+}
+
+/**
+ * 3-Band Vocal EQ Chain:
+ * - Low Shelf @ 120 Hz (Warmth & body)
+ * - Mid Peaking @ 1250 Hz (Vocal presence & clarity)
+ * - High Shelf @ 4500 Hz (Air & brilliance)
+ */
+class DesktopVocalEqChain(val sampleRate: Int = 44100) {
+    private val lowBand = VocalEqBiquad(VocalEqBiquad.BandType.LOW_SHELF, 120.0f, 0.707f)
+    private val midBand = VocalEqBiquad(VocalEqBiquad.BandType.PEAKING, 1250.0f, 1.0f)
+    private val highBand = VocalEqBiquad(VocalEqBiquad.BandType.HIGH_SHELF, 4500.0f, 0.707f)
+
+    @Volatile
+    var isEnabled: Boolean = true
+
+    val isActive: Boolean
+        get() = isEnabled && (!lowBand.isBypassed || !midBand.isBypassed || !highBand.isBypassed)
+
+    fun configure(lowDb: Float, midDb: Float, highDb: Float) {
+        lowBand.configure(sampleRate, lowDb)
+        midBand.configure(sampleRate, midDb)
+        highBand.configure(sampleRate, highDb)
+    }
+
+    fun processSample(input: Float): Float {
+        if (!isActive) return input
+        var s = lowBand.processSample(input)
+        s = midBand.processSample(s)
+        s = highBand.processSample(s)
+        return s
+    }
+
+    fun resetState() {
+        lowBand.resetState()
+        midBand.resetState()
+        highBand.resetState()
+    }
+}
+
+/**
  * Real-time Desktop Vocal FX DSP & Low-Latency Live Mic Monitor Engine.
- * Mirrors :app's KaraokeMicEngine without blocking capture or YIN pitch detection.
+ * Mirrors :app's KaraokeMicEngine without blocking capture or YIN pitch detection,
+ * and adds a 3-Band Biquad Vocal Equalizer.
  */
 class DesktopMicFxEngine(
     val sampleRate: Int = DEFAULT_SAMPLE_RATE
@@ -98,11 +281,14 @@ class DesktopMicFxEngine(
     companion object {
         const val DEFAULT_SAMPLE_RATE = 44100
         const val MAX_DELAY_MS = 500
+        const val MIN_EQ_DB = -12.0f
+        const val MAX_EQ_DB = 12.0f
 
         /**
          * Deterministic, non-allocating enhanced DSP processor for unit testing & live monitor path:
          * - Smart Noise Gate (anti-hum with smooth attack/release envelope)
          * - High-frequency vocal shimmer / tone presence boost
+         * - Optional 3-Band Biquad Vocal Equalizer (Low / Mid / High)
          * - Circular feedback echo delay line with strict finite & 16-bit PCM clamping
          */
         fun processEnhancedDsp(
@@ -120,7 +306,8 @@ class DesktopMicFxEngine(
             isNoiseGateEnabled: Boolean = true,
             noiseGateThreshold: Float = 0.015f,
             initialGateGain: Float = 1.0f,
-            initialPrevSample: Float = 0.0f
+            initialPrevSample: Float = 0.0f,
+            vocalEqChain: DesktopVocalEqChain? = null
         ): DesktopMicFxDspResult {
             val safeLen = length.coerceIn(0, minOf(input.size, output.size))
             val bufferSize = delayBuffer.size
@@ -173,16 +360,22 @@ class DesktopMicFxEngine(
                 }
                 prevSample = if (rawDry.isFinite()) rawDry else 0f
 
+                val eqProcessedDry = if (vocalEqChain != null && vocalEqChain.isActive && effectiveGain > 0.001f) {
+                    vocalEqChain.processSample(dryWithTone)
+                } else {
+                    dryWithTone
+                }
+
                 val readPos = if (bufferSize > 0) (currWrite - safeDelaySamples + bufferSize) % bufferSize else 0
                 val rawDelayed = if (safeDelaySamples > 0 && bufferSize > 0) delayBuffer[readPos] else 0f
                 val delayed = if (rawDelayed.isFinite()) rawDelayed else 0f
 
-                val wet = dryWithTone + delayed * (safeEcho * safeMix)
+                val wet = eqProcessedDry + delayed * (safeEcho * safeMix)
                 val safeWet = if (wet.isFinite()) wet.coerceIn(-32767f, 32767f) else 0f
                 output[i] = safeWet.toInt().toShort()
 
                 val rawFeedback = if (safeDelaySamples > 0 && bufferSize > 0 && safeEcho > 0.0001f) {
-                    dryWithTone * 0.85f + delayed * (safeDecay * safeEcho)
+                    eqProcessedDry * 0.85f + delayed * (safeDecay * safeEcho)
                 } else {
                     0f
                 }
@@ -242,6 +435,30 @@ class DesktopMicFxEngine(
     @Volatile
     var isTonePresenceEnabled: Boolean = true
 
+    private val vocalEqChain = DesktopVocalEqChain(sampleRate.coerceAtLeast(16000))
+
+    @Volatile
+    var vocalEqLowDb: Float = 0.0f
+        private set
+
+    @Volatile
+    var vocalEqMidDb: Float = 0.0f
+        private set
+
+    @Volatile
+    var vocalEqHighDb: Float = 0.0f
+        private set
+
+    @Volatile
+    var vocalEqPreset: DesktopVocalEqPreset = DesktopVocalEqPreset.FLAT
+        private set
+
+    var isVocalEqEnabled: Boolean
+        get() = vocalEqChain.isEnabled
+        set(value) {
+            vocalEqChain.isEnabled = value
+        }
+
     @Volatile
     var lastPeakLevel: Float = 0.0f
         private set
@@ -264,6 +481,59 @@ class DesktopMicFxEngine(
         return resolved
     }
 
+    fun setVocalEqBands(lowDb: Float, midDb: Float, highDb: Float) {
+        val safeLow = if (lowDb.isFinite()) lowDb.coerceIn(MIN_EQ_DB, MAX_EQ_DB) else 0.0f
+        val safeMid = if (midDb.isFinite()) midDb.coerceIn(MIN_EQ_DB, MAX_EQ_DB) else 0.0f
+        val safeHigh = if (highDb.isFinite()) highDb.coerceIn(MIN_EQ_DB, MAX_EQ_DB) else 0.0f
+        synchronized(dspLock) {
+            vocalEqLowDb = safeLow
+            vocalEqMidDb = safeMid
+            vocalEqHighDb = safeHigh
+            vocalEqChain.configure(safeLow, safeMid, safeHigh)
+            vocalEqPreset = DesktopVocalEqPreset.matchingPreset(safeLow, safeMid, safeHigh)
+        }
+    }
+
+    fun setVocalEqLowDb(db: Float) {
+        setVocalEqBands(db, vocalEqMidDb, vocalEqHighDb)
+    }
+
+    fun setVocalEqMidDb(db: Float) {
+        setVocalEqBands(vocalEqLowDb, db, vocalEqHighDb)
+    }
+
+    fun setVocalEqHighDb(db: Float) {
+        setVocalEqBands(vocalEqLowDb, vocalEqMidDb, db)
+    }
+
+    fun setVocalEqPreset(preset: DesktopVocalEqPreset): DesktopVocalEqPreset {
+        val target = if (preset == DesktopVocalEqPreset.CUSTOM) vocalEqPreset else preset
+        synchronized(dspLock) {
+            vocalEqLowDb = target.lowDb
+            vocalEqMidDb = target.midDb
+            vocalEqHighDb = target.highDb
+            vocalEqChain.configure(target.lowDb, target.midDb, target.highDb)
+            vocalEqPreset = target
+        }
+        return target
+    }
+
+    fun setVocalEqPreset(rawPreset: String?): DesktopVocalEqPreset {
+        val resolved = DesktopVocalEqPreset.fromString(rawPreset)
+        return setVocalEqPreset(resolved)
+    }
+
+    fun resetVocalEq() {
+        synchronized(dspLock) {
+            vocalEqLowDb = 0.0f
+            vocalEqMidDb = 0.0f
+            vocalEqHighDb = 0.0f
+            vocalEqChain.configure(0.0f, 0.0f, 0.0f)
+            vocalEqChain.resetState()
+            vocalEqPreset = DesktopVocalEqPreset.FLAT
+        }
+    }
+
     fun setMonitorEnabled(enabled: Boolean): Boolean {
         isMonitorEnabled = enabled
         return if (enabled) {
@@ -281,6 +551,7 @@ class DesktopMicFxEngine(
             gateGain = 1.0f
             prevSample = 0f
             lastPeakLevel = 0f
+            vocalEqChain.resetState()
         }
     }
 
@@ -313,7 +584,8 @@ class DesktopMicFxEngine(
                 isNoiseGateEnabled = isNoiseGateEnabled,
                 noiseGateThreshold = noiseGateThreshold,
                 initialGateGain = gateGain,
-                initialPrevSample = prevSample
+                initialPrevSample = prevSample,
+                vocalEqChain = vocalEqChain
             )
             writeIndex = res.writeIndex
             gateGain = res.lastGateGain
@@ -382,30 +654,44 @@ class DesktopMicFxEngine(
         return outCopy
     }
 
-    private fun startMonitorOutputLine(): Boolean {
+    fun restartMonitorOutputLine(): Boolean {
+        if (!isMonitorEnabled) return false
+        return startMonitorOutputLine(forceReopen = true)
+    }
+
+    private fun startMonitorOutputLine(forceReopen: Boolean = false): Boolean {
         synchronized(lineLock) {
-            if (isOutputLoopRunning.get() && monitorLine?.isOpen == true) return true
+            if (!forceReopen && isOutputLoopRunning.get() && monitorLine?.isOpen == true) return true
             stopMonitorOutputLineLocked()
 
             return try {
-                val format = AudioFormat(sampleRate.toFloat(), 16, 1, true, false)
-                val info = DataLine.Info(SourceDataLine::class.java, format)
-                val line = AudioSystem.getLine(info) as SourceDataLine
-                line.open(format, 8192)
-                line.start()
+                val stereoFormat = AudioFormat(sampleRate.toFloat(), 16, 2, true, false)
+                val monoFormat = AudioFormat(sampleRate.toFloat(), 16, 1, true, false)
+                // Prefer stereo output so Bluetooth A2DP speakers that reject mono SourceDataLine play cleanly
+                val opened = DesktopAudioDeviceHelper.openSourceDataLine(
+                    preferredFormats = listOf(stereoFormat, monoFormat),
+                    bufferSizeBytes = 8192
+                ) ?: run {
+                    System.err.println("⚠️ Mic Monitor: No audio output device available for monitor line.")
+                    isOutputLoopRunning.set(false)
+                    monitorLine = null
+                    return false
+                }
+                val (line, openedFormat) = opened
                 monitorLine = line
                 monitorQueue.clear()
                 isOutputLoopRunning.set(true)
 
                 monitorThread = Thread({
-                    runMonitorOutputLoop(line)
+                    runMonitorOutputLoop(line, openedFormat.channels == 2)
                 }, "BosSingMicMonitorOut").apply {
                     isDaemon = true
                     priority = Thread.MAX_PRIORITY - 1
                     start()
                 }
                 true
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                System.err.println("⚠️ Mic Monitor open failed: ${e.message}")
                 isOutputLoopRunning.set(false)
                 monitorLine = null
                 false
@@ -413,19 +699,34 @@ class DesktopMicFxEngine(
         }
     }
 
-    private fun runMonitorOutputLoop(line: SourceDataLine) {
+    private fun runMonitorOutputLoop(line: SourceDataLine, upmixStereo: Boolean) {
         try {
             while (isOutputLoopRunning.get() && !Thread.currentThread().isInterrupted) {
                 val chunk = monitorQueue.take()
                 if (!isOutputLoopRunning.get()) break
                 if (line.isOpen) {
-                    line.write(chunk, 0, chunk.size)
+                    val outBytes = if (upmixStereo) {
+                        DesktopAudioDeviceHelper.upmixMono16LeToStereo16Le(chunk)
+                    } else {
+                        chunk
+                    }
+                    line.write(outBytes, 0, outBytes.size)
                 }
             }
         } catch (_: InterruptedException) {
             // Normal shutdown
-        } catch (_: Exception) {
-            // Audio device removed or closed
+        } catch (e: Exception) {
+            System.err.println("⚠️ Mic Monitor audio stream disconnected: ${e.message}")
+            if (isOutputLoopRunning.get() && isMonitorEnabled) {
+                Thread {
+                    try {
+                        Thread.sleep(250)
+                        if (isMonitorEnabled) {
+                            startMonitorOutputLine(forceReopen = true)
+                        }
+                    } catch (_: Exception) {}
+                }.apply { isDaemon = true; start() }
+            }
         }
     }
 

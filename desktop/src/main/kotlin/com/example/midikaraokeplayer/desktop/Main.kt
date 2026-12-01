@@ -3,7 +3,6 @@ package com.example.midikaraokeplayer.desktop
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
 import com.example.midikaraokeplayer.desktop.player.DesktopMidiPlayer
 import com.example.midikaraokeplayer.desktop.server.DesktopKaraokeHttpServer
-import com.example.midikaraokeplayer.desktop.ui.DesktopKaraokeWindow
 import java.io.File
 import javax.swing.SwingUtilities
 
@@ -96,6 +95,14 @@ object DesktopAppDirectoryResolver {
  * Main application launcher for BosSingKaraokePC — Host Edition.
  */
 fun main(args: Array<String>) {
+    // Prevent Java2D Direct3D9/DirectDraw from contending with JavaFX Prism hardware pipeline on Windows
+    if (System.getProperty("sun.java2d.d3d") == null) {
+        System.setProperty("sun.java2d.d3d", "false")
+    }
+    if (System.getProperty("sun.java2d.noddraw") == null) {
+        System.setProperty("sun.java2d.noddraw", "true")
+    }
+
     println("==================================================")
     println("🎤 Starting BosSingKaraokePC — Host Edition")
     println("==================================================")

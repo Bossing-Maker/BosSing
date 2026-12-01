@@ -9,8 +9,8 @@ import java.io.InputStream
 import java.util.Locale
 
 /**
- * Manages General MIDI SoundFont banks (.sf2 / .sf3), validation of SoundFont headers (RIFF/sfbk),
- * anti-clipping attenuation, and active soundfont persistence.
+ * Manages General MIDI SoundFont bank (.sf2 / .sf3) selection, RIFF/sfbk header validation,
+ * atomic asset extraction, and active SoundFont persistence.
  */
 class SoundFontManager(private val context: Context) {
 
@@ -25,13 +25,14 @@ class SoundFontManager(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("soundfont_prefs", Context.MODE_PRIVATE)
 
+    @Volatile
     private var activeSoundFont: SoundFontInfo = defaultAssetSoundFont
-    private var secondarySoundFont: SoundFontInfo? = null
 
     init {
-        ensureSoundFontReadmeExists()
-        loadPersistedSoundFont()
-        loadPersistedSecondarySoundFont()
+        loadPersistedSoundFontFast()
+        Thread({
+            ensureSoundFontReadmeExists()
+        }, "SoundFontManagerInit").start()
     }
 
     private fun ensureSoundFontReadmeExists() {
@@ -49,7 +50,7 @@ class SoundFontManager(private val context: Context) {
                     Place your custom General MIDI SoundFont files (.sf2 or .sf3) here.
 
                     • They will appear automatically in BosSing Settings -> SoundFont Banks Manager.
-                    • Select any bank as Primary GM or Secondary HD Sound Layer!
+                    • Select any custom bank as your active General MIDI SoundFont!
                     """.trimIndent()
                 )
             }
@@ -57,7 +58,7 @@ class SoundFontManager(private val context: Context) {
     }
 
     fun getActiveSoundFont(): SoundFontInfo = activeSoundFont
-    fun getSecondarySoundFont(): SoundFontInfo? = secondarySoundFont
+    fun getSecondarySoundFont(): SoundFontInfo? = null
 
     private fun findExternalDefaultFile(): java.io.File? {
         val candidates = mutableListOf(
@@ -87,55 +88,90 @@ class SoundFontManager(private val context: Context) {
         }.getOrNull()
     }
 
-    private var cachedDefaultFile: java.io.File? = null
+    private fun findBundledAssetPath(fileName: String): String? {
+        return runCatching {
+            val defaultDir = context.assets.list("defaultsounfont") ?: emptyArray()
+            val soundfontsDir = context.assets.list("soundfonts") ?: emptyArray()
+            val matchedDefault = defaultDir.firstOrNull { it.equals(fileName, ignoreCase = true) }
+            if (matchedDefault != null) return@runCatching "defaultsounfont/$matchedDefault"
+            val matchedSf = soundfontsDir.firstOrNull { it.equals(fileName, ignoreCase = true) }
+            if (matchedSf != null) return@runCatching "soundfonts/$matchedSf"
+            null
+        }.getOrNull()
+    }
 
-    fun getSoundFontFile(soundFont: SoundFontInfo): java.io.File? {
-        if (soundFont.id == "asset_default" || soundFont.source == SoundFontSource.BUNDLED_ASSET) {
-            val cached = cachedDefaultFile
-            if (cached != null && cached.exists() && cached.length() > 1000L) {
-                return cached
-            }
-
-            // 1. Check if user placed a real Default.sf2 override in /sdcard/BosSing/SoundFonts/
-            val extDefault = findExternalDefaultFile()
-            val targetFile = java.io.File(context.filesDir, "Default.sf2")
-            if (extDefault != null) {
-                // Purge any old cached 642 KB Default.sf2 from internal filesDir
-                runCatching { if (targetFile.exists()) targetFile.delete() }
-                cachedDefaultFile = extDefault
-                return extDefault
-            }
-
-            // 2. Check if a bundled Default.sf2 asset still exists in APK assets
-            val assetPath = findBundledDefaultAssetPath()
-            if (assetPath != null) {
-                runCatching {
-                    val expectedSize = runCatching {
-                        context.assets.openFd(assetPath).use { it.length }
-                    }.getOrDefault(-1L)
-
-                    if (!targetFile.exists() || targetFile.length() < 1000L || (expectedSize > 0L && targetFile.length() != expectedSize)) {
-                        context.assets.open(assetPath).use { input ->
-                            targetFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
+    private fun extractBundledAsset(assetPath: String, targetFile: java.io.File): java.io.File? {
+        runCatching {
+            val minExpectedLength = if (assetPath.contains("Default", ignoreCase = true)) 10_000_000L else 1_000L
+            if (!targetFile.exists() || targetFile.length() < minExpectedLength) {
+                val tmpFile = java.io.File(targetFile.parentFile, "${targetFile.name}.tmp")
+                context.assets.open(assetPath).use { input ->
+                    tmpFile.outputStream().use { output ->
+                        input.copyTo(output)
                     }
                 }
-                if (targetFile.exists() && targetFile.length() > 0) {
-                    cachedDefaultFile = targetFile
-                    return targetFile
+                if (tmpFile.exists() && tmpFile.length() >= minExpectedLength) {
+                    if (targetFile.exists()) targetFile.delete()
+                    tmpFile.renameTo(targetFile)
+                } else {
+                    runCatching { tmpFile.delete() }
                 }
-            } else {
-                // Bundled Default.sf2 was removed: delete stale cached 642 KB Default.sf2 from context.filesDir
-                runCatching { if (targetFile.exists()) targetFile.delete() }
             }
+        }
+        return if (targetFile.exists() && targetFile.length() > 1000L) targetFile else null
+    }
 
-            // 3. Auto-fallback to the first available external SoundFont in BosSing/SoundFonts
-            val firstExternal = scanBosSingSoundFonts().firstOrNull()?.uri?.path?.let { java.io.File(it) }
-            if (firstExternal != null && firstExternal.exists()) {
-                cachedDefaultFile = firstExternal
-                return firstExternal
+    @Volatile
+    private var cachedDefaultFile: java.io.File? = null
+    private val defaultFileLock = Any()
+
+    fun getSoundFontFile(soundFont: SoundFontInfo): java.io.File? {
+        if (soundFont.id == "asset_default") {
+            synchronized(defaultFileLock) {
+                val cached = cachedDefaultFile
+                if (cached != null && cached.exists() && cached.length() > 1000L) {
+                    return cached
+                }
+
+                // 1. Check if user placed a real Default.sf2 override in /sdcard/BosSing/SoundFonts/
+                val extDefault = findExternalDefaultFile()
+                val targetFile = java.io.File(context.filesDir, "Default.sf2")
+                if (extDefault != null) {
+                    // Purge any old cached Default.sf2 from internal filesDir
+                    runCatching { if (targetFile.exists()) targetFile.delete() }
+                    cachedDefaultFile = extDefault
+                    return extDefault
+                }
+
+                // 2. Check if a bundled Default.sf2 asset still exists in APK assets
+                val assetPath = findBundledDefaultAssetPath()
+                if (assetPath != null) {
+                    extractBundledAsset(assetPath, targetFile)?.let { extracted ->
+                        cachedDefaultFile = extracted
+                        return extracted
+                    }
+                } else {
+                    // Bundled Default.sf2 was removed: delete stale cached Default.sf2 from context.filesDir
+                    runCatching { if (targetFile.exists()) targetFile.delete() }
+                }
+
+                // 3. Auto-fallback to the first available external SoundFont in BosSing/SoundFonts
+                val firstExternal = scanBosSingSoundFonts().firstOrNull()?.uri?.path?.let { java.io.File(it) }
+                if (firstExternal != null && firstExternal.exists()) {
+                    cachedDefaultFile = firstExternal
+                    return firstExternal
+                }
+                return null
+            }
+        }
+
+        if (soundFont.source == SoundFontSource.BUNDLED_ASSET && soundFont.id.startsWith("asset_")) {
+            val requestedFileName = soundFont.id.removePrefix("asset_")
+            val assetPath = findBundledAssetPath(requestedFileName)
+            if (assetPath != null) {
+                val safeName = requestedFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val targetFile = java.io.File(context.filesDir, "bundled_$safeName")
+                extractBundledAsset(assetPath, targetFile)?.let { return it }
             }
             return null
         }
@@ -143,9 +179,17 @@ class SoundFontManager(private val context: Context) {
         val uri = soundFont.uri ?: return null
         if (uri.scheme == android.content.ContentResolver.SCHEME_CONTENT) {
             val ext = if (soundFont.name.endsWith(".sf3", ignoreCase = true)) "sf3" else "sf2"
-            val cachedCustom = java.io.File(context.filesDir, "custom_sf_${uri.hashCode()}.$ext")
+            val targetName = "custom_sf_${uri.hashCode()}.$ext"
+            val cachedCustom = java.io.File(context.filesDir, targetName)
             if (cachedCustom.exists() && cachedCustom.length() > 100L) {
                 return cachedCustom
+            }
+            runCatching {
+                context.filesDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith("custom_sf_") && f.name != targetName) {
+                        f.delete()
+                    }
+                }
             }
             return runCatching {
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -171,36 +215,7 @@ class SoundFontManager(private val context: Context) {
     }
 
     fun setSecondarySoundFont(soundFont: SoundFontInfo?) {
-        secondarySoundFont = soundFont
-        savePersistedSecondarySoundFont(soundFont)
-        onSoundFontChangedListener?.invoke()
-    }
-
-    private fun savePersistedSecondarySoundFont(soundFont: SoundFontInfo?) {
-        runCatching {
-            if (soundFont == null) {
-                prefs.edit()
-                    .remove("sec_active_id")
-                    .remove("sec_active_name")
-                    .remove("sec_active_uri")
-                    .apply()
-            } else {
-                prefs.edit()
-                    .putString("sec_active_id", soundFont.id)
-                    .putString("sec_active_name", soundFont.name)
-                    .putString("sec_active_uri", soundFont.uri?.toString() ?: "")
-                    .apply()
-            }
-        }
-    }
-
-    private fun loadPersistedSecondarySoundFont() {
-        runCatching {
-            val savedId = prefs.getString("sec_active_id", null) ?: return
-            val savedName = prefs.getString("sec_active_name", "") ?: ""
-            val available = getAvailableSoundFonts()
-            secondarySoundFont = available.firstOrNull { it.id == savedId || it.name.equals(savedName, ignoreCase = true) }
-        }
+        // No-op compatibility stub
     }
 
     private fun savePersistedSoundFont(soundFont: SoundFontInfo) {
@@ -216,19 +231,35 @@ class SoundFontManager(private val context: Context) {
         }
     }
 
-    private fun loadPersistedSoundFont() {
+    private fun loadPersistedSoundFontFast() {
         runCatching {
             val savedId = prefs.getString("active_id", null)
             val savedName = prefs.getString("active_name", "") ?: ""
-
-            val available = getAvailableSoundFonts()
+            val savedUriStr = prefs.getString("active_uri", "") ?: ""
+            val savedSize = prefs.getString("active_size", "") ?: ""
+            val savedSourceStr = prefs.getString("active_source", "") ?: ""
+            val savedDesc = prefs.getString("active_desc", "") ?: ""
 
             if (savedId != null) {
                 if (savedId == "asset_default" || savedId == "system_default" || savedName.equals("Default", ignoreCase = true) || savedName.equals("Android EAS General MIDI", ignoreCase = true)) {
                     activeSoundFont = defaultAssetSoundFont
                     return
                 }
-
+                val parsedUri = savedUriStr.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                val source = runCatching { SoundFontSource.valueOf(savedSourceStr) }.getOrDefault(SoundFontSource.CUSTOM_EXTERNAL)
+                val fileExists = parsedUri == null || parsedUri.scheme != "file" || parsedUri.path?.let { java.io.File(it).exists() } == true
+                if (savedName.isNotBlank() && fileExists && (parsedUri != null || source == SoundFontSource.BUNDLED_ASSET)) {
+                    activeSoundFont = SoundFontInfo(
+                        id = savedId,
+                        name = savedName,
+                        source = source,
+                        uri = parsedUri,
+                        description = savedDesc.ifBlank { "General MIDI SoundFont" },
+                        sizeFormatted = savedSize.ifBlank { "Custom" }
+                    )
+                    return
+                }
+                val available = getAvailableSoundFonts()
                 val match = available.firstOrNull { it.id == savedId || it.name.equals(savedName, ignoreCase = true) }
                 if (match != null) {
                     activeSoundFont = match
@@ -240,28 +271,21 @@ class SoundFontManager(private val context: Context) {
         }
     }
 
-    /**
-     * Automatically scans BosSing/SoundFonts and BosSing/ directories across internal and external storage
-     * for available .sf2 / .sf3 SoundFont banks.
-     */
     fun scanBosSingSoundFonts(): List<SoundFontInfo> {
         val candidates = mutableListOf<java.io.File>()
 
-        // 1. Common internal / emulated storage locations
         candidates.add(java.io.File("/storage/emulated/0/BosSing/SoundFonts"))
         candidates.add(java.io.File("/storage/emulated/0/BosSing/soundfonts"))
         candidates.add(java.io.File("/storage/emulated/0/BosSing"))
         candidates.add(java.io.File("/sdcard/BosSing/SoundFonts"))
         candidates.add(java.io.File("/sdcard/BosSing"))
 
-        // 2. Android standard external storage directory
         android.os.Environment.getExternalStorageDirectory()?.let { root ->
             candidates.add(java.io.File(root, "BosSing/SoundFonts"))
             candidates.add(java.io.File(root, "BosSing/soundfonts"))
             candidates.add(java.io.File(root, "BosSing"))
         }
 
-        // 3. Removable MicroSD cards and secondary external storage volumes
         context.getExternalFilesDirs(null).filterNotNull().forEach { extDir ->
             val rootPath = extDir.absolutePath.substringBefore("/Android/data")
             if (rootPath.isNotEmpty()) {
@@ -270,7 +294,6 @@ class SoundFontManager(private val context: Context) {
             }
         }
 
-        // 4. App-specific fallback paths
         context.getExternalFilesDir(null)?.let {
             candidates.add(java.io.File(it, "BosSing/SoundFonts"))
             candidates.add(java.io.File(it, "BosSing"))
@@ -285,7 +308,7 @@ class SoundFontManager(private val context: Context) {
             if (dir.exists() && dir.isDirectory) {
                 dir.listFiles()?.forEach { file ->
                     val lower = file.name.lowercase(Locale.ROOT)
-                    if (file.isFile && (lower.endsWith(".sf2") || lower.endsWith(".sf3"))) {
+                    if (file.isFile && lower.endsWith(".sf2")) {
                         if (seenPaths.add(lower)) {
                             val sizeStr = formatSize(file.length())
                             val parentName = file.parentFile?.name ?: "BosSing"
@@ -308,13 +331,9 @@ class SoundFontManager(private val context: Context) {
         return foundList.sortedBy { it.name.lowercase(Locale.ROOT) }
     }
 
-    /**
-     * Lists all available sound bank options (Default at the top, secondly Arachno SoundFont, then others).
-     */
     fun getAvailableSoundFonts(): List<SoundFontInfo> {
         val result = mutableListOf<SoundFontInfo>()
 
-        // 1. Put "Default" at the very top (index 0). If an external Default.sf2 override exists in BosSing/SoundFonts, display its real size!
         val extDefault = findExternalDefaultFile()
         val topDefault = if (extDefault != null) {
             val sizeStr = formatSize(extDefault.length())
@@ -327,18 +346,16 @@ class SoundFontManager(private val context: Context) {
         }
         result.add(topDefault)
 
-        // 2. Discover SoundFonts automatically in BosSing/SoundFonts and BosSing/ (excluding Default.sf2 since it's merged into index 0)
         val scanned = scanBosSingSoundFonts()
             .filterNot { it.name.equals("Default", ignoreCase = true) }
             .toMutableList()
 
-        // 3. Check for bundled assets in `assets/defaultsounfont/` or `assets/soundfonts/`
         val assetFolders = listOf("defaultsounfont", "soundfonts")
         for (folder in assetFolders) {
             runCatching {
                 val assetFiles = context.assets.list(folder) ?: emptyArray()
                 for (file in assetFiles) {
-                    if (file.endsWith(".sf2", ignoreCase = true) || file.endsWith(".sf3", ignoreCase = true)) {
+                    if (file.endsWith(".sf2", ignoreCase = true)) {
                         val name = file.substringBeforeLast('.')
                         if (!name.equals("Default", ignoreCase = true) && scanned.none { it.name.equals(name, ignoreCase = true) }) {
                             scanned.add(
@@ -356,14 +373,12 @@ class SoundFontManager(private val context: Context) {
             }
         }
 
-        // 4. Place Arachno SoundFont secondly right after Default
         val arachnoFonts = scanned.filter { it.name.contains("arachno", ignoreCase = true) }
         val otherFonts = scanned.filterNot { it.name.contains("arachno", ignoreCase = true) }
 
         result.addAll(arachnoFonts)
         result.addAll(otherFonts)
 
-        // 5. Include user custom SoundFont if active and not already in list
         if (activeSoundFont.source == SoundFontSource.CUSTOM_EXTERNAL &&
             result.none { it.id == activeSoundFont.id || it.name.equals(activeSoundFont.name, ignoreCase = true) }
         ) {
@@ -373,13 +388,6 @@ class SoundFontManager(private val context: Context) {
         return result
     }
 
-    /**
-     * Validates that the selected file is a valid SoundFont 2 (RIFF 'sfbk') bank.
-     * Header structure:
-     * - Bytes 0..3: "RIFF" (52 49 46 46)
-     * - Bytes 4..7: File size - 8
-     * - Bytes 8..11: "sfbk" (73 66 62 6B)
-     */
     fun validateAndLoadSoundFont(uri: Uri): Result<SoundFontInfo> {
         return runCatching {
             var fileName = "CustomSoundFont.sf2"
@@ -394,6 +402,10 @@ class SoundFontManager(private val context: Context) {
                 }
             }
 
+            if (fileName.endsWith(".sf3", ignoreCase = true)) {
+                throw IllegalArgumentException("Compressed .sf3 SoundFonts are not supported on Android; please convert to uncompressed .sf2.")
+            }
+
             val inputStream: InputStream = context.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Unable to open stream for selected SoundFont.")
 
@@ -404,13 +416,11 @@ class SoundFontManager(private val context: Context) {
                     throw IllegalArgumentException("File is too small to be a valid SoundFont bank.")
                 }
 
-                // Check "RIFF"
                 val isRiff = header[0] == 'R'.code.toByte() &&
                         header[1] == 'I'.code.toByte() &&
                         header[2] == 'F'.code.toByte() &&
                         header[3] == 'F'.code.toByte()
 
-                // Check "sfbk"
                 val isSfbk = header[8] == 's'.code.toByte() &&
                         header[9] == 'f'.code.toByte() &&
                         header[10] == 'b'.code.toByte() &&

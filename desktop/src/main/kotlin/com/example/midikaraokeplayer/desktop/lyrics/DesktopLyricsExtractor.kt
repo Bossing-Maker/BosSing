@@ -60,7 +60,8 @@ object DesktopLyricsExtractor {
         }
 
         val tempoChanges = mutableListOf<TempoChange>()
-        val rawTokens = mutableListOf<RawLyricToken>()
+        val allLyricTokens = mutableListOf<RawLyricToken>()
+        val allTextTokens = mutableListOf<RawLyricToken>()
         val rawNotes = mutableListOf<RawNote>()
 
         // Default: 120 BPM (500,000 us per quarter)
@@ -83,8 +84,11 @@ object DesktopLyricsExtractor {
             val readCount = stream.read(trackBytes)
             if (readCount < trackLen) break
 
-            parseTrackEvents(trackBytes, timeDivision, tempoChanges, rawTokens, rawNotes)
+            parseTrackEvents(trackBytes, timeDivision, tempoChanges, allLyricTokens, allTextTokens, rawNotes)
         }
+
+        // Globally prioritize dedicated 0x05 Lyric events across all tracks; fall back to 0x01 only if zero 0x05 exist
+        val rawTokens = if (allLyricTokens.isNotEmpty()) allLyricTokens else allTextTokens
 
         // 3. If Kotlin track-aware parser found lyrics, return clean lyrics + melody data
         if (rawTokens.isNotEmpty()) {
@@ -286,7 +290,8 @@ object DesktopLyricsExtractor {
         trackData: ByteArray,
         timeDivision: Int,
         tempoChanges: MutableList<TempoChange>,
-        rawTokens: MutableList<RawLyricToken>,
+        allLyricTokens: MutableList<RawLyricToken>,
+        allTextTokens: MutableList<RawLyricToken>,
         rawNotes: MutableList<RawNote>
     ) {
         val stream = ByteArrayInputStream(trackData)
@@ -317,6 +322,7 @@ object DesktopLyricsExtractor {
                 runningStatus = 0
             }
 
+            var reachedEndOfTrack = false
             when {
                 status == 0xFF -> {
                     val metaType = stream.read()
@@ -350,7 +356,7 @@ object DesktopLyricsExtractor {
                                 trackTextTokens.add(RawLyricToken(tick = currentTick, text = text))
                             }
                         }
-                        0x2F -> return
+                        0x2F -> reachedEndOfTrack = true
                     }
                 }
                 status in 0xF0..0xF7 -> {
@@ -362,6 +368,7 @@ object DesktopLyricsExtractor {
                     handleChannelEvent(status, data1, currentTick, stream, activeNotes, rawNotes)
                 }
             }
+            if (reachedEndOfTrack) break
         }
 
         // Flush any unclosed notes at end of track
@@ -373,11 +380,11 @@ object DesktopLyricsExtractor {
             }
         }
 
-        // Prioritize 0x05 Lyric events if present in track; otherwise use 0x01 Text events if valid
+        // Collect dedicated 0x05 Lyric tokens and 0x01 Text tokens separately for global prioritization
         if (trackLyricTokens.isNotEmpty()) {
-            rawTokens.addAll(trackLyricTokens)
+            allLyricTokens.addAll(trackLyricTokens)
         } else if (trackTextTokens.isNotEmpty()) {
-            rawTokens.addAll(trackTextTokens)
+            allTextTokens.addAll(trackTextTokens)
         }
     }
 
@@ -513,13 +520,19 @@ object DesktopLyricsExtractor {
                 val finalizedSyllables = mutableListOf<DesktopLyricSyllable>()
                 for (i in currentSyllables.indices) {
                     val syl = currentSyllables[i]
-                    val nextStart = if (i + 1 < currentSyllables.size) {
+                    val isLastInPhrase = (i + 1 >= currentSyllables.size)
+                    val nextStart = if (!isLastInPhrase) {
                         currentSyllables[i + 1].startMs
                     } else {
                         val lastMs = tickToMs(lastTokenTick, timeDivision, tempoChanges)
                         (lastMs + 400L).coerceAtLeast(syl.startMs + 300L)
                     }
-                    val dur = (nextStart - syl.startMs).coerceAtLeast(150L)
+                    // Never inflate non-last syllable durations past the next syllable's start timestamp
+                    val dur = if (!isLastInPhrase) {
+                        (nextStart - syl.startMs).coerceAtLeast(25L)
+                    } else {
+                        (nextStart - syl.startMs).coerceAtLeast(300L)
+                    }
                     finalizedSyllables.add(syl.copy(durationMs = dur))
                 }
 
@@ -710,7 +723,7 @@ object DesktopLyricsExtractor {
             val chunkStartMs = cleanedSyls.first().startMs
             val chunkEndMs = cleanedSyls.last().let { it.startMs + it.durationMs }
             val isLastChunk = (c == numChunks - 1)
-            val minDuration = if (isLastChunk) 400L else 150L
+            val minDuration = if (isLastChunk) 400L else 60L
             val chunkDuration = (chunkEndMs - chunkStartMs).coerceAtLeast(minDuration)
 
             result.add(

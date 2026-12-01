@@ -174,6 +174,9 @@ namespace BosSingKaraokeInstaller
                 if (!Directory.Exists(startMenuDir)) Directory.CreateDirectory(startMenuDir);
                 CreateShortcut(Path.Combine(startMenuDir, "BosSingKaraokePC.lnk"), exePath, destDir);
 
+                // Best-effort Windows Firewall inbound rule for Web Remote (TCP 8080)
+                ConfigureWebRemoteFirewallRule();
+
                 progressBar.Value = 100;
                 MessageBox.Show("✅ BosSingKaraokePC installed successfully!", "Installation Complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
@@ -229,6 +232,34 @@ namespace BosSingKaraokeInstaller
                     shortcut.WorkingDirectory = workingDir;
                     shortcut.Description = "BosSing Karaoke Player PC Host Edition";
                     shortcut.Save();
+                }
+            }
+            catch { }
+        }
+
+        private void ConfigureWebRemoteFirewallRule()
+        {
+            try
+            {
+                string ruleName = "BosSingKaraokePC Web Remote (TCP 8080)";
+                ProcessStartInfo delInfo = new ProcessStartInfo("netsh", "advfirewall firewall delete rule name=\"" + ruleName + "\"")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+                using (Process delProc = Process.Start(delInfo))
+                {
+                    if (delProc != null) delProc.WaitForExit(3000);
+                }
+
+                ProcessStartInfo addInfo = new ProcessStartInfo("netsh", "advfirewall firewall add rule name=\"" + ruleName + "\" dir=in action=allow protocol=TCP localport=8080 profile=any")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+                using (Process addProc = Process.Start(addInfo))
+                {
+                    if (addProc != null) addProc.WaitForExit(3000);
                 }
             }
             catch { }

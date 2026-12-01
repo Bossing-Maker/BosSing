@@ -15,7 +15,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
 
 /**
@@ -294,10 +293,27 @@ class DesktopPerformanceRecorder(
                                 AudioSystem.getAudioInputStream(targetFormat, baseAis)
                             }
                             ais.use { pcmStream ->
-                                val info = DataLine.Info(SourceDataLine::class.java, pcmStream.format)
-                                line = AudioSystem.getLine(info) as SourceDataLine
-                                line!!.open(pcmStream.format, 8192)
-                                line!!.start()
+                                val srcFmt = pcmStream.format
+                                val stereoFmt = AudioFormat(
+                                    AudioFormat.Encoding.PCM_SIGNED,
+                                    srcFmt.sampleRate,
+                                    16,
+                                    2,
+                                    4,
+                                    srcFmt.sampleRate,
+                                    false
+                                )
+                                val preferredFormats = if (srcFmt.channels == 1) {
+                                    listOf(stereoFmt, srcFmt)
+                                } else {
+                                    listOf(srcFmt)
+                                }
+                                val opened = DesktopAudioDeviceHelper.openSourceDataLine(
+                                    preferredFormats = preferredFormats,
+                                    bufferSizeBytes = 8192
+                                ) ?: throw IllegalStateException("No audio output device available")
+                                line = opened.first
+                                val needMonoToStereoUpmix = (srcFmt.channels == 1 && opened.second.channels == 2)
                                 synchronized(playbackLock) {
                                     if (playbackGeneration.get() != gen) {
                                         line!!.close()
@@ -309,7 +325,12 @@ class DesktopPerformanceRecorder(
                                 while (playbackGeneration.get() == gen && !Thread.currentThread().isInterrupted) {
                                     val read = pcmStream.read(buf, 0, buf.size)
                                     if (read <= 0) break
-                                    line!!.write(buf, 0, read)
+                                    if (needMonoToStereoUpmix) {
+                                        val stereo = DesktopAudioDeviceHelper.upmixMono16LeToStereo16Le(buf, read)
+                                        line!!.write(stereo, 0, stereo.size)
+                                    } else {
+                                        line!!.write(buf, 0, read)
+                                    }
                                 }
                                 if (playbackGeneration.get() == gen) {
                                     line!!.drain()
@@ -317,8 +338,8 @@ class DesktopPerformanceRecorder(
                             }
                         }
                     }
-                } catch (_: Exception) {
-                    // Playback stopped or audio device unavailable
+                } catch (e: Exception) {
+                    System.err.println("⚠️ Recording playback warning: ${e.message}")
                 } finally {
                     try { line?.stop() } catch (_: Exception) {}
                     try { line?.close() } catch (_: Exception) {}

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use crate::midi::{read_u16_be, read_u32_be, read_var_len};
 use crate::synth;
@@ -306,6 +307,16 @@ impl RustMidiSequencer {
 }
 
 static GLOBAL_SEQUENCER: Mutex<Option<RustMidiSequencer>> = Mutex::new(None);
+static ATOMIC_SEQ_POS_MS: AtomicI64 = AtomicI64::new(0);
+static ATOMIC_SEQ_DUR_MS: AtomicI64 = AtomicI64::new(0);
+static ATOMIC_SEQ_PLAYING: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn publish_seq_atomics(seq: &RustMidiSequencer) {
+    ATOMIC_SEQ_POS_MS.store(seq.get_position_ms(), Ordering::Release);
+    ATOMIC_SEQ_DUR_MS.store(seq.get_duration_ms(), Ordering::Release);
+    ATOMIC_SEQ_PLAYING.store(seq.is_playing(), Ordering::Release);
+}
 
 pub fn load_global_midi_bytes(data: &[u8]) -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
@@ -313,7 +324,9 @@ pub fn load_global_midi_bytes(data: &[u8]) -> bool {
             *lock = Some(RustMidiSequencer::new());
         }
         if let Some(ref mut seq) = *lock {
-            return seq.load_midi_bytes(data);
+            let ok = seq.load_midi_bytes(data);
+            publish_seq_atomics(seq);
+            return ok;
         }
     }
     false
@@ -322,7 +335,9 @@ pub fn load_global_midi_bytes(data: &[u8]) -> bool {
 pub fn play_global_sequencer() -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
-            return seq.play();
+            let ok = seq.play();
+            publish_seq_atomics(seq);
+            return ok;
         }
     }
     false
@@ -331,7 +346,9 @@ pub fn play_global_sequencer() -> bool {
 pub fn pause_global_sequencer() -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
-            return seq.pause();
+            let ok = seq.pause();
+            publish_seq_atomics(seq);
+            return ok;
         }
     }
     false
@@ -340,7 +357,9 @@ pub fn pause_global_sequencer() -> bool {
 pub fn stop_global_sequencer() -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
-            return seq.stop();
+            let ok = seq.stop();
+            publish_seq_atomics(seq);
+            return ok;
         }
     }
     false
@@ -349,7 +368,9 @@ pub fn stop_global_sequencer() -> bool {
 pub fn seek_global_sequencer_ms(target_ms: i64) -> bool {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
-            return seq.seek_ms(target_ms);
+            let ok = seq.seek_ms(target_ms);
+            publish_seq_atomics(seq);
+            return ok;
         }
     }
     false
@@ -395,36 +416,22 @@ pub fn set_global_melody_guide_mode(channel_hint: i32, mode: i32, custom_volume:
 }
 
 pub fn get_global_sequencer_position_ms() -> i64 {
-    if let Ok(lock) = GLOBAL_SEQUENCER.lock() {
-        if let Some(ref seq) = *lock {
-            return seq.get_position_ms();
-        }
-    }
-    0
+    ATOMIC_SEQ_POS_MS.load(Ordering::Acquire)
 }
 
 pub fn get_global_sequencer_duration_ms() -> i64 {
-    if let Ok(lock) = GLOBAL_SEQUENCER.lock() {
-        if let Some(ref seq) = *lock {
-            return seq.get_duration_ms();
-        }
-    }
-    0
+    ATOMIC_SEQ_DUR_MS.load(Ordering::Acquire)
 }
 
 pub fn is_global_sequencer_playing() -> bool {
-    if let Ok(lock) = GLOBAL_SEQUENCER.lock() {
-        if let Some(ref seq) = *lock {
-            return seq.is_playing();
-        }
-    }
-    false
+    ATOMIC_SEQ_PLAYING.load(Ordering::Acquire)
 }
 
 pub fn advance_and_dispatch_global(frames: usize, sample_rate: i32) {
     if let Ok(mut lock) = GLOBAL_SEQUENCER.lock() {
         if let Some(ref mut seq) = *lock {
             seq.advance_and_dispatch(frames, sample_rate);
+            publish_seq_atomics(seq);
         }
     }
 }

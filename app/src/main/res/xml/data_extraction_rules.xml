@@ -1,19 +1,17 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="KaraokeSettings.xml" />
+        <exclude domain="sharedpref" path="soundfont_prefs.xml" />
+        <exclude domain="sharedpref" path="rust_audio_prefs.xml" />
+        <exclude domain="sharedpref" path="score_settings_prefs.xml" />
+        <exclude domain="file" path="." />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="KaraokeSettings.xml" />
+        <exclude domain="sharedpref" path="soundfont_prefs.xml" />
+        <exclude domain="sharedpref" path="rust_audio_prefs.xml" />
+        <exclude domain="sharedpref" path="score_settings_prefs.xml" />
+        <exclude domain="file" path="." />
     </device-transfer>
-    -->
 </data-extraction-rules>

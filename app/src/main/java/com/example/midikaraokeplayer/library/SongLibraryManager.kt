@@ -10,6 +10,8 @@ import com.example.midikaraokeplayer.model.SongMediaType
 import com.example.midikaraokeplayer.model.SongSortOption
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -130,16 +132,18 @@ class SongLibraryManager(private val context: Context) {
     val totalAvailableSongsCount: Int
         get() = if (_customBlobSongs.value.isNotEmpty()) _customBlobSongs.value.size else _songs.value.size
 
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     init {
         loadHiddenSongs()
         loadCustomFavorites()
         loadCustomPlayed()
         loadLibrary()
         loadQueue()
-        CoroutineScope(Dispatchers.IO).launch {
+        managerScope.launch {
             loadSavedCustomLibraryIfPresent()
         }
-        CoroutineScope(Dispatchers.Default).launch {
+        managerScope.launch(Dispatchers.Default) {
             kotlinx.coroutines.flow.merge(_songs, _customBlobSongs, _bosSingSongs, _hiddenSongIds).collect {
                 invalidateAllSongsCache()
             }
@@ -147,7 +151,12 @@ class SongLibraryManager(private val context: Context) {
         registerUsbReceiver()
     }
 
+    private var usbReceiver: android.content.BroadcastReceiver? = null
+    private var isUsbReceiverRegistered = false
+
     private fun registerUsbReceiver() {
+        if (isUsbReceiverRegistered) return
+        val appContext = context.applicationContext ?: context
         try {
             val filter = android.content.IntentFilter().apply {
                 addAction(android.content.Intent.ACTION_MEDIA_MOUNTED)
@@ -161,7 +170,7 @@ class SongLibraryManager(private val context: Context) {
                 override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
                     val action = intent?.action ?: return
                     android.util.Log.i("SongLibraryManager", "USB Storage Event: $action (${intent.data})")
-                    CoroutineScope(Dispatchers.IO).launch {
+                    managerScope.launch {
                         when (action) {
                             android.content.Intent.ACTION_MEDIA_UNMOUNTED,
                             android.content.Intent.ACTION_MEDIA_REMOVED,
@@ -177,12 +186,33 @@ class SongLibraryManager(private val context: Context) {
                 }
             }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             } else {
-                context.registerReceiver(receiver, filter)
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appContext.registerReceiver(receiver, filter)
             }
+            usbReceiver = receiver
+            isUsbReceiverRegistered = true
         } catch (e: Exception) {
             android.util.Log.w("SongLibraryManager", "Failed to register USB receiver: ${e.message}")
+        }
+    }
+
+    /**
+     * Unregisters system BroadcastReceiver cleanly and cancels background scopes when leaving the screen/activity.
+     */
+    fun release() {
+        managerScope.cancel()
+        val receiver = usbReceiver ?: return
+        if (!isUsbReceiverRegistered) return
+        val appContext = context.applicationContext ?: context
+        try {
+            appContext.unregisterReceiver(receiver)
+        } catch (_: Exception) {
+            runCatching { context.unregisterReceiver(receiver) }
+        } finally {
+            isUsbReceiverRegistered = false
+            usbReceiver = null
         }
     }
 
@@ -541,7 +571,7 @@ class SongLibraryManager(private val context: Context) {
             customSongNumberMap = sortedItems.filter { it.songNumber != null }.associateBy { it.songNumber!! }
             invalidateAllSongsCache()
             SongbookExporter.invalidateCache(context)
-            CoroutineScope(Dispatchers.Default).launch {
+            managerScope.launch(Dispatchers.Default) {
                 preWarmCategories()
             }
             items.size
@@ -603,7 +633,7 @@ class SongLibraryManager(private val context: Context) {
             invalidateAllSongsCache()
             SongbookExporter.invalidateCache(context)
             android.util.Log.i("SongLibraryManager", "Loaded ${items.size} custom songs into _customBlobSongs!")
-            CoroutineScope(Dispatchers.Default).launch {
+            managerScope.launch(Dispatchers.Default) {
                 preWarmCategories()
             }
 
@@ -902,18 +932,35 @@ class SongLibraryManager(private val context: Context) {
             val cleanTokens = tokens.map { cleanToken(it) }
             val isMulti = tokens.size > 1
             categoryList.filter { s ->
-                val titleLower = s.title.lowercase(java.util.Locale.ROOT)
-                val artistLower = s.artist.lowercase(java.util.Locale.ROOT)
                 val numberStr = s.songNumber?.toString()
-                if (titleLower.contains(q) || artistLower.contains(q) || (numberStr != null && numberStr.contains(q))) {
+                if (s.title.contains(q, ignoreCase = true) ||
+                    s.artist.contains(q, ignoreCase = true) ||
+                    (numberStr != null && numberStr.contains(q))
+                ) {
                     true
                 } else if (isMulti) {
                     var matchAll = true
+                    var cleanTitle: String? = null
+                    var cleanArtist: String? = null
                     for (i in tokens.indices) {
                         val t = tokens[i]
                         val ct = cleanTokens[i]
-                        val inT = titleLower.contains(t) || (ct != t && titleLower.replace("'", "").replace("’", "").contains(ct))
-                        val inA = artistLower.contains(t) || (ct != t && artistLower.replace("'", "").replace("’", "").contains(ct))
+                        var inT = s.title.contains(t, ignoreCase = true)
+                        if (!inT && ct != t && (s.title.indexOf('\'') >= 0 || s.title.indexOf('’') >= 0)) {
+                            val titleCleaned = cleanTitle ?: s.title.lowercase(java.util.Locale.ROOT)
+                                .replace("'", "")
+                                .replace("’", "")
+                                .also { cleanTitle = it }
+                            inT = titleCleaned.contains(ct)
+                        }
+                        var inA = s.artist.contains(t, ignoreCase = true)
+                        if (!inA && ct != t && (s.artist.indexOf('\'') >= 0 || s.artist.indexOf('’') >= 0)) {
+                            val artistCleaned = cleanArtist ?: s.artist.lowercase(java.util.Locale.ROOT)
+                                .replace("'", "")
+                                .replace("’", "")
+                                .also { cleanArtist = it }
+                            inA = artistCleaned.contains(ct)
+                        }
                         val inN = numberStr != null && numberStr.contains(t)
                         if (!inT && !inA && !inN) {
                             matchAll = false
@@ -1566,7 +1613,7 @@ class SongLibraryManager(private val context: Context) {
                         _customBlobFile.value = blobFile
                         invalidateAllSongsCache()
                         android.util.Log.i("SongLibraryManager", "Restored ${sortedItems.size} custom songs from fast index!")
-                        CoroutineScope(Dispatchers.Default).launch {
+                        managerScope.launch(Dispatchers.Default) {
                             preWarmCategories()
                         }
                     }
@@ -1850,6 +1897,8 @@ class SongLibraryManager(private val context: Context) {
     fun trimMemory(level: Int) {
         cachedCategoryMap.clear()
         cachedLetterMap = null
+        cachedSearchIndex = null
+        cachedFastIndexBytes = null
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             cachedAllSongs = null
             cachedSongNumberMap = null

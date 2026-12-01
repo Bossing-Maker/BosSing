@@ -15,7 +15,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
-import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
 
 /**
@@ -234,10 +233,28 @@ class DesktopButtonVoiceManager(
     private fun playDecodedPcm(decoded: DecodedPcm, gen: Long) {
         var line: SourceDataLine? = null
         try {
-            val info = DataLine.Info(SourceDataLine::class.java, decoded.format)
-            line = AudioSystem.getLine(info) as SourceDataLine
-            line.open(decoded.format, 8192)
-            line.start()
+            val baseFmt = decoded.format
+            val stereoFmt = AudioFormat(
+                AudioFormat.Encoding.PCM_SIGNED,
+                baseFmt.sampleRate,
+                16,
+                2,
+                4,
+                baseFmt.sampleRate,
+                false
+            )
+            val preferredFormats = if (baseFmt.channels == 1) {
+                listOf(stereoFmt, baseFmt)
+            } else {
+                listOf(baseFmt)
+            }
+            val opened = DesktopAudioDeviceHelper.openSourceDataLine(
+                preferredFormats = preferredFormats,
+                bufferSizeBytes = 8192
+            ) ?: return
+            line = opened.first
+            val openedFmt = opened.second
+            val needMonoToStereoUpmix = (baseFmt.channels == 1 && openedFmt.channels == 2)
             synchronized(lineLock) {
                 if (isClosed.get() || playGeneration.get() != gen) {
                     line.close()
@@ -246,7 +263,11 @@ class DesktopButtonVoiceManager(
                 activeLine = line
             }
 
-            val bytes = decoded.pcmBytes
+            val bytes = if (needMonoToStereoUpmix) {
+                DesktopAudioDeviceHelper.upmixMono16LeToStereo16Le(decoded.pcmBytes)
+            } else {
+                decoded.pcmBytes
+            }
             var offset = 0
             val chunkSize = 4096
             while (offset < bytes.size && !isClosed.get() && isEnabled && playGeneration.get() == gen) {
@@ -258,8 +279,8 @@ class DesktopButtonVoiceManager(
             if (!isClosed.get() && playGeneration.get() == gen) {
                 line.drain()
             }
-        } catch (_: Exception) {
-            // Audio device unavailable or interrupted
+        } catch (e: Exception) {
+            System.err.println("⚠️ Button Voice playback warning: ${e.message}")
         } finally {
             synchronized(lineLock) {
                 if (activeLine === line) {

@@ -1,9 +1,13 @@
 package com.example.midikaraokeplayer.desktop
 
+import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopBassMidiSynthesizer
 import com.example.midikaraokeplayer.desktop.audio.DesktopButtonVoiceManager
 import com.example.midikaraokeplayer.desktop.audio.DesktopMicFxEngine
 import com.example.midikaraokeplayer.desktop.audio.DesktopPerformanceRecorder
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalEqPreset
 import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
+import com.example.midikaraokeplayer.desktop.bridge.DesktopRustBridge
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettingsManager
@@ -390,6 +394,325 @@ class DesktopParityPhase5Test {
             DesktopStageSettingsManager.saveSettings(originalSettings)
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun testSongFadeOutAndVocalEqualizer() {
+        val sampleRate = DesktopMicFxEngine.DEFAULT_SAMPLE_RATE
+        val fxEngine = DesktopMicFxEngine(sampleRate = sampleRate)
+
+        fun rmsOfSine(freqHz: Double, setup: (DesktopMicFxEngine) -> Unit): Double {
+            fxEngine.resetDspState()
+            fxEngine.setVocalPreset(DesktopVocalPreset.DRY, applyDefaultEcho = true)
+            fxEngine.micVolume = 1.0f
+            fxEngine.echoLevel = 0.0f
+            fxEngine.isNoiseGateEnabled = false
+            fxEngine.isTonePresenceEnabled = false
+            setup(fxEngine)
+
+            val totalSamples = 8192
+            val input = ShortArray(totalSamples) { idx ->
+                (sin(2.0 * PI * freqHz * idx / sampleRate) * 6000.0).toInt().toShort()
+            }
+            val output = ShortArray(totalSamples)
+            fxEngine.processPcmBuffer(input, output)
+            // Measure steady-state second half after filter settles
+            var sumSq = 0.0
+            val start = totalSamples / 2
+            for (i in start until totalSamples) {
+                val v = output[i].toDouble()
+                sumSq += v * v
+            }
+            return kotlin.math.sqrt(sumSq / (totalSamples - start))
+        }
+
+        try {
+            // 1. 3-Band Biquad Vocal EQ frequency response & unity pass-through
+            val flatLowRms = rmsOfSine(100.0) { it.resetVocalEq() }
+            val boostedLowRms = rmsOfSine(100.0) { it.setVocalEqBands(12.0f, 0.0f, 0.0f) }
+            val cutLowRms = rmsOfSine(100.0) { it.setVocalEqBands(-12.0f, 0.0f, 0.0f) }
+            assertTrue("Low +12dB must boost 100Hz energy ($boostedLowRms vs $flatLowRms)", boostedLowRms > flatLowRms * 2.0)
+            assertTrue("Low -12dB must attenuate 100Hz energy ($cutLowRms vs $flatLowRms)", cutLowRms < flatLowRms * 0.55)
+
+            val flatMidRms = rmsOfSine(1250.0) { it.resetVocalEq() }
+            val boostedMidRms = rmsOfSine(1250.0) { it.setVocalEqBands(0.0f, 12.0f, 0.0f) }
+            val cutMidRms = rmsOfSine(1250.0) { it.setVocalEqBands(0.0f, -12.0f, 0.0f) }
+            assertTrue("Mid +12dB must boost 1.25kHz energy ($boostedMidRms vs $flatMidRms)", boostedMidRms > flatMidRms * 2.5)
+            assertTrue("Mid -12dB must attenuate 1.25kHz energy ($cutMidRms vs $flatMidRms)", cutMidRms < flatMidRms * 0.45)
+
+            val flatHighRms = rmsOfSine(6000.0) { it.resetVocalEq() }
+            val boostedHighRms = rmsOfSine(6000.0) { it.setVocalEqBands(0.0f, 0.0f, 12.0f) }
+            val cutHighRms = rmsOfSine(6000.0) { it.setVocalEqBands(0.0f, 0.0f, -12.0f) }
+            assertTrue("High +12dB must boost 6kHz energy ($boostedHighRms vs $flatHighRms)", boostedHighRms > flatHighRms * 2.0)
+            assertTrue("High -12dB must attenuate 6kHz energy ($cutHighRms vs $flatHighRms)", cutHighRms < flatHighRms * 0.55)
+
+            // Verify clamping & NaN resilience
+            fxEngine.setVocalEqBands(42.0f, Float.NaN, -30.0f)
+            assertEquals(12.0f, fxEngine.vocalEqLowDb, 0.01f)
+            assertEquals(0.0f, fxEngine.vocalEqMidDb, 0.01f)
+            assertEquals(-12.0f, fxEngine.vocalEqHighDb, 0.01f)
+            assertEquals(DesktopVocalEqPreset.CUSTOM, fxEngine.vocalEqPreset)
+
+            fxEngine.setVocalEqPreset(DesktopVocalEqPreset.WARM)
+            assertEquals(3.5f, fxEngine.vocalEqLowDb, 0.01f)
+            assertEquals(1.0f, fxEngine.vocalEqMidDb, 0.01f)
+            assertEquals(-1.5f, fxEngine.vocalEqHighDb, 0.01f)
+
+            fxEngine.resetVocalEq()
+            assertEquals(DesktopVocalEqPreset.FLAT, fxEngine.vocalEqPreset)
+            assertEquals(0.0f, fxEngine.vocalEqLowDb, 0.01f)
+            assertEquals(0.0f, fxEngine.vocalEqMidDb, 0.01f)
+            assertEquals(0.0f, fxEngine.vocalEqHighDb, 0.01f)
+        } finally {
+            fxEngine.close()
+        }
+
+        // 2. StageSettings JSON Persistence + HTTP Server + Drawer UI + Song Fade-Out
+        val tempRoot = Files.createTempDirectory("bossing_fade_eq_test").toFile()
+        val idxFile = File(tempRoot, "songs.idx")
+        val blobFile = File(tempRoot, "songs.blob")
+        writeMinimalSongHub(idxFile, blobFile)
+
+        val settingsFile = File(tempRoot, "stage_settings.json")
+        val originalSettings = DesktopStageSettingsManager.loadSettings()
+
+        var repo: DesktopBlobSongLibraryRepository? = null
+        var player: DesktopMidiPlayer? = null
+        var stageWin: DesktopStageWindow? = null
+        var httpServer: DesktopKaraokeHttpServer? = null
+
+        try {
+            val saved = DesktopStageSettings(
+                vocalEqPreset = DesktopVocalEqPreset.BRIGHT.name,
+                vocalEqLowDb = -1.5f,
+                vocalEqMidDb = 2.0f,
+                vocalEqHighDb = 4.5f,
+                isTonePresenceEnabled = false
+            )
+            DesktopStageSettingsManager.saveSettings(saved, settingsFile)
+            val reloaded = DesktopStageSettingsManager.loadSettings(settingsFile)
+            assertEquals(DesktopVocalEqPreset.BRIGHT.name, reloaded.vocalEqPreset)
+            assertEquals(-1.5f, reloaded.vocalEqLowDb, 0.01f)
+            assertEquals(2.0f, reloaded.vocalEqMidDb, 0.01f)
+            assertEquals(4.5f, reloaded.vocalEqHighDb, 0.01f)
+            assertFalse(reloaded.isTonePresenceEnabled)
+
+            repo = DesktopBlobSongLibraryRepository(tempRoot).also { assertTrue(it.initialize()) }
+            player = DesktopMidiPlayer()
+            assertTrue(
+                "Default fadeOutDurationMs must be >= 700ms so WASAPI/BASS/Bluetooth output fades audibly",
+                player.fadeOutDurationMs >= 700L
+            )
+            player.fadeOutDurationMs = 150L
+            player.applyStageSettings(reloaded)
+            assertEquals(DesktopVocalEqPreset.BRIGHT, player.micFxEngine.vocalEqPreset)
+            assertEquals(4.5f, player.micFxEngine.vocalEqHighDb, 0.01f)
+            assertFalse(player.micFxEngine.isTonePresenceEnabled)
+
+            // Song Fade-Out verification on pause(), stop(), cancelSong(), re-entrancy & resume()
+            val longMidi = buildLongMidiBytes()
+            player.setMasterMusicVolume(0.90f)
+            player.setReverbLevel(0.45f)
+
+            if (DesktopRustBridge.isRustLoaded) {
+                assertTrue(player.playMidi(longMidi))
+                player.pause()
+                assertFalse("Player must be paused after fade-out", player.playbackState.value.isPlaying)
+                assertFalse("isFadingOut flag must clear after pause completes", player.isFadingOut)
+                val pauseSteps = player.lastFadeOutSteps
+                assertTrue("Pause fade-out must step monotonically ($pauseSteps)", pauseSteps.size >= 5)
+                assertTrue("First fade step must be below initial volume", pauseSteps.first() < 0.90f)
+                for (i in 1 until pauseSteps.size) {
+                    assertTrue("Fade steps must never increase ($pauseSteps)", pauseSteps[i] <= pauseSteps[i - 1] + 1e-5f)
+                }
+                val midIdx = pauseSteps.size / 2
+                assertTrue(
+                    "Perceptual power taper midpoint (${pauseSteps[midIdx]}) must be < 35% of initial 0.90f",
+                    pauseSteps[midIdx] < 0.90f * 0.35f
+                )
+                assertEquals("Final fade step must reach 0.0f", 0.0f, pauseSteps.last(), 0.001f)
+                assertEquals("Master volume must be cleanly restored after pause", 0.90f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+                assertEquals("Music reverb must be cleanly restored after pause", 0.45f, DesktopAudioEngine.getMusicReverb(), 0.01f)
+
+                player.resume()
+                assertTrue("Resume after faded pause must restore active playback", player.playbackState.value.isPlaying)
+                assertEquals(0.90f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+
+                player.stop()
+                assertFalse("Player must be stopped after fade-out", player.playbackState.value.isPlaying)
+                val stopSteps = player.lastFadeOutSteps
+                assertTrue("Stop fade-out must step monotonically ($stopSteps)", stopSteps.size >= 5)
+                assertEquals(0.0f, stopSteps.last(), 0.001f)
+                assertEquals("Master volume must be cleanly restored after stop", 0.90f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+                assertEquals("Music reverb must be cleanly restored after stop", 0.45f, DesktopAudioEngine.getMusicReverb(), 0.01f)
+
+                // Verify PCM silence after stop + reverb clear (no residual tail pop-back)
+                val postStopPcm = FloatArray(1024)
+                val renderedPostStop = DesktopRustBridge.renderAudioPcm(postStopPcm)
+                assertTrue(renderedPostStop >= 0)
+                val maxPostStopAmp = postStopPcm.maxOfOrNull { abs(it) } ?: 0f
+                assertTrue("Post-stop drained PCM must stay near zero ($maxPostStopAmp)", maxPostStopAmp < 0.01f)
+
+                assertTrue(player.playMidi(longMidi))
+                assertTrue("cancelSong must report active track cancelled", player.cancelSong())
+                assertFalse(player.playbackState.value.isPlaying)
+                val cancelSteps = player.lastFadeOutSteps
+                assertTrue("Cancel fade-out must step monotonically ($cancelSteps)", cancelSteps.size >= 5)
+                assertEquals(0.0f, cancelSteps.last(), 0.001f)
+
+                // Re-entrancy safety: stop() interrupting pause() fade must continue down without jumping volume back up
+                player.fadeOutDurationMs = 260L
+                assertTrue(player.playMidi(longMidi))
+                val pauseThread = Thread { player.pause() }.apply { start() }
+                Thread.sleep(70L)
+                assertTrue("Player should be actively fading out", player.isFadingOut)
+                player.stop()
+                pauseThread.join(2000L)
+                assertFalse("Player must be stopped after stop() supersedes pause()", player.playbackState.value.isPlaying)
+                val supersededSteps = player.lastFadeOutSteps
+                assertTrue("Superseding fade-out must start below initial 0.90f ($supersededSteps)", supersededSteps.first() < 0.80f)
+                assertEquals(0.0f, supersededSteps.last(), 0.001f)
+                assertEquals(0.90f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+
+                // Resume interrupting pause() fade-out must keep playback active at full volume
+                assertTrue(player.playMidi(longMidi))
+                val pauseThread2 = Thread { player.pause() }.apply { start() }
+                Thread.sleep(60L)
+                player.resume()
+                pauseThread2.join(2000L)
+                assertTrue("Resume interrupting pause fade must keep playback active", player.playbackState.value.isPlaying)
+                assertFalse(player.isFadingOut)
+                assertEquals(0.90f, DesktopAudioEngine.getMasterMusicVolume(), 0.01f)
+                player.stop(fadeOut = false)
+                player.fadeOutDurationMs = 150L
+            }
+
+            // Verify transient BASSMIDI volume setter & slide preserve saved volume
+            DesktopBassMidiSynthesizer.setVolume(0.85f)
+            DesktopBassMidiSynthesizer.slideVolumeTo(0.25f, 30)
+            DesktopBassMidiSynthesizer.setTransientOutputVolume(0.15f)
+            assertEquals(0.85f, DesktopBassMidiSynthesizer.getCurrentVolume(), 0.001f)
+
+            // Stage Window Card 4B UI click/drag & Keypad CANCEL verification
+            stageWin = DesktopStageWindow(repo, player, null)
+            stageWin.settingsScrollOffset = 0
+            stageWin.handleSettingsClick(200, 70) // AUDIO tab
+
+            val card4bY = DesktopStageAudioExtrasDrawer.CARD4B_VOCAL_EQ_Y.toInt()
+            // Step Vocal EQ Preset right
+            stageWin.handleSettingsClick(370, card4bY + 50)
+            assertNotEquals(DesktopVocalEqPreset.FLAT, player.micFxEngine.vocalEqPreset)
+            // Drag Vocal Low slider to max (+12 dB)
+            stageWin.handleSettingsClick(366, card4bY + 94)
+            assertEquals(12.0f, player.micFxEngine.vocalEqLowDb, 0.1f)
+            assertEquals(12.0f, stageWin.stageSettings.vocalEqLowDb, 0.1f)
+            // Drag Vocal Mid slider to min (-12 dB)
+            stageWin.handleSettingsClick(32, card4bY + 144)
+            assertEquals(-12.0f, player.micFxEngine.vocalEqMidDb, 0.1f)
+            // Click Reset Flat button in Card 4B header
+            stageWin.handleSettingsClick(330, card4bY + 15)
+            assertEquals(DesktopVocalEqPreset.FLAT, player.micFxEngine.vocalEqPreset)
+            assertEquals(0.0f, player.micFxEngine.vocalEqLowDb, 0.01f)
+            assertEquals(0.0f, player.micFxEngine.vocalEqMidDb, 0.01f)
+            assertEquals(0.0f, player.micFxEngine.vocalEqHighDb, 0.01f)
+
+            // HTTP API Vocal EQ & Cancel integration
+            var liveSettings = reloaded
+            httpServer = DesktopKaraokeHttpServer(port = 0, repository = repo, midiPlayer = player).apply {
+                onGetStageSettings = { liveSettings }
+                onUpdateStageSettings = { transform -> liveSettings = transform(liveSettings) }
+                start().getOrThrow()
+            }
+            val baseUrl = "http://127.0.0.1:${httpServer.activePort}"
+
+            fun httpGet(path: String): Pair<Int, String> {
+                val conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                return code to (stream?.bufferedReader(StandardCharsets.UTF_8)?.readText() ?: "")
+            }
+
+            fun httpPost(path: String, json: String): Pair<Int, String> {
+                val conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                conn.outputStream.use { it.write(json.toByteArray(StandardCharsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                return code to (stream?.bufferedReader(StandardCharsets.UTF_8)?.readText() ?: "")
+            }
+
+            assertEquals(403, httpPost("/api/control", """{"action":"vocal_eq_low","db":6.0}""").first)
+            val adminKey = liveSettings.remoteAdminPassword
+            val (eqCode, eqBody) = httpPost(
+                "/api/control",
+                """{"action":"vocal_eq_preset","preset":"PRESENCE","adminKey":"$adminKey"}"""
+            )
+            assertEquals(200, eqCode)
+            assertEquals("PRESENCE", JSONObject(eqBody).getString("vocalEqPreset"))
+            assertEquals(4.5f, player.micFxEngine.vocalEqMidDb, 0.01f)
+
+            val (lowCode, _) = httpPost(
+                "/api/control",
+                """{"action":"vocal_eq_low","db":5.5,"adminKey":"$adminKey"}"""
+            )
+            assertEquals(200, lowCode)
+            assertEquals(5.5f, player.micFxEngine.vocalEqLowDb, 0.01f)
+
+            val (statusCode, statusBody) = httpGet("/api/status")
+            assertEquals(200, statusCode)
+            val statusJson = JSONObject(statusBody)
+            assertEquals(5.5, statusJson.getDouble("vocalEqLowDb"), 0.01)
+            assertEquals("CUSTOM", statusJson.getString("vocalEqPreset"))
+
+            assertTrue(player.playMidi(longMidi))
+            val (cancelCode, _) = httpPost("/api/control", """{"action":"cancel","adminKey":"$adminKey"}""")
+            assertEquals(200, cancelCode)
+            assertFalse(player.playbackState.value.isPlaying)
+        } finally {
+            try { stageWin?.dispose() } catch (_: Throwable) {}
+            try { httpServer?.stop() } catch (_: Throwable) {}
+            try { player?.close() } catch (_: Throwable) {}
+            DesktopStageSettingsManager.saveSettings(originalSettings)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun buildLongMidiBytes(): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write("MThd".toByteArray(StandardCharsets.US_ASCII))
+        out.write(byteArrayOf(0, 0, 0, 6, 0, 1, 0, 1, 0x01, 0xE0.toByte()))
+        val events = ByteArrayOutputStream()
+        // Tempo 120 BPM (500,000 us/quarter), delta=0
+        events.write(byteArrayOf(0x00, 0xFF.toByte(), 0x51, 0x03, 0x07, 0xA1.toByte(), 0x20))
+        // Program Change Piano ch 0
+        events.write(byteArrayOf(0x00, 0xC0.toByte(), 0x00))
+        // Note On C4 at delta=0
+        events.write(byteArrayOf(0x00, 0x90.toByte(), 60, 100))
+        // Wait 4800 ticks (~5 seconds at 120 BPM, 480 ppqn -> 0x25 0x40 VLQ)
+        events.write(byteArrayOf(0xA5.toByte(), 0x40, 0x80.toByte(), 60, 0))
+        // End of Track
+        events.write(byteArrayOf(0x00, 0xFF.toByte(), 0x2F, 0x00))
+        val trk = events.toByteArray()
+        out.write("MTrk".toByteArray(StandardCharsets.US_ASCII))
+        out.write(
+            byteArrayOf(
+                ((trk.size shr 24) and 0xFF).toByte(),
+                ((trk.size shr 16) and 0xFF).toByte(),
+                ((trk.size shr 8) and 0xFF).toByte(),
+                (trk.size and 0xFF).toByte()
+            )
+        )
+        out.write(trk)
+        return out.toByteArray()
     }
 
     private fun writeMinimalSongHub(idxFile: File, blobFile: File) {

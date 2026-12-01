@@ -311,6 +311,31 @@ where
     op(reader, offset, compressed_len, file_len)
 }
 
+fn sanitize_zip_relative_path(raw_entry_name: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_entry_name.trim_start_matches('/');
+    let stripped = trimmed.strip_prefix("BosSing/").unwrap_or(trimmed).trim_start_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let mut clean_rel = std::path::PathBuf::new();
+    for component in std::path::Path::new(stripped).components() {
+        match component {
+            std::path::Component::Normal(part) => clean_rel.push(part),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    if clean_rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean_rel)
+    }
+}
+
 pub(crate) fn extract_zip_file_internal<F>(
     zip_path: &str,
     target_dir: &str,
@@ -327,8 +352,11 @@ where
     let total_entries = archive.len().max(1);
     let target_path = std::path::Path::new(target_dir);
     if !target_path.exists() {
-        let _ = std::fs::create_dir_all(target_path);
+        std::fs::create_dir_all(target_path)
+            .map_err(|e| format!("Failed to create target directory: {}", e))?;
     }
+    let canonical_target = std::fs::canonicalize(target_path)
+        .map_err(|e| format!("Failed to canonicalize target directory: {}", e))?;
 
     let mut extracted_count = 0;
 
@@ -339,28 +367,50 @@ where
         };
 
         let raw_name = zip_file.name().replace('\\', "/");
-        let entry_name = raw_name
-            .trim_start_matches('/')
-            .trim_start_matches("BosSing/")
-            .trim_start_matches('/');
+        let rel_path_opt = sanitize_zip_relative_path(&raw_name);
+        let display_label = rel_path_opt
+            .as_ref()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| raw_name.clone());
 
-        if !entry_name.is_empty() && !entry_name.contains("..") {
-            let out_file_path = target_path.join(entry_name);
+        if let Some(rel_path) = rel_path_opt {
+            let out_file_path = canonical_target.join(&rel_path);
 
             if zip_file.is_dir() || zip_file.name().ends_with('/') {
-                let _ = std::fs::create_dir_all(&out_file_path);
-            } else {
-                if let Some(parent) = out_file_path.parent() {
-                    if !parent.exists() {
-                        let _ = std::fs::create_dir_all(parent);
+                if std::fs::create_dir_all(&out_file_path).is_ok() {
+                    if let Ok(canon_dir) = std::fs::canonicalize(&out_file_path) {
+                        if !canon_dir.starts_with(&canonical_target) {
+                            return Err(format!("Blocked Zip Slip directory traversal: {}", raw_name));
+                        }
                     }
                 }
-
-                if out_file_path.exists() {
-                    let _ = std::fs::remove_file(&out_file_path);
+            } else if let Some(parent) = out_file_path.parent() {
+                if !parent.exists() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let canon_parent = match std::fs::canonicalize(parent) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(format!("Failed to resolve output parent {}: {}", raw_name, e));
+                    }
+                };
+                if !canon_parent.starts_with(&canonical_target) {
+                    return Err(format!("Blocked Zip Slip path traversal: {}", raw_name));
                 }
 
-                if let Ok(out_file) = File::create(&out_file_path) {
+                let safe_out_file = out_file_path
+                    .file_name()
+                    .map(|name| canon_parent.join(name))
+                    .ok_or_else(|| format!("Invalid zip entry file name: {}", raw_name))?;
+
+                if let Ok(meta) = std::fs::symlink_metadata(&safe_out_file) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("Blocked symlink overwrite in zip extraction: {}", raw_name));
+                    }
+                    let _ = std::fs::remove_file(&safe_out_file);
+                }
+
+                if let Ok(out_file) = File::create(&safe_out_file) {
                     let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
                     let _ = std::io::copy(&mut zip_file, &mut writer);
                     let _ = writer.flush();
@@ -370,13 +420,39 @@ where
 
         extracted_count += 1;
         let pct = ((extracted_count * 100) / total_entries) as u32;
-        let display_name = if entry_name.is_empty() {
-            &raw_name
-        } else {
-            entry_name
-        };
-        progress_cb(display_name, extracted_count, pct.min(100));
+        progress_cb(&display_label, extracted_count, pct.min(100));
     }
 
     Ok(extracted_count as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_zip_relative_path;
+
+    #[test]
+    fn sanitize_rejects_traversal_and_absolute_paths() {
+        assert!(sanitize_zip_relative_path("../evil.txt").is_none());
+        assert!(sanitize_zip_relative_path("BosSing/../../evil.txt").is_none());
+        assert!(sanitize_zip_relative_path("songs/../../evil.txt").is_none());
+        assert!(sanitize_zip_relative_path("C:/Windows/win.ini").is_none());
+    }
+
+    #[test]
+    fn sanitize_allows_valid_relative_and_double_dot_filenames() {
+        assert_eq!(
+            sanitize_zip_relative_path("BosSing/Songs/song..mid")
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "Songs/song..mid"
+        );
+        assert_eq!(
+            sanitize_zip_relative_path("/SoundFonts/Default.sf2")
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "SoundFonts/Default.sf2"
+        );
+    }
 }

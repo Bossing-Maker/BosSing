@@ -24,7 +24,7 @@ pub struct RustAudioSynth {
 
 impl RustAudioSynth {
     pub fn new(sample_rate: i32) -> Self {
-        let clamped_sr = sample_rate.max(22050);
+        let clamped_sr = sample_rate.clamp(16000, 192000);
         ACTIVE_SAMPLE_RATE.store(clamped_sr, Ordering::Relaxed);
         Self {
             synth: None,

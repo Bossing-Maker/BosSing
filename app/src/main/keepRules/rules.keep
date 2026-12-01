@@ -1,5 +1,7 @@
 # Project specific R8 rules for BosSing Karaoke Player
 # AGP combines all keep rule files in src/main/keepRules to pass to R8.
+# Note: RustBridge, native methods, and com.un4seen.bass.** JNI rules live in proguard-rules.pro,
+# and Media3 ships its own consumer ProGuard rules.
 
 # ZXing QR Code Generation & Barcode Matrix (Targeted to QR encoding)
 -keep class com.google.zxing.qrcode.** { *; }
@@ -7,27 +9,6 @@
 -keep class com.google.zxing.BarcodeFormat { *; }
 -keep class com.google.zxing.EncodeHintType { *; }
 -dontwarn com.google.zxing.**
-
-# Media3 & ExoPlayer Video Surface / Codec Pipeline
--keep class androidx.media3.exoplayer.** { *; }
--keep class androidx.media3.ui.** { *; }
-
-# Song Library, Lyrics & Playback Data Models
--keep class com.example.midikaraokeplayer.model.** { *; }
--keepclassmembers class com.example.midikaraokeplayer.model.** {
-    public <fields>;
-    public <methods>;
-}
-
-# HTTP Web Remote Server & Status Contracts
--keep class com.example.midikaraokeplayer.server.** { *; }
--keepclassmembers class com.example.midikaraokeplayer.server.** {
-    public <fields>;
-    public <methods>;
-}
-
-# BASS & BASSMIDI Native Audio Engine JNI
--keep class com.un4seen.bass.** { *; }
 
 # Preserve stacktrace line numbers and annotations for debugging
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
