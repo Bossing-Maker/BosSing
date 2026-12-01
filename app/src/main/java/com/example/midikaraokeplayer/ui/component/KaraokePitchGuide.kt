@@ -20,6 +20,7 @@ import androidx.compose.material3.Text
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -30,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import androidx.compose.ui.Alignment
@@ -90,8 +92,22 @@ fun KaraokePitchGuide(
     battleS2MatchedFrames: Int = 0,
     battleS2Score: Int = 0,
     currentSingerTurn: String = "SINGER_1",
+    pitchFlow: StateFlow<PitchResult?>? = null,
+    micLevelFlow: StateFlow<Float>? = null,
+    micRmsFlow: StateFlow<Float>? = null,
+    isMicRunningProvider: (() -> Boolean)? = null,
     modifier: Modifier = Modifier
 ) {
+    val activeSingerPitch = if (pitchFlow != null) pitchFlow.collectAsState().value else singerPitch
+    val activeMicPeakLevel = if (micLevelFlow != null) micLevelFlow.collectAsState().value else micPeakLevel
+    val activeMicRmsLevel = if (micRmsFlow != null) micRmsFlow.collectAsState().value else micRmsLevel
+
+    val activeMicStatus = if (isMicRunningProvider != null) {
+        if (isMicRunningProvider()) (if (activeMicPeakLevel > 0.0005f) "ACTIVE" else "NO INPUT") else "OFF"
+    } else {
+        micStatus
+    }
+
     var isDiagOpen by rememberSaveable { mutableStateOf(false) }
 
     var lastValidPitch by remember { mutableStateOf<PitchResult?>(null) }
@@ -111,31 +127,24 @@ fun KaraokePitchGuide(
     var uiS2Score by remember { mutableIntStateOf(0) }
     var uiTurn by remember { mutableStateOf("SINGER_1") }
 
-    LaunchedEffect(singerPitch) {
-        if (singerPitch != null && singerPitch.frequencyHz >= 55f) {
+    LaunchedEffect(activeSingerPitch) {
+        val currentPitch = activeSingerPitch
+        if (currentPitch != null && currentPitch.frequencyHz >= 55f) {
             val now = System.currentTimeMillis()
-            lastValidPitch = singerPitch
+            lastValidPitch = currentPitch
             lastValidTimeMs = SystemClock.elapsedRealtime()
             lastValidTimestampStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(now))
         }
     }
 
-    LaunchedEffect(
-        isDiagOpen,
-        micPeakLevel,
-        micRmsLevel,
-        micStatus,
-        singerPitch,
-        battleS1VoicedFrames,
-        battleS2VoicedFrames
-    ) {
+    LaunchedEffect(isDiagOpen) {
         if (isDiagOpen) {
             while (true) {
                 displayTimestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-                uiMicPeak = micPeakLevel
-                uiMicRms = micRmsLevel
-                uiMicStatus = micStatus
-                uiSingerPitch = singerPitch
+                uiMicPeak = activeMicPeakLevel
+                uiMicRms = activeMicRmsLevel
+                uiMicStatus = activeMicStatus
+                uiSingerPitch = activeSingerPitch
                 uiS1Voiced = battleS1VoicedFrames
                 uiS1Matched = battleS1MatchedFrames
                 uiS1Score = battleS1Score
@@ -172,15 +181,16 @@ fun KaraokePitchGuide(
     }
 
     // Determine if singer is on-pitch (+/- 1.35 semitones tolerance)
-    val isPitchMatch = remember(singerPitch, activeNote) {
-        if (singerPitch == null) false
-        else if (activeNote != null) abs(singerPitch.midiNote - activeNote.noteNumber) <= 1.35f
+    val isPitchMatch = remember(activeSingerPitch, activeNote) {
+        val currentPitch = activeSingerPitch
+        if (currentPitch == null) false
+        else if (activeNote != null) abs(currentPitch.midiNote - activeNote.noteNumber) <= 1.35f
         else true // Free singing mode when no target note is active
     }
 
     // Dynamic pitch note range centered around active melody
-    val centerPitch = remember(visibleNotes, activeNote, singerPitch) {
-        activeNote?.noteNumber ?: visibleNotes.firstOrNull()?.noteNumber ?: singerPitch?.midiNote?.toInt() ?: 60
+    val centerPitch = remember(visibleNotes, activeNote, activeSingerPitch) {
+        activeNote?.noteNumber ?: visibleNotes.firstOrNull()?.noteNumber ?: activeSingerPitch?.midiNote?.toInt() ?: 60
     }
     val minPitch = centerPitch - 12 // 1 octave below
     val maxPitch = centerPitch + 12 // 1 octave above
@@ -189,9 +199,10 @@ fun KaraokePitchGuide(
     // Flowing vocal tracer trail
     val pitchTrail = remember { mutableStateListOf<PitchTrailPoint>() }
 
-    LaunchedEffect(currentPositionMs, singerPitch) {
-        if (singerPitch != null && singerPitch.frequencyHz >= 55f) {
-            val norm = ((singerPitch.midiNote - minPitch) / pitchSpan.toFloat()).coerceIn(0f, 1f)
+    LaunchedEffect(currentPositionMs, activeSingerPitch) {
+        val currentPitch = activeSingerPitch
+        if (currentPitch != null && currentPitch.frequencyHz >= 55f) {
+            val norm = ((currentPitch.midiNote - minPitch) / pitchSpan.toFloat()).coerceIn(0f, 1f)
             pitchTrail.add(
                 PitchTrailPoint(
                     timeMs = currentPositionMs,
@@ -245,16 +256,17 @@ fun KaraokePitchGuide(
             }
 
             // 2. Playhead cursor vertical line
+            val currentPitchSnap = activeSingerPitch
             val cursorColor = when {
-                singerPitch != null && isPitchMatch -> Color(0xFF00E676) // Vivid Green
-                singerPitch != null -> Color(0xFFFF3B30) // Vivid Red when singer is off-pitch!
+                currentPitchSnap != null && isPitchMatch -> Color(0xFF00E676) // Vivid Green
+                currentPitchSnap != null -> Color(0xFFFF3B30) // Vivid Red when singer is off-pitch!
                 else -> Color(0x8800D9FF) // Cyan playhead when singer is silent
             }
             drawLine(
                 color = cursorColor,
                 start = Offset(cursorX, 0f),
                 end = Offset(cursorX, canvasHeight),
-                strokeWidth = if (singerPitch != null) 2.5f else 1.5f
+                strokeWidth = if (currentPitchSnap != null) 2.5f else 1.5f
             )
 
             // 3. Draw Target Melody Note Blocks
@@ -327,8 +339,8 @@ fun KaraokePitchGuide(
             }
 
             // 5. Draw Live Singer Pitch Orb & Match / Mismatch Indicators
-            if (singerPitch != null && singerPitch.frequencyHz >= 55f) {
-                val singerNormPitch = ((singerPitch.midiNote - minPitch) / pitchSpan.toFloat()).coerceIn(0f, 1f)
+            if (currentPitchSnap != null && currentPitchSnap.frequencyHz >= 55f) {
+                val singerNormPitch = ((currentPitchSnap.midiNote - minPitch) / pitchSpan.toFloat()).coerceIn(0f, 1f)
                 val singerY = canvasHeight - (singerNormPitch * (canvasHeight - 16f) + 8f)
 
                 if (isDuetBattle) {
@@ -436,22 +448,23 @@ fun KaraokePitchGuide(
                 Spacer(modifier = Modifier.width(8.dp))
             }
 
-            if (singerPitch != null) {
+            val badgePitch = activeSingerPitch
+            if (badgePitch != null) {
                 val statusText: String
                 val statusColor: Color
 
                 if (!isPlaying) {
-                    statusText = "● PAUSED (${singerPitch.noteName})"
+                    statusText = "● PAUSED (${badgePitch.noteName})"
                     statusColor = Color(0xFF00D9FF) // Cyan neutral when paused
                 } else if (activeNote == null) {
-                    statusText = "● VOICE: ${singerPitch.noteName}"
+                    statusText = "● VOICE: ${badgePitch.noteName}"
                     statusColor = Color(0xFF00D9FF)
                 } else if (isPitchMatch) {
-                    statusText = "● MATCH! (${singerPitch.noteName})"
+                    statusText = "● MATCH! (${badgePitch.noteName})"
                     statusColor = Color(0xFF00E676) // Vivid Green
                 } else {
                     val targetInfo = " (Need ${activeNote.noteName})"
-                    statusText = "● MISMATCH: ${singerPitch.noteName}$targetInfo"
+                    statusText = "● MISMATCH: ${badgePitch.noteName}$targetInfo"
                     statusColor = Color(0xFFFF3B30) // Vivid Red
                 }
 

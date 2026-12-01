@@ -1,6 +1,9 @@
 package com.example.midikaraokeplayer.ui
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -100,6 +103,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -125,6 +130,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
@@ -132,10 +138,15 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -214,6 +225,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.midikaraokeplayer.R
 import com.example.midikaraokeplayer.library.SongLibraryManager
+import com.example.midikaraokeplayer.library.SongbookExporter
 import com.example.midikaraokeplayer.model.LyricLine
 import com.example.midikaraokeplayer.model.SongItem
 import com.example.midikaraokeplayer.model.SongMediaType
@@ -286,11 +298,18 @@ import com.example.midikaraokeplayer.ui.component.LyricFontSelectionDialog
 import com.example.midikaraokeplayer.ui.component.LyricHighlightColorDialog
 import com.example.midikaraokeplayer.ui.component.LyricOutlineThicknessDialog
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private fun normalizeSinger(raw: String): String {
     return raw.trim()
@@ -363,6 +382,12 @@ fun KaraokeScreen(
 
     // Phase 16: Live Karaoke Microphone Engine with Digital Echo DSP
     val micEngine = remember { KaraokeMicEngine() }
+    val micLifecycleExecutor = remember {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "KaraokeMicLifecycle").apply { isDaemon = true }
+        }
+    }
+    val micLifecycleDispatcher = remember(micLifecycleExecutor) { micLifecycleExecutor.asCoroutineDispatcher() }
     val performanceRecorder = remember { KaraokePerformanceRecorder(context) }
     var isRecordingActive by remember { mutableStateOf(false) }
     micEngine.performanceRecorder = performanceRecorder
@@ -370,12 +395,12 @@ fun KaraokeScreen(
     // Phase 17: Real-Time Pitch Detection & Singing Pitch Visualizer
     val karaokePrefs = remember { context.getSharedPreferences("KaraokeSettings", Context.MODE_PRIVATE) }
     var isMicEnabled by remember { mutableStateOf(false) }
+    var wasMicEnabledBeforePause by remember { mutableStateOf(false) }
     var micVolume by remember { mutableFloatStateOf(karaokePrefs.getFloat("mic_volume", 1.0f)) }
     var echoLevel by remember { mutableFloatStateOf(karaokePrefs.getFloat("mic_echo_level", 0.40f)) }
     var vocalPreset by remember { mutableStateOf(micEngine.vocalPreset) }
     var isNoiseGateEnabled by remember { mutableStateOf(micEngine.isNoiseGateEnabled) }
     var isTonePresenceEnabled by remember { mutableStateOf(micEngine.isTonePresenceEnabled) }
-    val micPeakLevel by micEngine.micLevelFlow.collectAsState()
     var midiReverbLevel by remember { mutableFloatStateOf(karaokePrefs.getFloat("midi_reverb_level", 0.35f)) }
     var isVocalDuckingEnabled by remember { mutableStateOf(karaokePrefs.getBoolean("is_vocal_ducking_enabled", true)) }
     var synthEngineType by remember {
@@ -402,15 +427,13 @@ fun KaraokeScreen(
         mutableStateOf(karaokePrefs.getBoolean("is_pitch_guide_enabled", true))
     }
     var melodyNotes by remember { mutableStateOf<List<MelodyNote>>(emptyList()) }
-    val singerPitch by micEngine.pitchFlow.collectAsState()
-    val micRmsLevel by micEngine.micRmsFlow.collectAsState()
     var pitchMatchedFrames by remember { mutableIntStateOf(0) }
     var totalVoicedFrames by remember { mutableIntStateOf(0) }
     var battleS1VoicedFrames by remember { mutableIntStateOf(0) }
     var battleS1MatchedFrames by remember { mutableIntStateOf(0) }
     var battleS2VoicedFrames by remember { mutableIntStateOf(0) }
     var battleS2MatchedFrames by remember { mutableIntStateOf(0) }
-    var lastActivePlaybackPositionMs by remember { mutableLongStateOf(0L) }
+    val lastActivePlaybackPositionMs = remember { AtomicLong(0L) }
     var hasStoragePermission by remember {
         mutableStateOf(com.example.midikaraokeplayer.util.GDriveDownloaderManager.hasAllFilesAccess(context))
     }
@@ -419,8 +442,10 @@ fun KaraokeScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
-            if (!micEngine.isRunning.get()) {
-                micEngine.start(context)
+            coroutineScope.launch(micLifecycleDispatcher) {
+                if (!micEngine.isRunning.get()) {
+                    micEngine.start(context)
+                }
             }
             coroutineScope.launch {
                 snackbarHostState.showSnackbar("🎤 Live Pitch Guide Microphone Ready")
@@ -434,26 +459,52 @@ fun KaraokeScreen(
 
     LaunchedEffect(isMicEnabled) {
         if (isMicEnabled && micEngine.hasPermission(context)) {
-            val res = micEngine.start(context)
-            if (res.isSuccess) {
+            val res = withContext(micLifecycleDispatcher) {
+                if (!micEngine.isRunning.get()) micEngine.start(context) else Result.success(Unit)
+            }
+            if (res.isSuccess && isMicEnabled) {
                 micEngine.isMicEnabled = true
             }
         }
     }
 
+    // MIDI synthesizer audio player instance
+    val midiPlayer = remember { MidiAudioPlayer(context, coroutineScope) }
+    val playbackState by midiPlayer.state.collectAsState()
+    val rustTelemetry by midiPlayer.rustTelemetry.collectAsState()
+    val audioRouteInfo by midiPlayer.audioRouteInfo.collectAsState()
+
+    LaunchedEffect(micEngine, midiPlayer) {
+        micEngine.micVolume = micVolume
+        micEngine.echoLevel = echoLevel
+        midiPlayer.midiReverbLevel = midiReverbLevel
+        midiPlayer.isVocalDuckingEnabled = isVocalDuckingEnabled
+        midiPlayer.bassMidiGainMultiplier = bassMidiGain
+        midiPlayer.synthEngineType = synthEngineType
+        midiPlayer.soundFontManager = soundFontManager
+    }
+
     val onToggleMic: (Boolean) -> Unit = { enable ->
         if (enable) {
             if (micEngine.hasPermission(context)) {
-                val startRes = micEngine.start(context)
-                if (startRes.isSuccess) {
-                    micEngine.isMicEnabled = true
-                    isMicEnabled = true
-                    karaokePrefs.edit().putBoolean("is_mic_enabled", true).apply()
-                    coroutineScope.launch {
-                        snackbarHostState.showSnackbar("🎤 Karaoke Microphone & Echo ON")
+                coroutineScope.launch {
+                    val startRes = withContext(micLifecycleDispatcher) {
+                        if (!micEngine.isRunning.get()) micEngine.start(context) else Result.success(Unit)
                     }
-                } else {
-                    userErrorMessage = startRes.exceptionOrNull()?.localizedMessage ?: "Failed to start microphone."
+                    if (startRes.isSuccess) {
+                        micEngine.isMicEnabled = true
+                        isMicEnabled = true
+                        karaokePrefs.edit().putBoolean("is_mic_enabled", true).apply()
+                        val currentRoute = audioRouteInfo
+                        if (currentRoute.isBluetoothOutput) {
+                            val btName = currentRoute.deviceName?.takeIf { it.isNotBlank() } ?: "BT Audio"
+                            snackbarHostState.showSnackbar("🎧 Bluetooth speaker detected ($btName) — watch for echo if mic monitor is high")
+                        } else {
+                            snackbarHostState.showSnackbar("🎤 Karaoke Microphone & Echo ON")
+                        }
+                    } else {
+                        userErrorMessage = startRes.exceptionOrNull()?.localizedMessage ?: "Failed to start microphone."
+                    }
                 }
             } else {
                 micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
@@ -495,22 +546,11 @@ fun KaraokeScreen(
         micEngine.isTonePresenceEnabled = enabled
     }
 
-    // MIDI synthesizer audio player instance
-    val midiPlayer = remember { MidiAudioPlayer(context, coroutineScope) }
-    val playbackState by midiPlayer.state.collectAsState()
-    val rustTelemetry by midiPlayer.rustTelemetry.collectAsState()
-
     val onBassMidiGainChange: (Float) -> Unit = { newGain ->
         val clamped = newGain.coerceIn(0.80f, 2.50f)
         bassMidiGain = clamped
         karaokePrefs.edit().putFloat("bassmidi_gain_multiplier", clamped).apply()
         midiPlayer.bassMidiGainMultiplier = clamped
-    }
-
-    val onSynthEngineChange: (SynthesizerEngineType) -> Unit = { newEngine ->
-        synthEngineType = newEngine
-        karaokePrefs.edit().putString("synth_engine_type", newEngine.id).apply()
-        midiPlayer.switchSynthesizerEngine(newEngine)
     }
 
     val onRustMaxPolyphonyChange: (Int) -> Unit = { voices ->
@@ -532,55 +572,24 @@ fun KaraokeScreen(
         }
     }
 
-    LaunchedEffect(midiPlayer, soundFontManager, synthEngineType) {
-        midiPlayer.synthEngineType = synthEngineType
-        midiPlayer.soundFontManager = soundFontManager
-        midiPlayer.bassMidiGainMultiplier = bassMidiGain
-        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
-            midiPlayer.refreshSoundFonts()
-        }
-        soundFontManager.onSoundFontChangedListener = {
-            val primary = soundFontManager.getActiveSoundFont()
-            val secondary = soundFontManager.getSecondarySoundFont()
-            activeSoundFont = primary
-            midiPlayer.secondarySoundFont = secondary
-            if (synthEngineType == SynthesizerEngineType.SONIVOX_NATIVE) {
-                onSynthEngineChange(SynthesizerEngineType.BASSMIDI_HD)
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar("⚡ Switched to BASSMIDI: ${secondary?.name ?: primary.name}")
-                }
-            } else {
-                if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
-                    coroutineScope.launch {
-                        snackbarHostState.currentSnackbarData?.dismiss()
-                        snackbarHostState.showSnackbar("⏳ Loading SoundFont: ${primary.name}...")
-                    }
-                }
-                midiPlayer.refreshSoundFonts { ok, sfName ->
-                    coroutineScope.launch {
-                        snackbarHostState.currentSnackbarData?.dismiss()
-                        if (ok) {
-                            snackbarHostState.showSnackbar("🔊 Active SoundFont: $sfName${if (secondary != null) " + ${secondary.name}" else ""}")
-                        } else {
-                            snackbarHostState.showSnackbar("⚠️ Failed to load SoundFont '$sfName' (ensure valid .sf2)")
-                        }
-                    }
+    // Start real-time vocal pitch engine on startup if permission is already granted
+    LaunchedEffect(Unit) {
+        if (micEngine.hasPermission(context)) {
+            withContext(micLifecycleDispatcher) {
+                if (!micEngine.isRunning.get()) {
+                    micEngine.start(context)
                 }
             }
-        }
-    }
-
-    // Request microphone permission on startup if not yet granted (does NOT start mic capture while idle)
-    LaunchedEffect(Unit) {
-        if (!micEngine.hasPermission(context)) {
+        } else {
             micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    // Keep track of latest active playback position for end-of-song scoring
-    LaunchedEffect(playbackState.currentPositionMs) {
-        if (playbackState.currentPositionMs > 0L) {
-            lastActivePlaybackPositionMs = playbackState.currentPositionMs
+    LaunchedEffect(midiPlayer) {
+        midiPlayer.positionMsFlow.collect { pos ->
+            if (pos > 0L) {
+                lastActivePlaybackPositionMs.set(pos)
+            }
         }
     }
 
@@ -590,27 +599,43 @@ fun KaraokeScreen(
     // Phase 11: Lifecycle-aware MIDI synthesizer resource management
     val lifecycleOwner = LocalLifecycleOwner.current
     var isAppInForeground by remember { mutableStateOf(true) }
-    val latestIsMicEnabled by rememberUpdatedState(isMicEnabled)
-    val latestIsPitchGuideEnabled by rememberUpdatedState(isPitchGuideEnabled)
-    val songLoadGeneration = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    val isAppForegroundAtomic = remember { AtomicBoolean(true) }
+    val songLoadGeneration = remember { AtomicLong(0L) }
+    val playbackModGeneration = remember { AtomicLong(0L) }
 
-    DisposableEffect(lifecycleOwner, midiPlayer, scoreSoundManager, micEngine, buttonVoiceSoundManager, djSoundboardManager) {
+    DisposableEffect(lifecycleOwner, midiPlayer, scoreSoundManager, micEngine, buttonVoiceSoundManager, djSoundboardManager, songLibraryManager) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
                     isAppInForeground = true
+                    isAppForegroundAtomic.set(true)
                     hasStoragePermission = com.example.midikaraokeplayer.util.GDriveDownloaderManager.hasAllFilesAccess(context)
-                    djSoundboardManager.loadSounds()
-                    val isCurrentlyPlaying = midiPlayer.isEngineActivelyPlaying() || midiPlayer.state.value.isPlaying
-                    if (micEngine.hasPermission(context) && !micEngine.isRunning.get() && (latestIsMicEnabled || isCurrentlyPlaying || latestIsPitchGuideEnabled)) {
-                        micEngine.start(context)
+                    coroutineScope.launch(Dispatchers.IO) {
+                        djSoundboardManager.loadSounds()
+                    }
+                    val shouldRestoreMic = (event == Lifecycle.Event.ON_RESUME && wasMicEnabledBeforePause)
+                    if (shouldRestoreMic) {
+                        wasMicEnabledBeforePause = false
+                    }
+                    runCatching {
+                        if (!micLifecycleExecutor.isShutdown) {
+                            micLifecycleExecutor.execute {
+                                if (micEngine.hasPermission(context) && !micEngine.isRunning.get()) {
+                                    micEngine.start(context)
+                                }
+                                if (shouldRestoreMic && micEngine.isRunning.get()) {
+                                    micEngine.isMicEnabled = true
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        isMicEnabled = true
+                                    }
+                                }
+                            }
+                        }
                     }
                     if (hasStoragePermission) {
                         coroutineScope.launch(Dispatchers.IO) {
                             val migrated = com.example.midikaraokeplayer.util.GDriveDownloaderManager.migrateSandboxFilesToPublicStorage(context)
                             if (migrated) {
-                                val blobRepo = com.example.midikaraokeplayer.library.BlobSongLibraryRepository(context)
-                                blobRepo.autoDetectAndLoad()
                                 songLibraryManager.autoScanCustomLibrary()
                             }
                         }
@@ -618,33 +643,53 @@ fun KaraokeScreen(
                 }
                 Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_PAUSE -> {
                     isAppInForeground = false
+                    isAppForegroundAtomic.set(false)
                     songLoadGeneration.incrementAndGet()
+                    playbackModGeneration.incrementAndGet()
                     // Pause playback when screen turns off or app is sent to background
                     if (midiPlayer.isEngineActivelyPlaying() || midiPlayer.state.value.isPlaying) {
                         midiPlayer.pause()
                     }
-                    if (performanceRecorder.isRecording.get()) {
-                        performanceRecorder.stopRecording()
-                        isRecordingActive = false
-                    }
+                    isRecordingActive = false
                     scoreSoundManager.stopSound()
                     buttonVoiceSoundManager.stopCurrentVoice()
                     djSoundboardManager.stopSound()
-                    micEngine.stop()
+                    if (isMicEnabled) {
+                        wasMicEnabledBeforePause = true
+                    }
+                    micEngine.isMicEnabled = false
                     isMicEnabled = false
+                    runCatching {
+                        if (!micLifecycleExecutor.isShutdown) {
+                            micLifecycleExecutor.execute {
+                                if (performanceRecorder.isRecording.get()) {
+                                    performanceRecorder.stopRecording()
+                                }
+                                micEngine.stop()
+                            }
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_DESTROY -> {
                     isAppInForeground = false
+                    isAppForegroundAtomic.set(false)
                     songLoadGeneration.incrementAndGet()
-                    if (performanceRecorder.isRecording.get()) {
-                        performanceRecorder.stopRecording()
-                        isRecordingActive = false
-                    }
+                    playbackModGeneration.incrementAndGet()
+                    isRecordingActive = false
                     midiPlayer.release()
                     scoreSoundManager.release()
                     buttonVoiceSoundManager.release()
                     djSoundboardManager.release()
-                    micEngine.release()
+                    runCatching {
+                        if (!micLifecycleExecutor.isShutdown) {
+                            micLifecycleExecutor.execute {
+                                if (performanceRecorder.isRecording.get()) {
+                                    performanceRecorder.stopRecording()
+                                }
+                                micEngine.stop()
+                            }
+                        }
+                    }
                 }
                 else -> Unit
             }
@@ -652,17 +697,27 @@ fun KaraokeScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             isAppInForeground = false
+            isAppForegroundAtomic.set(false)
             songLoadGeneration.incrementAndGet()
+            playbackModGeneration.incrementAndGet()
             lifecycleOwner.lifecycle.removeObserver(observer)
-            if (performanceRecorder.isRecording.get()) {
-                performanceRecorder.stopRecording()
-                isRecordingActive = false
-            }
+            isRecordingActive = false
             midiPlayer.release()
             scoreSoundManager.release()
             buttonVoiceSoundManager.release()
             djSoundboardManager.release()
-            micEngine.release()
+            songLibraryManager.release()
+            runCatching {
+                if (!micLifecycleExecutor.isShutdown) {
+                    micLifecycleExecutor.execute {
+                        if (performanceRecorder.isRecording.get()) {
+                            performanceRecorder.stopRecording()
+                        }
+                        micEngine.release()
+                    }
+                    micLifecycleExecutor.shutdown()
+                }
+            }
         }
     }
 
@@ -722,26 +777,9 @@ fun KaraokeScreen(
     var bgvButtonText by remember { mutableStateOf(bgvManager.getBgvButtonLabel()) }
     var showVideoDialog by remember { mutableStateOf(false) }
 
-    // Dynamically manage microphone capture: ONLY run when actively playing a song, when pitch guide is on, during Duet Battle, or when mic is explicitly enabled.
+    // Ensure microphone engine is started whenever permission is granted
     val isDuetBattleActive = remember(currentPlayingSingerName) {
         BattleHelper.parseBattleSingers(currentPlayingSingerName) != null
-    }
-    LaunchedEffect(playbackState.isPlaying, songSelectedBgv?.isMp4KaraokeMode, isMicEnabled, isDuetBattleActive, isPitchGuideEnabled) {
-        val isSongPlaying = playbackState.isPlaying || songSelectedBgv?.isMp4KaraokeMode == true
-        val shouldRun = isMicEnabled || isSongPlaying || isDuetBattleActive || isPitchGuideEnabled
-        if (shouldRun) {
-            if (micEngine.hasPermission(context)) {
-                if (!micEngine.isRunning.get()) {
-                    micEngine.start(context)
-                }
-            } else if (isSongPlaying || isDuetBattleActive || isPitchGuideEnabled) {
-                micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-            }
-        } else {
-            if (micEngine.isRunning.get()) {
-                micEngine.stop()
-            }
-        }
     }
 
     val configuration = LocalConfiguration.current
@@ -749,18 +787,15 @@ fun KaraokeScreen(
 
     // Auto-load default idle BGV (Landscape for TV/landscape phone, Portrait for phone) on startup and orientation change
     LaunchedEffect(isLandscapeOrientation) {
-        val idle = withContext(Dispatchers.IO) {
-            bgvManager.getDefaultIdleBgv(isLandscape = isLandscapeOrientation)
-        }
-        if (idle != null) {
-            defaultIdleBgv = idle
-        }
+        val idle = bgvManager.getDefaultIdleBgv(isLandscape = isLandscapeOrientation)
+        defaultIdleBgv = idle
         if (songSelectedBgv == null) {
-            val initial = withContext(Dispatchers.IO) {
-                bgvManager.getInitialBgv()
+            val (initialBgv, label) = withContext(Dispatchers.IO) {
+                bgvManager.refreshVideoList()
+                bgvManager.getInitialBgv() to bgvManager.getBgvButtonLabel()
             }
-            songSelectedBgv = initial
-            bgvButtonText = bgvManager.getBgvButtonLabel()
+            songSelectedBgv = initialBgv
+            bgvButtonText = label
         }
     }
 
@@ -850,7 +885,7 @@ fun KaraokeScreen(
     // Phase 14 & Arcade Keypad Controls (Key, Tempo, Melody Guide)
     var currentKey by remember { mutableStateOf(0) }
     var currentTempo by remember { mutableStateOf(0) }
-    var melodyGuideMode by remember { mutableStateOf(MelodyGuideMode.OFF) }
+    var melodyGuideMode by remember { mutableStateOf(MelodyGuideMode.FULL) }
     var customMelodyVolume by remember { mutableStateOf(0.35f) }
     val isMelodyGuideOn = melodyGuideMode != MelodyGuideMode.OFF
     var is10FootStageModeEnabled by remember {
@@ -890,30 +925,52 @@ fun KaraokeScreen(
     var upNextAlertSong by remember { mutableStateOf<SongItem?>(null) }
     var hasTriggeredUpNextForCurrentSong by remember { mutableStateOf(false) }
 
-    LaunchedEffect(playbackState.currentPositionMs, playbackState.isPlaying, selectedMidi) {
-        val curPos = playbackState.currentPositionMs
-        val totalDur = playbackState.durationMs
-        if (curPos < 3000L || !playbackState.isPlaying) {
+    LaunchedEffect(playbackState.isPlaying, playbackState.durationMs, midiPlayer, songLibraryManager) {
+        if (!playbackState.isPlaying) {
             hasTriggeredUpNextForCurrentSong = false
             isUpNextAlertVisible = false
+            return@LaunchedEffect
         }
-        if (playbackState.isPlaying && totalDur > 10000L && !hasTriggeredUpNextForCurrentSong) {
-            val progress = curPos.toFloat() / totalDur.coerceAtLeast(1L)
-            val remainingMs = totalDur - curPos
-            val nextSong = libraryQueue.firstOrNull()
-            if (nextSong != null && (progress >= 0.85f || remainingMs in 1L..30000L)) {
-                hasTriggeredUpNextForCurrentSong = true
-                upNextAlertSong = nextSong
-                isUpNextAlertVisible = true
-                delay(6500)
-                isUpNextAlertVisible = false
+        var hideAlertJob: Job? = null
+        val totalDur = playbackState.durationMs
+        midiPlayer.positionMsFlow.collect { curPos ->
+            if (curPos < 3000L) {
+                hasTriggeredUpNextForCurrentSong = false
+                if (isUpNextAlertVisible) {
+                    hideAlertJob?.cancel()
+                    isUpNextAlertVisible = false
+                }
+            }
+            if (totalDur > 10000L && !hasTriggeredUpNextForCurrentSong) {
+                val progress = curPos.toFloat() / totalDur.coerceAtLeast(1L)
+                val remainingMs = totalDur - curPos
+                val nextSong = songLibraryManager.queue.value.firstOrNull()
+                if (nextSong != null && (progress >= 0.85f || remainingMs in 1L..30000L)) {
+                    hasTriggeredUpNextForCurrentSong = true
+                    upNextAlertSong = nextSong
+                    isUpNextAlertVisible = true
+                    hideAlertJob?.cancel()
+                    hideAlertJob = launch {
+                        delay(6500L)
+                        isUpNextAlertVisible = false
+                    }
+                }
             }
         }
     }
 
-    LaunchedEffect(micPeakLevel, isVocalDuckingEnabled, playbackState.isPlaying) {
+    LaunchedEffect(isVocalDuckingEnabled, playbackState.isPlaying) {
         if (isVocalDuckingEnabled && playbackState.isPlaying) {
-            midiPlayer.isVocalDucked = (micPeakLevel > 0.08f)
+            var currentlyDucked = false
+            micEngine.micLevelFlow.collect { peak ->
+                if (!currentlyDucked && peak > 0.30f) {
+                    currentlyDucked = true
+                    midiPlayer.isVocalDucked = true
+                } else if (currentlyDucked && peak < 0.18f) {
+                    currentlyDucked = false
+                    midiPlayer.isVocalDucked = false
+                }
+            }
         } else {
             midiPlayer.isVocalDucked = false
         }
@@ -979,11 +1036,9 @@ fun KaraokeScreen(
 
                 if (success) {
                     com.example.midikaraokeplayer.util.GDriveDownloaderManager.migrateSandboxFilesToPublicStorage(context)
-                    val blobRepo = com.example.midikaraokeplayer.library.BlobSongLibraryRepository(context)
-                    val loaded = blobRepo.autoDetectAndLoad()
-                    songLibraryManager.autoScanCustomLibrary()
+                    val loadedCount = songLibraryManager.autoScanCustomLibrary()
                     val allCount = songLibraryManager.getAllSongs().size
-                    extractedSongsCount = if (allCount > 0) allCount else blobRepo.totalSongCount
+                    extractedSongsCount = if (allCount > 0) allCount else loadedCount
                     isExtractionComplete = true
                     coroutineScope.launch {
                         snackbarHostState.showSnackbar("🎉 BosSing Master Pack Loaded! $extractedSongsCount songs ready!")
@@ -997,13 +1052,11 @@ fun KaraokeScreen(
     }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
+        val customCount = withContext(Dispatchers.IO) {
             com.example.midikaraokeplayer.util.GDriveDownloaderManager.migrateSandboxFilesToPublicStorage(context)
+            songLibraryManager.autoScanCustomLibrary()
         }
-        val blobRepo = com.example.midikaraokeplayer.library.BlobSongLibraryRepository(context)
-        val hasBlobOnDisk = blobRepo.autoDetectAndLoad()
-        val allSongsCount = songLibraryManager.getAllSongs().size
-        if (!hasBlobOnDisk && allSongsCount == 0) {
+        if (customCount == 0 && songLibraryManager.getAllSongs().isEmpty()) {
             showAutoDownloadModal = true
         }
         if (isDownloadActiveInStore) {
@@ -1058,13 +1111,24 @@ fun KaraokeScreen(
         }
     }
 
-    LaunchedEffect(transposedMelodyNotes, playbackState.currentPositionMs) {
-        val currentPos = playbackState.currentPositionMs
-        val activeTargetNote = transposedMelodyNotes.firstOrNull { (currentPos in it.startMs..it.endMs) }
-        val guideFreqHz = activeTargetNote?.let { note ->
-            (440.0f * Math.pow(2.0, (note.noteNumber - 69) / 12.0)).toFloat()
-        } ?: 0.0f
-        micEngine.targetGuideFrequencyHz = guideFreqHz
+    LaunchedEffect(transposedMelodyNotes, midiPlayer, micEngine) {
+        midiPlayer.positionMsFlow.collect { currentPos ->
+            val activeTargetNote = transposedMelodyNotes.firstOrNull { currentPos in it.startMs..it.endMs }
+            val guideFreqHz = activeTargetNote?.let { note ->
+                (440.0f * Math.pow(2.0, (note.noteNumber - 69) / 12.0)).toFloat()
+            } ?: 0.0f
+            micEngine.targetGuideFrequencyHz = guideFreqHz
+        }
+    }
+
+    val tempMidiFileSeq = remember { AtomicLong(0L) }
+    val prevTempMidiFile = remember { java.util.concurrent.atomic.AtomicReference<java.io.File?>(null) }
+    val lastBakedMidiConfig = remember { java.util.concurrent.atomic.AtomicReference<Triple<Int, MelodyGuideMode, Float>?>(null) }
+    val cleanupOldTempMidi: (java.io.File) -> Unit = { newFile ->
+        val prev = prevTempMidiFile.getAndSet(newFile)
+        if (prev != null && prev.absolutePath != newFile.absolutePath) {
+            runCatching { prev.delete() }
+        }
     }
 
     val applyPlaybackModifications: (newKey: Int, newTempo: Int, mode: MelodyGuideMode, customVolume: Float) -> Unit = { newKey, newTempo, mode, customVolume ->
@@ -1074,55 +1138,77 @@ fun KaraokeScreen(
         customMelodyVolume = customVolume
         val speedMultiplier = 1.0f + (newTempo * 0.05f)
 
-        // Real-time adjustment on active player
+        // Real-time adjustment on active player (never combine with MidiTransposer tempoMultiplier)
         midiPlayer.setPlaybackSpeed(speedMultiplier)
         midiPlayer.setMelodyGuideMode(mode, customVolume)
 
         if (midiPlayer.isUsingRustAudioEngine()) {
             midiPlayer.setKeyTranspose(newKey)
+            lastBakedMidiConfig.set(null)
         } else {
+            val baked = lastBakedMidiConfig.get()
+            val needsVolumeBake = mode == MelodyGuideMode.SOFT || mode == MelodyGuideMode.AUTO
+            val needsMidiRebake = baked == null ||
+                baked.first != newKey ||
+                baked.second != mode ||
+                (needsVolumeBake && kotlin.math.abs(baked.third - customVolume) >= 0.005f)
+
             val rawBytes = currentRawMidiBytes
-            if (rawBytes != null && selectedMidi != null) {
+            val selectedMeta = selectedMidi
+            if (needsMidiRebake && rawBytes != null && selectedMeta != null) {
+                val modGen = playbackModGeneration.incrementAndGet()
                 val volumeMultiplier = when (mode) {
                     MelodyGuideMode.OFF -> 0.0f
                     MelodyGuideMode.SOFT -> customVolume.coerceIn(0.1f, 0.7f)
                     MelodyGuideMode.FULL -> 1.0f
                     MelodyGuideMode.AUTO -> customVolume.coerceIn(0.1f, 0.7f)
                 }
-                val shouldModify = newKey != 0 || (speedMultiplier !in 0.999f..1.001f) || mode != MelodyGuideMode.FULL
-                val cacheFile = java.io.File(context.cacheDir, "active_transposed_song.mid")
-                val uriToLoad = if (shouldModify) {
-                    val processedBytes = MidiTransposer.processMidi(
-                        midiBytes = rawBytes,
-                        semitones = newKey,
-                        tempoMultiplier = speedMultiplier,
-                        muteMelody = mode == MelodyGuideMode.OFF,
-                        melodyVolumeMultiplier = volumeMultiplier
-                    )
-                    cacheFile.writeBytes(processedBytes)
-                    Uri.fromFile(cacheFile)
-                } else {
-                    val origUri = selectedMidi?.uri
-                    if (origUri != null && origUri != Uri.EMPTY && origUri.scheme == "file" && java.io.File(origUri.path ?: "").exists()) {
-                        origUri
-                    } else {
-                        cacheFile.writeBytes(rawBytes)
+                val shouldModify = newKey != 0 || mode != MelodyGuideMode.FULL
+                coroutineScope.launch(Dispatchers.IO) {
+                    val fileSeq = tempMidiFileSeq.incrementAndGet()
+                    val cacheFile = java.io.File(context.cacheDir, "active_transposed_song_${fileSeq}.mid")
+                    val uriToLoad = if (shouldModify) {
+                        val processedBytes = MidiTransposer.processMidi(
+                            midiBytes = rawBytes,
+                            semitones = newKey,
+                            tempoMultiplier = 1.0f,
+                            muteMelody = mode == MelodyGuideMode.OFF,
+                            melodyVolumeMultiplier = volumeMultiplier
+                        )
+                        cacheFile.writeBytes(processedBytes)
+                        cleanupOldTempMidi(cacheFile)
                         Uri.fromFile(cacheFile)
+                    } else {
+                        val origUri = selectedMeta.uri
+                        if (origUri != Uri.EMPTY && origUri.scheme == "file" && java.io.File(origUri.path ?: "").exists()) {
+                            origUri
+                        } else {
+                            cacheFile.writeBytes(rawBytes)
+                            cleanupOldTempMidi(cacheFile)
+                            Uri.fromFile(cacheFile)
+                        }
                     }
-                }
 
-                if (uriToLoad != null) {
-                    val currentProgress = playbackState.progress
-                    val wasPlaying = playbackState.isPlaying
+                    if (playbackModGeneration.get() != modGen || !isAppForegroundAtomic.get()) {
+                        return@launch
+                    }
 
-                    midiPlayer.songNormalizationGain = currentRawMidiBytes?.let { MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(it) } ?: 1.0f
+                    val normGain = MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes)
+                    val currentPlayState = midiPlayer.state.value
+                    val currentProgress = currentPlayState.progress
+                    val wasPlaying = currentPlayState.isPlaying
+
+                    midiPlayer.songNormalizationGain = normGain
                     val loadResult = midiPlayer.loadMidi(uriToLoad, autoPlay = wasPlaying)
                     loadResult.onSuccess {
-                        if (currentProgress > 0f) {
-                            midiPlayer.seekTo(currentProgress)
-                        }
-                        if (wasPlaying) {
-                            midiPlayer.setPlaybackSpeed(speedMultiplier)
+                        if (playbackModGeneration.get() == modGen) {
+                            lastBakedMidiConfig.set(Triple(newKey, mode, customVolume))
+                            if (currentProgress > 0f) {
+                                midiPlayer.seekTo(currentProgress)
+                            }
+                            if (speedMultiplier !in 0.999f..1.001f) {
+                                midiPlayer.setPlaybackSpeed(speedMultiplier)
+                            }
                         }
                     }.onFailure { err ->
                         android.util.Log.e("KaraokeScreen", "applyPlaybackModifications loadMidi failed: ${err.message}")
@@ -1137,30 +1223,151 @@ fun KaraokeScreen(
     }
 
     val prepareMidiPlayUri: (rawBytes: ByteArray?, originalUri: Uri) -> Uri = { rawBytes, originalUri ->
-        val volumeMultiplier = when (melodyGuideMode) {
-            MelodyGuideMode.OFF -> 0.0f
-            MelodyGuideMode.SOFT -> customMelodyVolume.coerceIn(0.1f, 0.7f)
-            MelodyGuideMode.FULL -> 1.0f
-            MelodyGuideMode.AUTO -> customMelodyVolume.coerceIn(0.1f, 0.7f)
-        }
-        val shouldModify = synthEngineType != SynthesizerEngineType.RUSTYSYNTH_BETA && melodyGuideMode != MelodyGuideMode.FULL
-        if (shouldModify && rawBytes != null) {
-            val processedBytes = MidiTransposer.processMidi(
-                midiBytes = rawBytes,
-                semitones = 0,
-                tempoMultiplier = 1.0f,
-                muteMelody = melodyGuideMode == MelodyGuideMode.OFF,
-                melodyVolumeMultiplier = volumeMultiplier
-            )
-            val cacheFile = java.io.File(context.cacheDir, "active_transposed_song.mid")
-            cacheFile.writeBytes(processedBytes)
-            Uri.fromFile(cacheFile)
-        } else if (rawBytes != null && (originalUri == Uri.EMPTY || originalUri.scheme != "file")) {
-            val cacheFile = java.io.File(context.cacheDir, "active_transposed_song.mid")
+        if (rawBytes != null && (originalUri == Uri.EMPTY || originalUri.scheme != "file")) {
+            val cacheFile = java.io.File(context.cacheDir, "active_transposed_song_${tempMidiFileSeq.incrementAndGet()}.mid")
             cacheFile.writeBytes(rawBytes)
+            cleanupOldTempMidi(cacheFile)
             Uri.fromFile(cacheFile)
         } else {
             originalUri
+        }
+    }
+
+    val onSynthEngineChange: (SynthesizerEngineType) -> Unit = { newEngine ->
+        val previousEngine = synthEngineType
+        synthEngineType = newEngine
+        karaokePrefs.edit().putString("synth_engine_type", newEngine.id).apply()
+        val speedMultiplier = 1.0f + (currentTempo * 0.05f)
+        val rawBytes = currentRawMidiBytes
+        val selectedMeta = selectedMidi
+
+        if (rawBytes == null || selectedMeta == null || previousEngine == newEngine) {
+            midiPlayer.switchSynthesizerEngine(newEngine, speedMultiplier)
+        } else {
+            val switchingToRust = newEngine == SynthesizerEngineType.RUSTYSYNTH_BETA
+            val baked = lastBakedMidiConfig.get()
+            val needsUriRebuild = if (switchingToRust) {
+                baked != null && (baked.first != 0 || baked.second != MelodyGuideMode.FULL)
+            } else {
+                baked == null ||
+                    baked.first != currentKey ||
+                    baked.second != melodyGuideMode ||
+                    ((melodyGuideMode == MelodyGuideMode.SOFT || melodyGuideMode == MelodyGuideMode.AUTO) &&
+                        kotlin.math.abs(baked.third - customMelodyVolume) >= 0.005f)
+            }
+
+            if (!needsUriRebuild) {
+                if (switchingToRust) {
+                    midiPlayer.setKeyTranspose(currentKey)
+                    midiPlayer.setMelodyGuideMode(melodyGuideMode, customMelodyVolume)
+                    lastBakedMidiConfig.set(null)
+                }
+                midiPlayer.switchSynthesizerEngine(newEngine, speedMultiplier)
+            } else {
+                val modGen = playbackModGeneration.incrementAndGet()
+                val keySnapshot = currentKey
+                val modeSnapshot = melodyGuideMode
+                val volSnapshot = customMelodyVolume
+                val currentPlayState = midiPlayer.state.value
+                val currentProgress = currentPlayState.progress
+                val wasPlaying = currentPlayState.isPlaying || midiPlayer.isEngineActivelyPlaying()
+
+                coroutineScope.launch(Dispatchers.IO) {
+                    val fileSeq = tempMidiFileSeq.incrementAndGet()
+                    val cacheFile = java.io.File(context.cacheDir, "active_transposed_song_${fileSeq}.mid")
+                    val uriToLoad = if (switchingToRust || (keySnapshot == 0 && modeSnapshot == MelodyGuideMode.FULL)) {
+                        val origUri = selectedMeta.uri
+                        if (origUri != Uri.EMPTY && origUri.scheme == "file" && java.io.File(origUri.path ?: "").exists()) {
+                            origUri
+                        } else {
+                            cacheFile.writeBytes(rawBytes)
+                            cleanupOldTempMidi(cacheFile)
+                            Uri.fromFile(cacheFile)
+                        }
+                    } else {
+                        val volumeMultiplier = when (modeSnapshot) {
+                            MelodyGuideMode.OFF -> 0.0f
+                            MelodyGuideMode.SOFT -> volSnapshot.coerceIn(0.1f, 0.7f)
+                            MelodyGuideMode.FULL -> 1.0f
+                            MelodyGuideMode.AUTO -> volSnapshot.coerceIn(0.1f, 0.7f)
+                        }
+                        val processedBytes = MidiTransposer.processMidi(
+                            midiBytes = rawBytes,
+                            semitones = keySnapshot,
+                            tempoMultiplier = 1.0f,
+                            muteMelody = modeSnapshot == MelodyGuideMode.OFF,
+                            melodyVolumeMultiplier = volumeMultiplier
+                        )
+                        cacheFile.writeBytes(processedBytes)
+                        cleanupOldTempMidi(cacheFile)
+                        Uri.fromFile(cacheFile)
+                    }
+
+                    midiPlayer.synthEngineType = newEngine
+                    midiPlayer.refreshSoundFontsSync()
+
+                    if (playbackModGeneration.get() != modGen || !isAppForegroundAtomic.get() || synthEngineType != newEngine) {
+                        return@launch
+                    }
+
+                    midiPlayer.songNormalizationGain = MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes)
+                    if (switchingToRust) {
+                        midiPlayer.setKeyTranspose(keySnapshot)
+                        midiPlayer.setMelodyGuideMode(modeSnapshot, volSnapshot)
+                        lastBakedMidiConfig.set(null)
+                    } else {
+                        lastBakedMidiConfig.set(Triple(keySnapshot, modeSnapshot, volSnapshot))
+                    }
+                    midiPlayer.loadMidi(uriToLoad, autoPlay = wasPlaying).onSuccess {
+                        if (playbackModGeneration.get() == modGen) {
+                            if (currentProgress > 0f) {
+                                midiPlayer.seekTo(currentProgress)
+                            }
+                            midiPlayer.setPlaybackSpeed(speedMultiplier)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(midiPlayer, soundFontManager, synthEngineType) {
+        midiPlayer.synthEngineType = synthEngineType
+        midiPlayer.soundFontManager = soundFontManager
+        midiPlayer.bassMidiGainMultiplier = bassMidiGain
+        midiPlayer.midiReverbLevel = midiReverbLevel
+        midiPlayer.isVocalDuckingEnabled = isVocalDuckingEnabled
+        if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+            midiPlayer.refreshSoundFonts()
+        }
+        soundFontManager.onSoundFontChangedListener = {
+            val primary = soundFontManager.getActiveSoundFont()
+            val secondary = soundFontManager.getSecondarySoundFont()
+            activeSoundFont = primary
+            midiPlayer.secondarySoundFont = secondary
+            if (synthEngineType == SynthesizerEngineType.SONIVOX_NATIVE) {
+                onSynthEngineChange(SynthesizerEngineType.BASSMIDI_HD)
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("⚡ Switched to BASSMIDI: ${secondary?.name ?: primary.name}")
+                }
+            } else {
+                if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar("⏳ Loading SoundFont: ${primary.name}...")
+                    }
+                }
+                midiPlayer.refreshSoundFonts { ok, sfName ->
+                    coroutineScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        if (ok) {
+                            snackbarHostState.showSnackbar("🔊 Active SoundFont: $sfName${if (secondary != null) " + ${secondary.name}" else ""}")
+                        } else {
+                            snackbarHostState.showSnackbar("⚠️ Failed to load SoundFont '$sfName' (ensure valid .sf2)")
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1173,6 +1380,7 @@ fun KaraokeScreen(
 
     val playSongItem: (SongItem) -> Unit = { song ->
         val loadGen = songLoadGeneration.incrementAndGet()
+        playbackModGeneration.incrementAndGet()
         currentPlayingArtist = song.artist
         currentPlayingSingerName = song.reservedBy
         if (!song.reservedBy.isNullOrBlank()) {
@@ -1292,7 +1500,7 @@ fun KaraokeScreen(
                         battleS1MatchedFrames = 0
                         battleS2VoicedFrames = 0
                         battleS2MatchedFrames = 0
-                        lastActivePlaybackPositionMs = 0L
+                        lastActivePlaybackPositionMs.set(0L)
 
                         val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
                         loadResult.onSuccess {
@@ -1315,7 +1523,7 @@ fun KaraokeScreen(
                 battleS1MatchedFrames = 0
                 battleS2VoicedFrames = 0
                 battleS2MatchedFrames = 0
-                lastActivePlaybackPositionMs = 0L
+                lastActivePlaybackPositionMs.set(0L)
                 val videoResult = VideoFileHelper.parseVideoDetails(context, song.uri)
                 videoResult.onSuccess { info ->
                     songSelectedBgv = info.copy(isMuted = false, isMp4KaraokeMode = true)
@@ -1374,11 +1582,10 @@ fun KaraokeScreen(
                     var targetOffset = song.blobOffset
                     var targetLength = song.blobLength
                     if (targetLength <= 0 && song.songNumber != null) {
-                        val blobRepo = com.example.midikaraokeplayer.library.BlobSongLibraryRepository(context)
-                        val entry = blobRepo.findSongById(song.songNumber)
-                        if (entry != null) {
-                            targetOffset = entry.blobOffset
-                            targetLength = entry.blobLength
+                        val fallbackSong = songLibraryManager.findSongByNumber(song.songNumber)
+                        if (fallbackSong != null) {
+                            targetOffset = fallbackSong.blobOffset
+                            targetLength = fallbackSong.blobLength
                         }
                     }
                     val t1Ms = android.os.SystemClock.elapsedRealtime() - t1Start
@@ -1472,7 +1679,7 @@ fun KaraokeScreen(
                             battleS1MatchedFrames = 0
                             battleS2VoicedFrames = 0
                             battleS2MatchedFrames = 0
-                            lastActivePlaybackPositionMs = 0L
+                            lastActivePlaybackPositionMs.set(0L)
 
                             val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
                             val t4Ms = android.os.SystemClock.elapsedRealtime() - t4Start
@@ -1522,8 +1729,9 @@ fun KaraokeScreen(
         val num = dialBuffer.toIntOrNull()
         val song = dialSongPreview ?: if (num != null) songLibraryManager.findSongByNumber(num) else null
         if (song != null) {
-            val isIdle = !playbackState.isPlaying && selectedMidi == null
-            if (forcePlay && !playbackState.isPlaying || isIdle) {
+            val curPlaying = midiPlayer.state.value.isPlaying
+            val isIdle = !curPlaying && selectedMidi == null
+            if (forcePlay && !curPlaying || isIdle) {
                 // If forcePlay OR player is completely idle, start playing immediately as the active song
                 playSongItem(song)
             } else {
@@ -1562,7 +1770,8 @@ fun KaraokeScreen(
             songSelectedBgv = bgvManager.lastSelectedSongBgv?.takeIf { !it.isMp4KaraokeMode } ?: bgvManager.getInitialBgv()
         }
 
-        val playedMs = if (playbackState.currentPositionMs > 0L) playbackState.currentPositionMs else lastActivePlaybackPositionMs
+        val curPosMs = midiPlayer.state.value.currentPositionMs
+        val playedMs = if (curPosMs > 0L) curPosMs else lastActivePlaybackPositionMs.get()
 
         // If stopped very early in the first 3 seconds without singing, or singer hasn't sung (totalVoicedFrames < 2):
         // score automatically becomes ZERO (00)!
@@ -1614,8 +1823,6 @@ fun KaraokeScreen(
     // Real-time singing frame accumulator for pitch scoring (calibrated to scoringDifficulty tolerance)
     // Runs on a steady 100ms ticker during active playback so score bars rise smoothly even when StateFlow
     // values saturate or when using external TV audio mixers, and suppresses scoring during intro/instrumental breaks.
-    val currentPitchState by androidx.compose.runtime.rememberUpdatedState(singerPitch)
-    val currentPeakState by androidx.compose.runtime.rememberUpdatedState(micPeakLevel)
     val currentDifficultyState by androidx.compose.runtime.rememberUpdatedState(scoringDifficulty)
     val currentMelodyNotesState by androidx.compose.runtime.rememberUpdatedState(transposedMelodyNotes)
     val currentActiveLyricIdxState by androidx.compose.runtime.rememberUpdatedState(activeLyricIndex)
@@ -1623,18 +1830,16 @@ fun KaraokeScreen(
     val currentHasRealLyricsState by androidx.compose.runtime.rememberUpdatedState(lyricsData.hasLyrics)
     val currentFirstLyricStartMsState by androidx.compose.runtime.rememberUpdatedState(firstLyricStartMs)
     val currentInstrumentalState by androidx.compose.runtime.rememberUpdatedState(instrumentalCountdownState.isInstrumental)
-    val isTvDeviceState by androidx.compose.runtime.rememberUpdatedState(KaraokeTheme.deviceType == DeviceType.TV)
 
     LaunchedEffect(playbackState.isPlaying, songSelectedBgv?.isMp4KaraokeMode) {
         val isSongActivelyPlaying = playbackState.isPlaying || songSelectedBgv?.isMp4KaraokeMode == true
         if (!isSongActivelyPlaying) return@LaunchedEffect
 
-        var tickCounter = 0
         while (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != false) {
             delay(100L)
-            tickCounter++
 
-            val pos = if (playbackState.currentPositionMs > 0L) playbackState.currentPositionMs else lastActivePlaybackPositionMs
+            val curPosMs = midiPlayer.state.value.currentPositionMs
+            val pos = if (curPosMs > 0L) curPosMs else lastActivePlaybackPositionMs.get()
             val introCutoff = SongIntroTimingHelper.calculateCutoffMs(currentFirstLyricStartMsState)
             val isIntroActive = SongIntroTimingHelper.shouldShowIntro(
                 isSongActive = true,
@@ -1645,8 +1850,7 @@ fun KaraokeScreen(
                 continue
             }
 
-            val pitch = currentPitchState
-            val peak = currentPeakState
+            val pitch = micEngine.pitchFlow.value
             val diff = currentDifficultyState
             val notes = currentMelodyNotesState
             val lines = currentDisplayLyricsState
@@ -1684,35 +1888,23 @@ fun KaraokeScreen(
             }
 
             val hasValidDetectedPitch = pitch != null && pitch.frequencyHz in 45f..1300f && pitch.clarity >= 0.35f
-            val isBuiltInMicCaptureActive = micEngine.isRunning.get() && micEngine.hasPermission(context)
-            val isTvWithoutMicInput = isTvDeviceState && !isBuiltInMicCaptureActive
-            val hasActiveSingingPhrase = activeNote != null || isInsideLyricWindow
 
-            if (hasValidDetectedPitch || (isTvWithoutMicInput && hasActiveSingingPhrase)) {
+            if (hasValidDetectedPitch && pitch != null) {
                 totalVoicedFrames++
                 var isFrameMatched = false
 
-                if (hasValidDetectedPitch && pitch != null) {
-                    if (activeNote != null) {
-                        val rawDiff = kotlin.math.abs(pitch.midiNote - activeNote.noteNumber)
-                        val noteDiff = rawDiff % 12f
-                        val effectiveDiff = minOf(noteDiff, 12f - noteDiff)
-                        if (effectiveDiff <= (diff.pitchToleranceSemitones + 1.5f)) {
-                            pitchMatchedFrames++
-                            isFrameMatched = true
-                        }
-                    } else if (isInsideLyricWindow && pitch.clarity >= 0.45f) {
-                        // MP3/MP4 karaoke songs without MIDI melody notes: score voiced vocal clarity inside lyric phrase
+                if (activeNote != null) {
+                    val rawDiff = kotlin.math.abs(pitch.midiNote - activeNote.noteNumber)
+                    val noteDiff = rawDiff % 12f
+                    val effectiveDiff = minOf(noteDiff, 12f - noteDiff)
+                    if (effectiveDiff <= (diff.pitchToleranceSemitones + 1.5f)) {
                         pitchMatchedFrames++
                         isFrameMatched = true
                     }
-                } else if (isTvWithoutMicInput) {
-                    // External mixer / TV mode fallback when no direct USB/BT mic capture is active on TV
-                    val turnMod = ((pos / 900L).toInt() + tickCounter) % 10
-                    if (turnMod < 8) {
-                        pitchMatchedFrames++
-                        isFrameMatched = true
-                    }
+                } else if (isInsideLyricWindow && pitch.clarity >= 0.45f) {
+                    // MP3/MP4 karaoke songs without MIDI melody notes: score voiced vocal clarity inside lyric phrase
+                    pitchMatchedFrames++
+                    isFrameMatched = true
                 }
 
                 val resolvedIdx = scoringTargetIdx.coerceAtLeast(0)
@@ -1738,9 +1930,11 @@ fun KaraokeScreen(
 
     val handleRecordToggle: () -> Unit = {
         if (performanceRecorder.isRecording.get()) {
-            val savedFile = performanceRecorder.stopRecording()
             isRecordingActive = false
             coroutineScope.launch {
+                val savedFile = withContext(Dispatchers.IO) {
+                    performanceRecorder.stopRecording()
+                }
                 val msg = if (savedFile != null) {
                     "💾 Performance saved: ${savedFile.name} (BosSing/Recordings)"
                 } else {
@@ -1755,14 +1949,16 @@ fun KaraokeScreen(
                     snackbarHostState.showSnackbar("Microphone permission required for recording.")
                 }
             } else {
-                if (!micEngine.isRunning.get()) {
-                    micEngine.start(context)
-                }
-                micEngine.performanceRecorder = performanceRecorder
                 val currentTitle = selectedMidi?.title ?: dialSongPreview?.title ?: "Singing"
-                val file = performanceRecorder.startRecording(currentTitle)
-                isRecordingActive = performanceRecorder.isRecording.get()
                 coroutineScope.launch {
+                    val file = withContext(Dispatchers.IO) {
+                        if (!micEngine.isRunning.get()) {
+                            micEngine.start(context)
+                        }
+                        micEngine.performanceRecorder = performanceRecorder
+                        performanceRecorder.startRecording(currentTitle)
+                    }
+                    isRecordingActive = performanceRecorder.isRecording.get()
                     if (isRecordingActive && file != null) {
                         snackbarHostState.showSnackbar("🔴 Recording Started: ${file.name}")
                     } else {
@@ -1776,16 +1972,19 @@ fun KaraokeScreen(
     val handleStopAction: () -> Unit = {
         songLoadGeneration.incrementAndGet()
         if (performanceRecorder.isRecording.get()) {
-            val savedFile = performanceRecorder.stopRecording()
             isRecordingActive = false
-            if (savedFile != null) {
-                coroutineScope.launch {
+            coroutineScope.launch {
+                val savedFile = withContext(Dispatchers.IO) {
+                    performanceRecorder.stopRecording()
+                }
+                if (savedFile != null) {
                     snackbarHostState.showSnackbar("💾 Performance saved: ${savedFile.name}")
                 }
             }
         }
-        if (selectedMidi != null || playbackState.isPlaying || songSelectedBgv?.isMp4KaraokeMode == true) {
-            val isActivelyPlaying = playbackState.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true
+        val curPlaying = midiPlayer.state.value.isPlaying
+        if (selectedMidi != null || curPlaying || songSelectedBgv?.isMp4KaraokeMode == true) {
+            val isActivelyPlaying = curPlaying && songSelectedBgv?.isMp4KaraokeMode != true
 
             val finishStop = {
                 midiPlayer.stop()
@@ -1814,17 +2013,19 @@ fun KaraokeScreen(
     val handleNextAction: () -> Unit = {
         midiPlayer.triggerAudioPanic()
         if (performanceRecorder.isRecording.get()) {
-            val savedFile = performanceRecorder.stopRecording()
             isRecordingActive = false
-            if (savedFile != null) {
-                coroutineScope.launch {
+            coroutineScope.launch {
+                val savedFile = withContext(Dispatchers.IO) {
+                    performanceRecorder.stopRecording()
+                }
+                if (savedFile != null) {
                     snackbarHostState.showSnackbar("💾 Performance saved: ${savedFile.name}")
                 }
             }
         }
         val next = songLibraryManager.popNextQueuedSong()
         if (next != null) {
-            if (playbackState.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true) {
+            if (midiPlayer.state.value.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true) {
                 midiPlayer.fadeOutAndStop(durationMs = 600L) {
                     playSongItem(next)
                     coroutineScope.launch {
@@ -1845,10 +2046,12 @@ fun KaraokeScreen(
     DisposableEffect(midiPlayer) {
         midiPlayer.onCompletionListener = {
             if (performanceRecorder.isRecording.get()) {
-                val savedFile = performanceRecorder.stopRecording()
                 isRecordingActive = false
-                if (savedFile != null) {
-                    coroutineScope.launch {
+                coroutineScope.launch {
+                    val savedFile = withContext(Dispatchers.IO) {
+                        performanceRecorder.stopRecording()
+                    }
+                    if (savedFile != null) {
                         snackbarHostState.showSnackbar("💾 Performance saved: ${savedFile.name}")
                     }
                 }
@@ -1863,6 +2066,47 @@ fun KaraokeScreen(
     // Phase 18: Wireless Smartphone Web Remote HTTP Server & QR Code State
     var showQrRemoteDialog by remember { mutableStateOf(false) }
     var cachedQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val isQrDialogShowingState by rememberUpdatedState(showQrRemoteDialog)
+
+    DisposableEffect(context, songLibraryManager, countdownManager) {
+        val appContext = context.applicationContext
+        val memoryCallbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                songLibraryManager.trimMemory(level)
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    countdownManager.clearCache()
+                    SongbookExporter.invalidateCache(appContext)
+                    if (!isQrDialogShowingState) {
+                        val oldBmp = cachedQrBitmap
+                        cachedQrBitmap = null
+                        if (oldBmp != null && !oldBmp.isRecycled) {
+                            oldBmp.recycle()
+                        }
+                    }
+                }
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() {
+                songLibraryManager.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+                countdownManager.clearCache()
+                SongbookExporter.invalidateCache(appContext)
+                if (!isQrDialogShowingState) {
+                    val oldBmp = cachedQrBitmap
+                    cachedQrBitmap = null
+                    if (oldBmp != null && !oldBmp.isRecycled) {
+                        oldBmp.recycle()
+                    }
+                }
+            }
+        }
+        appContext.registerComponentCallbacks(memoryCallbacks)
+        onDispose {
+            appContext.unregisterComponentCallbacks(memoryCallbacks)
+        }
+    }
     var isHttpServerEnabled by remember { mutableStateOf(true) }
     var adminPassword by remember {
         mutableStateOf(karaokePrefs.getString("admin_password", "BosSingAdmin") ?: "BosSingAdmin")
@@ -1926,58 +2170,58 @@ fun KaraokeScreen(
                     highlightColorHex = lyricSettingsManager.settings.value.highlightColorHex,
                     outlineThickness = lyricSettingsManager.settings.value.outlineThickness,
                     fontDisplayName = lyricSettingsManager.settings.value.fontDisplayName,
-                    isAppForeground = isAppInForeground
+                    isAppForeground = isAppForegroundAtomic.get()
                 )
             },
             searchSongs = { query ->
                 songLibraryManager.searchSongs(query)
             },
             onReserveSong = { num, isFirst, singerName ->
-                if (!isAppInForeground) return@KaraokeHttpServer false
+                if (!isAppForegroundAtomic.get()) return@KaraokeHttpServer false
                 val found = songLibraryManager.findSongByNumber(num)
                 if (found != null) {
-                    val song = if (!singerName.isNullOrBlank()) {
-                        found.copy(reservedBy = singerName.trim())
+                    val cleanSinger = singerName?.trim()?.ifBlank { null }
+                    val song = if (cleanSinger != null) {
+                        found.copy(reservedBy = cleanSinger)
                     } else {
                         found
-                    }
-                    if (!singerName.isNullOrBlank()) {
-                        val cleanSinger = singerName.trim()
-                        val existingIdx = checkedInSingers.indexOfFirst { normalizeSinger(it) == normalizeSinger(cleanSinger) }
-                        if (existingIdx < 0) {
-                            checkedInSingers.add(0, cleanSinger)
-                            karaokePrefs.edit().putStringSet("registered_singers", checkedInSingers.toSet()).apply()
-                        }
                     }
                     if (isFirst) {
                         songLibraryManager.addToQueueFirst(song)
                     } else {
                         songLibraryManager.addToQueue(song)
                     }
-                    dialBuffer = ""
-                    dialSongPreview = null
-                    val singerTag = if (!singerName.isNullOrBlank()) " (${singerName.trim()} 🎤)" else ""
-                    val sNum = if (song.songNumber != null) "#${song.songNumber.toString().padStart(6, '0')} " else ""
-                    val bannerText = if (!singerName.isNullOrBlank()) {
-                        "📱 🎤 ${singerName.trim()} reserved: $sNum${song.title}"
-                    } else {
-                        "📱 Reserved: $sNum${song.title}"
-                    }
-                    partyReservationBanner = bannerText
-                    reservationBannerJob?.cancel()
-                    reservationBannerJob = coroutineScope.launch {
-                        delay(4500L)
-                        partyReservationBanner = null
-                    }
-                    coroutineScope.launch {
+                    coroutineScope.launch(Dispatchers.Main) {
+                        if (cleanSinger != null) {
+                            val existingIdx = checkedInSingers.indexOfFirst { normalizeSinger(it) == normalizeSinger(cleanSinger) }
+                            if (existingIdx < 0) {
+                                checkedInSingers.add(0, cleanSinger)
+                                karaokePrefs.edit().putStringSet("registered_singers", checkedInSingers.toSet()).apply()
+                            }
+                        }
+                        dialBuffer = ""
+                        dialSongPreview = null
+                        val singerTag = if (cleanSinger != null) " ($cleanSinger 🎤)" else ""
+                        val sNum = if (song.songNumber != null) "#${song.songNumber.toString().padStart(6, '0')} " else ""
+                        val bannerText = if (cleanSinger != null) {
+                            "📱 🎤 $cleanSinger reserved: $sNum${song.title}"
+                        } else {
+                            "📱 Reserved: $sNum${song.title}"
+                        }
+                        partyReservationBanner = bannerText
+                        reservationBannerJob?.cancel()
+                        reservationBannerJob = coroutineScope.launch {
+                            delay(4500L)
+                            partyReservationBanner = null
+                        }
                         snackbarHostState.showSnackbar("📱 Phone Remote Reserved: ${song.title}$singerTag")
                     }
                     true
                 } else false
             },
             onControlAction = { action ->
-                if (!isAppInForeground) return@KaraokeHttpServer
-                coroutineScope.launch {
+                if (!isAppForegroundAtomic.get()) return@KaraokeHttpServer
+                coroutineScope.launch(Dispatchers.Main) {
                     when {
                         action.startsWith("digit_") -> {
                             val digitChar = action.removePrefix("digit_").firstOrNull()
@@ -2043,12 +2287,10 @@ fun KaraokeScreen(
                             val singerToRemove = action.removePrefix("remove_singer:").trim()
                             val norm = normalizeSinger(singerToRemove)
                             if (norm.isNotBlank()) {
-                                coroutineScope.launch(Dispatchers.Main) {
-                                    checkedInSingers.removeAll { normalizeSinger(it) == norm }
-                                    karaokePrefs.edit().putStringSet("registered_singers", checkedInSingers.toSet()).apply()
-                                    if (normalizeSinger(currentPlayingSingerName ?: "") == norm) {
-                                        currentPlayingSingerName = null
-                                    }
+                                checkedInSingers.removeAll { normalizeSinger(it) == norm }
+                                karaokePrefs.edit().putStringSet("registered_singers", checkedInSingers.toSet()).apply()
+                                if (normalizeSinger(currentPlayingSingerName ?: "") == norm) {
+                                    currentPlayingSingerName = null
                                 }
                                 snackbarHostState.showSnackbar("Removed player: $singerToRemove")
                             }
@@ -2058,7 +2300,7 @@ fun KaraokeScreen(
                             snackbarHostState.showSnackbar("Cleared reserved queue")
                         }
                         action == "play_pause" -> {
-                            if (selectedMidi == null && !playbackState.isPlaying) {
+                            if (selectedMidi == null && !midiPlayer.state.value.isPlaying) {
                                 val next = songLibraryManager.popNextQueuedSong()
                                 if (next != null) {
                                     playSongItem(next)
@@ -2070,7 +2312,7 @@ fun KaraokeScreen(
                         action == "stop" -> handleStopAction()
                         action == "next" -> handleNextAction()
                         action == "prev" -> {
-                            if (playbackState.isPlaying) {
+                            if (midiPlayer.state.value.isPlaying) {
                                 midiPlayer.seekTo(0f)
                             } else {
                                 handleStopAction()
@@ -2225,14 +2467,14 @@ fun KaraokeScreen(
                             if (level != null) onBgvDimmerLevelChange(level)
                         }
                         action == "vol_up" -> {
-                            val newVol = (playbackState.volume + 0.05f).coerceIn(0f, 1f)
+                            val newVol = (midiPlayer.state.value.volume + 0.05f).coerceIn(0f, 1f)
                             midiPlayer.setVolume(newVol)
                             coroutineScope.launch {
                                 snackbarHostState.showSnackbar("Master Volume: ${(newVol * 100).toInt()}%")
                             }
                         }
                         action == "vol_down" -> {
-                            val newVol = (playbackState.volume - 0.05f).coerceIn(0f, 1f)
+                            val newVol = (midiPlayer.state.value.volume - 0.05f).coerceIn(0f, 1f)
                             midiPlayer.setVolume(newVol)
                             coroutineScope.launch {
                                 snackbarHostState.showSnackbar("Master Volume: ${(newVol * 100).toInt()}%")
@@ -2245,7 +2487,7 @@ fun KaraokeScreen(
                         action == "vol_mute" -> {
                             midiPlayer.toggleMute()
                             coroutineScope.launch {
-                                val state = if (playbackState.isMuted) "Unmuted" else "Muted"
+                                val state = if (midiPlayer.state.value.isMuted) "Unmuted" else "Muted"
                                 snackbarHostState.showSnackbar("Master Volume: $state")
                             }
                         }
@@ -2300,7 +2542,7 @@ fun KaraokeScreen(
             getCategorySongs = { category, query, page, limit ->
                 songLibraryManager.getCategorySongs(category, query, page, limit)
             },
-            getAdminPassword = { adminPassword },
+            getAdminPassword = { adminPassword.ifBlank { "BosSingAdmin" } },
             onResetLeaderboard = {
                 leaderboardManager.clearLeaderboard()
                 coroutineScope.launch {
@@ -2460,12 +2702,14 @@ fun KaraokeScreen(
 
     LaunchedEffect(isHttpServerEnabled) {
         if (isHttpServerEnabled) {
-            httpServer.start()
-            val currentUrl = httpServer.serverUrl
+            val currentUrl = withContext(Dispatchers.IO) {
+                httpServer.start()
+                httpServer.serverUrl
+            }
             if (currentUrl.isNotEmpty()) {
-                withContext(Dispatchers.Default) {
+                val bmp = withContext(Dispatchers.Default) {
                     val qrContent = if (currentUrl.contains("?")) "$currentUrl&qr=1" else if (currentUrl.endsWith("/")) "${currentUrl}?qr=1" else "$currentUrl/?qr=1"
-                    val bmp = try {
+                    try {
                         com.example.midikaraokeplayer.util.QrCodeHelper.generateQrBitmap(
                             content = qrContent,
                             width = 512,
@@ -2476,13 +2720,13 @@ fun KaraokeScreen(
                     } catch (_: Exception) {
                         null
                     }
-                    withContext(Dispatchers.Main) {
-                        cachedQrBitmap = bmp
-                    }
                 }
+                cachedQrBitmap = bmp
             }
         } else {
-            httpServer.stop()
+            withContext(Dispatchers.IO) {
+                httpServer.stop()
+            }
         }
     }
 
@@ -2496,38 +2740,40 @@ fun KaraokeScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "song"
-            val lower = fileName.lowercase()
-            if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".webm") || lower.endsWith(".mkv")) {
-                val result = VideoFileHelper.parseVideoDetails(context, uri)
-                result.onSuccess { info ->
-                    songLibraryManager.addSong(
-                        uri = uri,
-                        fileName = info.fileName,
-                        fileSizeFormatted = info.fileSizeFormatted,
-                        mediaType = SongMediaType.MP4
-                    )
-                    coroutineScope.launch {
-                        snackbarHostState.showSnackbar("Added to Songbook: ${info.fileName}")
+            coroutineScope.launch(Dispatchers.IO) {
+                val fileName = uri.lastPathSegment?.substringAfterLast('/') ?: "song"
+                val lower = fileName.lowercase()
+                if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".webm") || lower.endsWith(".mkv")) {
+                    val result = VideoFileHelper.parseVideoDetails(context, uri)
+                    withContext(Dispatchers.Main) {
+                        result.onSuccess { info ->
+                            songLibraryManager.addSong(
+                                uri = uri,
+                                fileName = info.fileName,
+                                fileSizeFormatted = info.fileSizeFormatted,
+                                mediaType = SongMediaType.MP4
+                            )
+                            snackbarHostState.showSnackbar("Added to Songbook: ${info.fileName}")
+                        }.onFailure { err ->
+                            userErrorMessage = err.localizedMessage ?: "Failed to add video file."
+                        }
                     }
-                }.onFailure { err ->
-                    userErrorMessage = err.localizedMessage ?: "Failed to add video file."
-                }
-            } else {
-                val result = MidiFileHelper.parseMidiHeader(context, uri)
-                result.onSuccess { metadata ->
-                    songLibraryManager.addSong(
-                        uri = uri,
-                        fileName = metadata.fileName,
-                        fileSizeFormatted = metadata.fileSizeFormatted,
-                        mediaType = SongMediaType.MIDI,
-                        customTitle = metadata.title
-                    )
-                    coroutineScope.launch {
-                        snackbarHostState.showSnackbar("Added to Songbook: ${metadata.fileName}")
+                } else {
+                    val result = MidiFileHelper.parseMidiHeader(context, uri)
+                    withContext(Dispatchers.Main) {
+                        result.onSuccess { metadata ->
+                            songLibraryManager.addSong(
+                                uri = uri,
+                                fileName = metadata.fileName,
+                                fileSizeFormatted = metadata.fileSizeFormatted,
+                                mediaType = SongMediaType.MIDI,
+                                customTitle = metadata.title
+                            )
+                            snackbarHostState.showSnackbar("Added to Songbook: ${metadata.fileName}")
+                        }.onFailure { err ->
+                            userErrorMessage = err.localizedMessage ?: "Failed to add MIDI file."
+                        }
                     }
-                }.onFailure { err ->
-                    userErrorMessage = err.localizedMessage ?: "Failed to add MIDI file."
                 }
             }
         }
@@ -2551,7 +2797,8 @@ fun KaraokeScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            songLoadGeneration.incrementAndGet()
+            val loadGen = songLoadGeneration.incrementAndGet()
+            playbackModGeneration.incrementAndGet()
             // Ensure MP4 karaoke video stops, and auto-rotate BGV if in Auto mode (Option A)
             if (bgvManager.isAutoMode) {
                 val autoBgv = bgvManager.pickBgvForNewSong()
@@ -2567,57 +2814,68 @@ fun KaraokeScreen(
             }
             bgvButtonText = bgvManager.getBgvButtonLabel()
 
-            val parseResult = MidiFileHelper.parseMidiHeader(context, uri)
-            parseResult.onSuccess { metadata ->
-                selectedMidi = metadata
-                currentPlayingArtist = ""
-                currentLyricIndex = 0
-                currentKey = 0
-                currentTempo = 0
-                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                currentRawMidiBytes = rawBytes
-                melodyNotes = if (rawBytes != null) MidiMelodyExtractor.extractMelodyNotes(rawBytes) else emptyList()
-                currentSongScore = 0
-                pitchMatchedFrames = 0
-                totalVoicedFrames = 0
-                battleS1VoicedFrames = 0
-                battleS1MatchedFrames = 0
-                battleS2VoicedFrames = 0
-                battleS2MatchedFrames = 0
+            coroutineScope.launch(Dispatchers.IO) {
+                val parseResult = MidiFileHelper.parseMidiHeader(context, uri)
+                parseResult.onSuccess { metadata ->
+                    val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val extractedMelody = if (rawBytes != null) MidiMelodyExtractor.extractMelodyNotes(rawBytes) else emptyList()
+                    val normGain = if (rawBytes != null) MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes) else 1.0f
+                    val lyrics = lyricsManager.onMidiLoaded(uri)
+                    val playUri = prepareMidiPlayUri(rawBytes, uri)
 
-                val lyrics = lyricsManager.onMidiLoaded(uri)
-
-                // Automatically add to Song Library catalog
-                songLibraryManager.addSong(
-                    uri = uri,
-                    fileName = metadata.fileName,
-                    fileSizeFormatted = metadata.fileSizeFormatted,
-                    mediaType = SongMediaType.MIDI,
-                    customTitle = metadata.title
-                )
-
-                val playUri = prepareMidiPlayUri(rawBytes, uri)
-                midiPlayer.songNormalizationGain = if (rawBytes != null) MidiMelodyExtractor.calculateMidiVolumeNormalizationGain(rawBytes) else 1.0f
-                midiPlayer.setKeyTranspose(0)
-                midiPlayer.setPlaybackSpeed(1.0f)
-                midiPlayer.setMelodyGuideMode(melodyGuideMode, customMelodyVolume)
-                val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
-                loadResult.onSuccess {
-                    coroutineScope.launch {
-                        val lyricStatus = if (lyrics.hasLyrics) {
-                            "${lyrics.lines.size} embedded lyrics"
-                        } else {
-                            "No embedded lyrics (Tap LRC to load)"
+                    withContext(Dispatchers.Main) {
+                        if (songLoadGeneration.get() != loadGen || !isAppForegroundAtomic.get()) {
+                            return@withContext
                         }
-                        snackbarHostState.showSnackbar(
-                            message = "Playing: ${metadata.fileName} [$lyricStatus]"
+                        selectedMidi = metadata
+                        currentPlayingArtist = ""
+                        currentLyricIndex = 0
+                        currentKey = 0
+                        currentTempo = 0
+                        currentRawMidiBytes = rawBytes
+                        melodyNotes = extractedMelody
+                        currentSongScore = 0
+                        pitchMatchedFrames = 0
+                        totalVoicedFrames = 0
+                        battleS1VoicedFrames = 0
+                        battleS1MatchedFrames = 0
+                        battleS2VoicedFrames = 0
+                        battleS2MatchedFrames = 0
+
+                        // Automatically add to Song Library catalog
+                        songLibraryManager.addSong(
+                            uri = uri,
+                            fileName = metadata.fileName,
+                            fileSizeFormatted = metadata.fileSizeFormatted,
+                            mediaType = SongMediaType.MIDI,
+                            customTitle = metadata.title
                         )
+
+                        midiPlayer.songNormalizationGain = normGain
+                        midiPlayer.setKeyTranspose(0)
+                        midiPlayer.setPlaybackSpeed(1.0f)
+                        midiPlayer.setMelodyGuideMode(melodyGuideMode, customMelodyVolume)
+                        val loadResult = midiPlayer.loadMidi(playUri, autoPlay = true)
+                        loadResult.onSuccess {
+                            val lyricStatus = if (lyrics.hasLyrics) {
+                                "${lyrics.lines.size} embedded lyrics"
+                            } else {
+                                "No embedded lyrics (Tap LRC to load)"
+                            }
+                            snackbarHostState.showSnackbar(
+                                message = "Playing: ${metadata.fileName} [$lyricStatus]"
+                            )
+                        }.onFailure { error ->
+                            userErrorMessage = error.localizedMessage ?: "Failed to play MIDI file."
+                        }
                     }
                 }.onFailure { error ->
-                    userErrorMessage = error.localizedMessage ?: "Failed to play MIDI file."
+                    withContext(Dispatchers.Main) {
+                        if (songLoadGeneration.get() == loadGen) {
+                            userErrorMessage = error.localizedMessage ?: "Failed to validate selected MIDI file."
+                        }
+                    }
                 }
-            }.onFailure { error ->
-                userErrorMessage = error.localizedMessage ?: "Failed to validate selected MIDI file."
             }
         }
     }
@@ -2684,7 +2942,7 @@ fun KaraokeScreen(
         val nextSong = songLibraryManager.popNextQueuedSong()
         if (nextSong != null) {
             midiPlayer.triggerAudioPanic()
-            if (playbackState.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true) {
+            if (midiPlayer.state.value.isPlaying && songSelectedBgv?.isMp4KaraokeMode != true) {
                 midiPlayer.fadeOutAndStop(durationMs = 600L) {
                     playSongItem(nextSong)
                     coroutineScope.launch {
@@ -2700,7 +2958,7 @@ fun KaraokeScreen(
         } else if (lyricsData.hasLyrics) {
             val next = (activeLyricIndex + 1).coerceAtMost(lyricsData.lines.lastIndex)
             val targetMs = lyricsData.lines[next].timestampMs
-            val duration = playbackState.durationMs.coerceAtLeast(1L)
+            val duration = midiPlayer.state.value.durationMs.coerceAtLeast(1L)
             midiPlayer.seekTo((targetMs.toFloat() / duration).coerceIn(0f, 1f))
         } else {
             currentLyricIndex = (currentLyricIndex + 1) % displayLyricLines.size
@@ -2711,7 +2969,7 @@ fun KaraokeScreen(
         if (lyricsData.hasLyrics) {
             val prev = (activeLyricIndex - 1).coerceAtLeast(0)
             val targetMs = lyricsData.lines[prev].timestampMs
-            val duration = playbackState.durationMs.coerceAtLeast(1L)
+            val duration = midiPlayer.state.value.durationMs.coerceAtLeast(1L)
             midiPlayer.seekTo((targetMs.toFloat() / duration).coerceIn(0f, 1f))
         } else {
             currentLyricIndex = (currentLyricIndex - 1 + displayLyricLines.size) % displayLyricLines.size
@@ -2719,8 +2977,9 @@ fun KaraokeScreen(
     }
 
     val onSeekToLineAction: (LyricLine) -> Unit = { line ->
-        if (playbackState.durationMs > 0) {
-            val fraction = (line.timestampMs.toFloat() / playbackState.durationMs).coerceIn(0f, 1f)
+        val dur = midiPlayer.state.value.durationMs
+        if (dur > 0) {
+            val fraction = (line.timestampMs.toFloat() / dur).coerceIn(0f, 1f)
             midiPlayer.seekTo(fraction)
         }
     }
@@ -2819,7 +3078,7 @@ fun KaraokeScreen(
                         android.view.KeyEvent.KEYCODE_SPACE -> {
                             if (dialBuffer.isNotEmpty()) {
                                 commitDialAction(true)
-                            } else if (selectedMidi == null && !playbackState.isPlaying) {
+                            } else if (selectedMidi == null && !midiPlayer.state.value.isPlaying) {
                                 val next = songLibraryManager.popNextQueuedSong()
                                 if (next != null) {
                                     playSongItem(next)
@@ -2839,13 +3098,13 @@ fun KaraokeScreen(
                             if (dialBuffer.isNotEmpty()) {
                                 commitDialAction(true)
                                 true
-                            } else if (selectedMidi != null && !playbackState.isPlaying) {
+                            } else if (selectedMidi != null && !midiPlayer.state.value.isPlaying) {
                                 midiPlayer.togglePlayPause()
                                 true
                             } else false
                         }
                         android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                            if (playbackState.isPlaying) {
+                            if (midiPlayer.state.value.isPlaying) {
                                 midiPlayer.togglePlayPause()
                                 true
                             } else false
@@ -2891,7 +3150,7 @@ fun KaraokeScreen(
                     }
                 } else false
             },
-        color = KaraokeDarkBackground
+        color = MidnightNavyBackground
     ) {
         var isScanningUsb by remember { mutableStateOf(false) }
         var isExportingSongbook by remember { mutableStateOf(false) }
@@ -2939,6 +3198,193 @@ fun KaraokeScreen(
             }
         }
 
+        val stageShared = KaraokeStageSharedParams(
+            selectedMidi = selectedMidi,
+            playbackState = playbackState,
+            libraryQueue = libraryQueue,
+            dialBuffer = dialBuffer,
+            dialSongPreview = dialSongPreview,
+            isPitchGuideEnabled = isPitchGuideEnabled,
+            transposedMelodyNotes = transposedMelodyNotes,
+            currentKey = currentKey,
+            currentTempo = currentTempo,
+            battleVotes1 = battleVotes1,
+            battleVotes2 = battleVotes2,
+            currentSongScore = currentSongScore,
+            liveBattleScore1 = liveBattleScore1,
+            liveBattleScore2 = liveBattleScore2,
+            pitchFlow = micEngine.pitchFlow,
+            micLevelFlow = micEngine.micLevelFlow,
+            micRmsFlow = micEngine.micRmsFlow,
+            isMicRunningProvider = { micEngine.isRunning.get() },
+            battleS1VoicedFrames = battleS1VoicedFrames,
+            battleS1MatchedFrames = battleS1MatchedFrames,
+            battleS2VoicedFrames = battleS2VoicedFrames,
+            battleS2MatchedFrames = battleS2MatchedFrames,
+            isMelodyGuideOn = isMelodyGuideOn,
+            melodyGuideMode = melodyGuideMode,
+            customMelodyVolume = customMelodyVolume,
+            scoringDifficulty = scoringDifficulty,
+            playbackVolume = playbackState.volume,
+            onEchoLevelChange = onEchoLevelChange,
+            onMicVolumeChange = onMicVolumeChange,
+            onToggleMic = onToggleMic,
+            isMicEnabled = isMicEnabled,
+            micVolume = micVolume,
+            echoLevel = echoLevel,
+            isVocalDuckingEnabled = isVocalDuckingEnabled,
+            onToggleVocalDucking = { newDuck ->
+                isVocalDuckingEnabled = newDuck
+                midiPlayer.isVocalDuckingEnabled = newDuck
+                karaokePrefs.edit().putBoolean("is_vocal_ducking_enabled", newDuck).apply()
+            },
+            allSongs = songLibraryManager.getAllSongs(),
+            onSearchSongs = { q -> songLibraryManager.searchSongs(q, 50) },
+            soundFontManager = soundFontManager,
+            synthEngineType = synthEngineType,
+            onSynthEngineChange = onSynthEngineChange,
+            bassMidiGain = bassMidiGain,
+            onBassMidiGainChange = onBassMidiGainChange,
+            rustTelemetry = rustTelemetry,
+            onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+            onRustBufferProfileChange = onRustBufferProfileChange,
+            onRustSampleRateChange = onRustSampleRateChange,
+            onRustAudioPanic = onRustAudioPanic,
+            lyricSettingsManager = lyricSettingsManager,
+            serverUrl = httpServer.serverUrl,
+            isScanningUsb = isScanningUsb,
+            isExportingSongbook = isExportingSongbook,
+            usbScanStatusText = usbScanStatusText,
+            onScanUsbStorage = handleScanUsbStorage,
+            onExportSongbook = handleExportSongbook,
+            onLyricSettingsChange = { newSet ->
+                lyricSettingsManager.updateHighlightColor(newSet.highlightColorHex)
+                lyricSettingsManager.updateOutlineThickness(newSet.outlineThickness)
+            },
+            onCycleBgv = onCycleBgv,
+            onDigitPress = handleDigitInput,
+            onRecordPress = handleRecordToggle,
+            isRecording = isRecordingActive,
+            bgvButtonText = bgvButtonText,
+            onStop = handleStopAction,
+            lyrics = displayLyricLines,
+            activeLyricIndex = activeLyricIndex,
+            onSeekToLine = onSeekToLineAction,
+            onNextLyric = onNextLyricAction,
+            onPreviousLyric = onPreviousLyricAction,
+            lyricSettings = lyricSettings,
+            lyricFontFamily = lyricFontFamily,
+            isSongIntroSplashVisible = isSongIntroSplashVisible,
+            lyricsVisibilityAlpha = lyricsVisibilityAlpha,
+            songArtist = currentSongArtist,
+            currentSingerName = currentPlayingSingerName,
+            is10FootStageModeEnabled = is10FootStageModeEnabled,
+            concertFontScale = concertFontScale,
+            bgvDimmerLevel = bgvDimmerLevel,
+            onBgvDimmerLevelChange = onBgvDimmerLevelChange,
+            instrumentalCountdownState = instrumentalCountdownState,
+            countdownManager = countdownManager,
+            activeDare = currentActivePartyDare,
+            isLyricScrimEnabled = isLyricScrimEnabled,
+            songLibraryManager = songLibraryManager,
+            midiPlayer = midiPlayer,
+            playSongItem = playSongItem,
+            applyPlaybackModifications = applyPlaybackModifications,
+            applyKeyOrTempoChange = applyKeyOrTempoChange,
+            commitDialAction = commitDialAction,
+            onOpenSettings = { showSettingsDialog = true },
+            onOpenRsvList = {
+                songLibraryInitialTab = SongLibraryTab.QUEUE
+                showSongLibraryDialog = true
+            },
+            onOpenAllSongs = {
+                songLibraryInitialTab = SongLibraryTab.ALL
+                showSongLibraryDialog = true
+            },
+            onOpenQr = { showQrRemoteDialog = true },
+            onAdminPasswordClick = { showChangePassDialog = true },
+            onOpenLeaderboard = { showLeaderboardDialog = true },
+            onOpenRoulette = {
+                rouletteSpinTrigger = 0L
+                showRouletteDialog = true
+            },
+            onTogglePitchGuide = { enabled ->
+                isPitchGuideEnabled = enabled
+                karaokePrefs.edit().putBoolean("is_pitch_guide_enabled", enabled).apply()
+            },
+            onCustomMelodyVolumeChangeLandscape = { newVol ->
+                customMelodyVolume = newVol
+                if (melodyGuideMode == MelodyGuideMode.SOFT || melodyGuideMode == MelodyGuideMode.AUTO) {
+                    applyPlaybackModifications(currentKey, currentTempo, melodyGuideMode, newVol)
+                }
+            },
+            onScoringDifficultyChangeLandscape = { newDiff ->
+                scoringDifficulty = newDiff
+                scoreSoundManager.difficulty = newDiff
+            },
+            onScoringDifficultyChangePortrait = { newDiff ->
+                scoringDifficulty = newDiff
+                karaokePrefs.edit().putString("scoring_difficulty", newDiff.name).apply()
+            },
+            onCancelDial = {
+                if (dialBuffer.isNotEmpty()) {
+                    dialBuffer = dialBuffer.dropLast(1)
+                    val num = dialBuffer.toIntOrNull()
+                    dialSongPreview = if (num != null) songLibraryManager.findSongByNumber(num) else null
+                }
+            },
+            onPlayPauseToggle = { showSnackbarWhenEmpty ->
+                if (dialBuffer.isNotEmpty()) {
+                    commitDialAction(true)
+                } else if (selectedMidi == null && !midiPlayer.state.value.isPlaying) {
+                    val next = songLibraryManager.popNextQueuedSong()
+                    if (next != null) {
+                        playSongItem(next)
+                    } else {
+                        songLibraryInitialTab = SongLibraryTab.ALL
+                        showSongLibraryDialog = true
+                        if (showSnackbarWhenEmpty) {
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar("Select a song to play or dial a number")
+                            }
+                        }
+                    }
+                } else {
+                    midiPlayer.togglePlayPause()
+                }
+            },
+            onToggle10FootStageMode = { showSnackbar ->
+                val newMode = !is10FootStageModeEnabled
+                is10FootStageModeEnabled = newMode
+                karaokePrefs.edit().putBoolean("is_10ft_stage_mode_enabled", newMode).apply()
+                if (showSnackbar) {
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar(
+                            if (newMode) "10-Foot Stage: ON (Auto-hides HUD for 100% full screen)"
+                            else "10-Foot Stage: OFF (Controls pinned)"
+                        )
+                    }
+                }
+            },
+            onConcertFontScaleChange = { newScale ->
+                concertFontScale = newScale
+                karaokePrefs.edit().putFloat("concert_font_scale", newScale).apply()
+            },
+            onPlayFirstReservedPortrait = {
+                val next = songLibraryManager.popNextQueuedSong()
+                if (next != null) {
+                    playSongItem(next)
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("Playing 1st Reserved: ${next.title}")
+                    }
+                } else {
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("Reserved queue is empty!")
+                    }
+                }
+            }
+        )
+
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isLandscape = maxWidth > maxHeight
 
@@ -2949,7 +3395,6 @@ fun KaraokeScreen(
             } else {
                 defaultIdleBgv ?: bgvManager.getDefaultIdleBgv() ?: songSelectedBgv
             }
-
             // Full-screen background video surface in TV / Landscape mode (fits entire phone / TV without distortion)
             if (isLandscape) {
                 BackgroundVideoSurface(
@@ -2965,443 +3410,24 @@ fun KaraokeScreen(
             // Foreground UI layer containing lyrics and playback controls
             Box(modifier = Modifier.fillMaxSize()) {
                 if (isLandscape) {
-                    KaraokeLandscapeLayout(
-                        midiMetadata = selectedMidi,
-                        playbackState = playbackState,
-                        onSettingsClick = { showSettingsDialog = true },
+                    KaraokeLandscapeStageHost(
+                        stage = stageShared,
                         headerFocusRequester = headerSettingsFocusRequester,
-                        queueCount = libraryQueue.size,
-                        nextQueuedSong = libraryQueue.firstOrNull(),
-                        dialBuffer = dialBuffer,
-                        dialSongPreview = dialSongPreview,
-                        onOpenRsvList = {
-                            songLibraryInitialTab = SongLibraryTab.QUEUE
-                            showSongLibraryDialog = true
-                        },
-                        isPitchGuideEnabled = isPitchGuideEnabled,
-                        onTogglePitchGuide = { enabled ->
-                            isPitchGuideEnabled = enabled
-                            karaokePrefs.edit().putBoolean("is_pitch_guide_enabled", enabled).apply()
-                        },
-                        melodyNotes = transposedMelodyNotes,
-                        singerPitch = singerPitch,
-                        onQrClick = { showQrRemoteDialog = true },
-                        currentKey = currentKey,
-                        currentTempo = currentTempo,
-                        battleVotes1 = battleVotes1,
-                        battleVotes2 = battleVotes2,
-                        currentSongScore = currentSongScore,
-                        battleScore1 = liveBattleScore1,
-                        battleScore2 = liveBattleScore2,
-                        micPeakLevel = micPeakLevel,
-                        micRmsLevel = micRmsLevel,
-                        micStatus = if (micEngine.isRunning.get()) (if (micPeakLevel > 0.0005f) "ACTIVE" else "NO INPUT") else "OFF",
-                        battleS1VoicedFrames = battleS1VoicedFrames,
-                        battleS1MatchedFrames = battleS1MatchedFrames,
-                        battleS2VoicedFrames = battleS2VoicedFrames,
-                        battleS2MatchedFrames = battleS2MatchedFrames,
-                        isMelodyGuideOn = isMelodyGuideOn,
-                        melodyGuideMode = melodyGuideMode,
-                        customMelodyVolume = customMelodyVolume,
-                        onCustomMelodyVolumeChange = { newVol ->
-                            customMelodyVolume = newVol
-                            if (melodyGuideMode == MelodyGuideMode.SOFT || melodyGuideMode == MelodyGuideMode.AUTO) {
-                                applyPlaybackModifications(currentKey, currentTempo, melodyGuideMode, newVol)
-                            }
-                        },
-                        onMelodyGuideModeChange = { newMode ->
-                            applyPlaybackModifications(currentKey, currentTempo, newMode, customMelodyVolume)
-                        },
-                        scoringDifficulty = scoringDifficulty,
-                        onScoringDifficultyChange = { newDiff ->
-                            scoringDifficulty = newDiff
-                            scoreSoundManager.difficulty = newDiff
-                        },
-                        accompanimentVolume = playbackState.volume,
-                        onAccompanimentVolumeChange = { newVol ->
-                            midiPlayer.setVolume(newVol)
-                        },
-                        onEchoLevelChange = onEchoLevelChange,
-                        onMicVolumeChange = onMicVolumeChange,
-                        onToggleMic = onToggleMic,
-                        isMicEnabled = isMicEnabled,
-                        micVolume = micVolume,
-                        echoLevel = echoLevel,
                         midiReverbLevel = midiReverbLevel,
                         onMidiReverbLevelChange = { newRev ->
                             midiReverbLevel = newRev
                             midiPlayer.midiReverbLevel = newRev
                             karaokePrefs.edit().putFloat("midi_reverb_level", newRev).apply()
-                        },
-                        isVocalDuckingEnabled = isVocalDuckingEnabled,
-                        onToggleVocalDucking = { newDuck ->
-                            isVocalDuckingEnabled = newDuck
-                            karaokePrefs.edit().putBoolean("is_vocal_ducking_enabled", newDuck).apply()
-                        },
-                        reservedQueue = libraryQueue,
-                        allSongs = songLibraryManager.getAllSongs(),
-                        onSearchSongs = { q -> songLibraryManager.searchSongs(q, 50) },
-                        soundFontManager = soundFontManager,
-                        synthEngineType = synthEngineType,
-                        onSynthEngineChange = onSynthEngineChange,
-                        bassMidiGain = bassMidiGain,
-                        onBassMidiGainChange = onBassMidiGainChange,
-                        rustTelemetry = rustTelemetry,
-                        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
-                        onRustBufferProfileChange = onRustBufferProfileChange,
-                        onRustSampleRateChange = onRustSampleRateChange,
-                        onRustAudioPanic = onRustAudioPanic,
-                        lyricSettingsManager = lyricSettingsManager,
-                        serverUrl = httpServer.serverUrl,
-                        onAdminPasswordClick = { showChangePassDialog = true },
-                        isScanningUsb = isScanningUsb,
-                        isExportingSongbook = isExportingSongbook,
-                        usbScanStatusText = usbScanStatusText,
-                        onScanUsbStorage = handleScanUsbStorage,
-                        onExportSongbook = handleExportSongbook,
-                        onLyricSettingsChange = { newSet ->
-                            lyricSettingsManager.updateHighlightColor(newSet.highlightColorHex)
-                            lyricSettingsManager.updateOutlineThickness(newSet.outlineThickness)
-                        },
-                        onPlayQueueSong = { song ->
-                            songLibraryManager.removeFromQueueById(song.id)
-                            playSongItem(song)
-                        },
-                        onRemoveQueueIndex = { idx ->
-                            songLibraryManager.removeFromQueue(idx)
-                        },
-                        onClearQueue = {
-                            songLibraryManager.clearQueue()
-                        },
-                        onCycleBgv = onCycleBgv,
-                        onDigitPress = handleDigitInput,
-                        onPlayEnterPress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(true)
-                            } else {
-                                if (selectedMidi == null) {
-                                    val next = songLibraryManager.popNextQueuedSong()
-                                    if (next != null) {
-                                        playSongItem(next)
-                                    } else {
-                                        songLibraryInitialTab = SongLibraryTab.ALL
-                                        showSongLibraryDialog = true
-                                    }
-                                } else {
-                                    midiPlayer.togglePlayPause()
-                                }
-                            }
-                        },
-                        onRecordPress = handleRecordToggle,
-                        isRecording = isRecordingActive,
-                        onCheerPress = handleRecordToggle,
-                        onReservePress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(false)
-                            } else {
-                                songLibraryInitialTab = SongLibraryTab.QUEUE
-                                showSongLibraryDialog = true
-                            }
-                        },
-                        onCancelPress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                dialBuffer = dialBuffer.dropLast(1)
-                                val num = dialBuffer.toIntOrNull()
-                                dialSongPreview = if (num != null) songLibraryManager.findSongByNumber(num) else null
-                            }
-                        },
-                        onPlayFirstReserved = {
-                            val next = songLibraryManager.popNextQueuedSong()
-                            if (next != null) {
-                                playSongItem(next)
-                            }
-                        },
-                        onBgvPress = onCycleBgv,
-                        bgvButtonText = bgvButtonText,
-                        onSearchPress = {
-                            songLibraryInitialTab = SongLibraryTab.ALL
-                            showSongLibraryDialog = true
-                        },
-                        onKeyChange = { delta ->
-                            val newKey = (currentKey + delta).coerceIn(-6, 6)
-                            applyKeyOrTempoChange(newKey, currentTempo)
-                        },
-                        onTempoChange = { delta ->
-                            val newTempo = (currentTempo + delta).coerceIn(-5, 5)
-                            applyKeyOrTempoChange(currentKey, newTempo)
-                        },
-                        onMelodyToggle = {
-                            val nextMode = melodyGuideMode.next()
-                            applyPlaybackModifications(currentKey, currentTempo, nextMode, customMelodyVolume)
-                        },
-                        onPlayPauseToggle = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(true)
-                            } else if (selectedMidi == null && !playbackState.isPlaying) {
-                                val next = songLibraryManager.popNextQueuedSong()
-                                if (next != null) {
-                                    playSongItem(next)
-                                } else {
-                                    songLibraryInitialTab = SongLibraryTab.ALL
-                                    showSongLibraryDialog = true
-                                    coroutineScope.launch {
-                                        snackbarHostState.showSnackbar("Select a song to play or dial a number")
-                                    }
-                                }
-                            } else {
-                                midiPlayer.togglePlayPause()
-                            }
-                        },
-                        onStop = handleStopAction,
-                        lyrics = displayLyricLines,
-                        activeLyricIndex = activeLyricIndex,
-                        currentPositionMs = playbackState.currentPositionMs,
-                        onSeekToLine = onSeekToLineAction,
-                        onNextLyric = onNextLyricAction,
-                        onPreviousLyric = onPreviousLyricAction,
-                        lyricSettings = lyricSettings,
-                        lyricFontFamily = lyricFontFamily,
-                        isSongIntroSplashVisible = isSongIntroSplashVisible,
-                        lyricsVisibilityAlpha = lyricsVisibilityAlpha,
-                        songArtist = currentSongArtist,
-                        currentSingerName = currentPlayingSingerName,
-                        is10FootStageModeEnabled = is10FootStageModeEnabled,
-                        onToggle10FootStageMode = {
-                            val newMode = !is10FootStageModeEnabled
-                            is10FootStageModeEnabled = newMode
-                            karaokePrefs.edit().putBoolean("is_10ft_stage_mode_enabled", newMode).apply()
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (newMode) "10-Foot Stage: ON (Auto-hides HUD for 100% full screen)"
-                                    else "10-Foot Stage: OFF (Controls pinned)"
-                                )
-                            }
-                        },
-                        concertFontScale = concertFontScale,
-                        onConcertFontScaleChange = { newScale ->
-                            concertFontScale = newScale
-                            karaokePrefs.edit().putFloat("concert_font_scale", newScale).apply()
-                        },
-                        bgvDimmerLevel = bgvDimmerLevel,
-                        onBgvDimmerLevelChange = onBgvDimmerLevelChange,
-                        instrumentalCountdownState = instrumentalCountdownState,
-                        countdownManager = countdownManager,
-                        onLeaderboardClick = { showLeaderboardDialog = true },
-                        onRouletteClick = {
-                            rouletteSpinTrigger = 0L
-                            showRouletteDialog = true
-                        },
-                        activeDare = currentActivePartyDare,
-                        isLyricScrimEnabled = isLyricScrimEnabled
+                        }
                     )
                 } else {
-                    KaraokePortraitLayout(
-                        midiMetadata = selectedMidi,
-                        playbackState = playbackState,
-                        videoUri = activeVideoBackground?.uri,
-                        isVideoMuted = activeVideoBackground?.isMuted ?: true,
-                        bgvDimmerLevel = bgvDimmerLevel,
-                        onBgvDimmerLevelChange = onBgvDimmerLevelChange,
+                    KaraokePortraitStageHost(
+                        stage = stageShared,
+                        activeVideoBackground = activeVideoBackground,
                         isAnyDialogOpen = isAnyDialogOpen,
-                        allSongs = songLibraryManager.getAllSongs(),
-                        onSearchSongs = { q -> songLibraryManager.searchSongs(q, 50) },
-                        soundFontManager = soundFontManager,
-                        synthEngineType = synthEngineType,
-                        onSynthEngineChange = onSynthEngineChange,
-                        bassMidiGain = bassMidiGain,
-                        onBassMidiGainChange = onBassMidiGainChange,
-                        rustTelemetry = rustTelemetry,
-                        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
-                        onRustBufferProfileChange = onRustBufferProfileChange,
-                        onRustSampleRateChange = onRustSampleRateChange,
-                        onRustAudioPanic = onRustAudioPanic,
-                        lyricSettingsManager = lyricSettingsManager,
-                        serverUrl = httpServer.serverUrl,
-                        onAdminPasswordClick = { showChangePassDialog = true },
-                        isScanningUsb = isScanningUsb,
-                        isExportingSongbook = isExportingSongbook,
-                        usbScanStatusText = usbScanStatusText,
-                        onScanUsbStorage = handleScanUsbStorage,
-                        onExportSongbook = handleExportSongbook,
-                        onLyricSettingsChange = { newSet ->
-                            lyricSettingsManager.updateHighlightColor(newSet.highlightColorHex)
-                            lyricSettingsManager.updateOutlineThickness(newSet.outlineThickness)
-                        },
-                        onSettingsClick = { showSettingsDialog = true },
-                        queueCount = libraryQueue.size,
-                        nextQueuedSong = libraryQueue.firstOrNull(),
-                        dialBuffer = dialBuffer,
-                        dialSongPreview = dialSongPreview,
-                        currentKey = currentKey,
-                        currentTempo = currentTempo,
-                        battleVotes1 = battleVotes1,
-                        battleVotes2 = battleVotes2,
-                        currentSongScore = currentSongScore,
-                        battleScore1 = liveBattleScore1,
-                        battleScore2 = liveBattleScore2,
-                        micPeakLevel = micPeakLevel,
-                        micRmsLevel = micRmsLevel,
-                        micStatus = if (micEngine.isRunning.get()) (if (micPeakLevel > 0.0005f) "ACTIVE" else "NO INPUT") else "OFF",
-                        battleS1VoicedFrames = battleS1VoicedFrames,
-                        battleS1MatchedFrames = battleS1MatchedFrames,
-                        battleS2VoicedFrames = battleS2VoicedFrames,
-                        battleS2MatchedFrames = battleS2MatchedFrames,
-                        isMelodyGuideOn = isMelodyGuideOn,
-                        melodyGuideMode = melodyGuideMode,
-                        isPitchGuideEnabled = isPitchGuideEnabled,
-                        onTogglePitchGuide = {
-                            val newMode = !isPitchGuideEnabled
-                            isPitchGuideEnabled = newMode
-                            karaokePrefs.edit().putBoolean("is_pitch_guide_enabled", newMode).apply()
-                        },
-                        onEchoLevelChange = onEchoLevelChange,
-                        onMicVolumeChange = onMicVolumeChange,
-                        onToggleMic = onToggleMic,
-                        isMicEnabled = isMicEnabled,
-                        micVolume = micVolume,
-                        echoLevel = echoLevel,
-                        isVocalDuckingEnabled = isVocalDuckingEnabled,
-                        onToggleVocalDucking = { newDuck ->
-                            isVocalDuckingEnabled = newDuck
-                            karaokePrefs.edit().putBoolean("is_vocal_ducking_enabled", newDuck).apply()
-                        },
-                        customMelodyVolume = customMelodyVolume,
-                        onCustomMelodyVolumeChange = { newVol ->
-                            applyPlaybackModifications(currentKey, currentTempo, melodyGuideMode, newVol)
-                        },
-                        onMelodyGuideModeChange = { newMode ->
-                            applyPlaybackModifications(currentKey, currentTempo, newMode, customMelodyVolume)
-                        },
-                        scoringDifficulty = scoringDifficulty,
-                        onScoringDifficultyChange = { newDiff ->
-                            scoringDifficulty = newDiff
-                            karaokePrefs.edit().putString("scoring_difficulty", newDiff.name).apply()
-                        },
-                        accompanimentVolume = playbackState.volume,
-                        onAccompanimentVolumeChange = { newVol ->
-                            midiPlayer.setVolume(newVol)
-                        },
-                        is10FootStageModeEnabled = is10FootStageModeEnabled,
-                        onToggle10FootStageMode = {
-                            val newMode = !is10FootStageModeEnabled
-                            is10FootStageModeEnabled = newMode
-                            karaokePrefs.edit().putBoolean("is_10ft_stage_mode_enabled", newMode).apply()
-                        },
-                        concertFontScale = concertFontScale,
-                        onConcertFontScaleChange = { newScale ->
-                            concertFontScale = newScale
-                            karaokePrefs.edit().putFloat("concert_font_scale", newScale).apply()
-                        },
-                        onCycleBgv = onCycleBgv,
-                        onOpenLeaderboard = { showLeaderboardDialog = true },
-                        reservedQueue = libraryQueue,
-                        onPlayQueueSong = { song -> playSongItem(song) },
-                        onRemoveQueueIndex = { idx ->
-                            val song = libraryQueue.getOrNull(idx)
-                            if (song != null) {
-                                songLibraryManager.removeFromQueueById(song.id)
-                            }
-                        },
-                        onClearQueue = { songLibraryManager.clearQueue() },
-                        melodyNotes = transposedMelodyNotes,
-                        singerPitch = singerPitch,
-                        onQrClick = { showQrRemoteDialog = true },
-                        onDigitPress = handleDigitInput,
-                        onPlayEnterPress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(true)
-                            } else {
-                                if (selectedMidi == null) {
-                                    val next = songLibraryManager.popNextQueuedSong()
-                                    if (next != null) {
-                                        playSongItem(next)
-                                    } else {
-                                        songLibraryInitialTab = SongLibraryTab.ALL
-                                        showSongLibraryDialog = true
-                                    }
-                                } else {
-                                    midiPlayer.togglePlayPause()
-                                }
-                            }
-                        },
-                        onRecordPress = handleRecordToggle,
-                        isRecording = isRecordingActive,
-                        onCheerPress = handleRecordToggle,
-                        onReservePress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(false)
-                            } else {
-                                songLibraryInitialTab = SongLibraryTab.QUEUE
-                                showSongLibraryDialog = true
-                            }
-                        },
-                        onCancelPress = {
-                            if (dialBuffer.isNotEmpty()) {
-                                dialBuffer = dialBuffer.dropLast(1)
-                                val num = dialBuffer.toIntOrNull()
-                                dialSongPreview = if (num != null) songLibraryManager.findSongByNumber(num) else null
-                            }
-                        },
-                        onPlayFirstReserved = {
-                            val next = songLibraryManager.popNextQueuedSong()
-                            if (next != null) {
-                                playSongItem(next)
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Playing 1st Reserved: ${next.title}")
-                                }
-                            } else {
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Reserved queue is empty!")
-                                }
-                            }
-                        },
-                        onOpenRsvList = {
-                            songLibraryInitialTab = SongLibraryTab.QUEUE
-                            showSongLibraryDialog = true
-                        },
-                        onBgvPress = onCycleBgv,
                         onBgvAutoLoopEnded = onAutoRotateBgvOnClipEnd,
-                        bgvButtonText = bgvButtonText,
-                        onSearchPress = {
-                            songLibraryInitialTab = SongLibraryTab.ALL
-                            showSongLibraryDialog = true
-                        },
-                        onKeyChange = { delta ->
-                            val newKey = (currentKey + delta).coerceIn(-6, 6)
-                            applyKeyOrTempoChange(newKey, currentTempo)
-                        },
-                        onTempoChange = { delta ->
-                            val newTempo = (currentTempo + delta).coerceIn(-5, 5)
-                            applyKeyOrTempoChange(currentKey, newTempo)
-                        },
-                        onMelodyToggle = {
-                            val nextMode = melodyGuideMode.next()
-                            applyPlaybackModifications(currentKey, currentTempo, nextMode, customMelodyVolume)
-                        },
-                        onPlayPauseToggle = {
-                            if (dialBuffer.isNotEmpty()) {
-                                commitDialAction(true)
-                            } else if (selectedMidi == null && !playbackState.isPlaying) {
-                                val next = songLibraryManager.popNextQueuedSong()
-                                if (next != null) {
-                                    playSongItem(next)
-                                } else {
-                                    songLibraryInitialTab = SongLibraryTab.ALL
-                                    showSongLibraryDialog = true
-                                }
-                            } else {
-                                midiPlayer.togglePlayPause()
-                            }
-                        },
                         onProgressChange = { fraction -> midiPlayer.seekTo(fraction) },
                         onMuteToggle = { midiPlayer.toggleMute() },
-                        onStop = handleStopAction,
-                        lyrics = displayLyricLines,
-                        activeLyricIndex = activeLyricIndex,
-                        currentPositionMs = playbackState.currentPositionMs,
-                        onSeekToLine = onSeekToLineAction,
-                        onNextLyric = onNextLyricAction,
-                        onPreviousLyric = onPreviousLyricAction,
                         playPauseFocusRequester = playPauseFocusRequester,
                         onOpenFilePicker = {
                             midiPickerLauncher.launch(
@@ -3413,22 +3439,7 @@ fun KaraokeScreen(
                                     "*/*"
                                 )
                             )
-                        },
-                        lyricSettings = lyricSettings,
-                        lyricFontFamily = lyricFontFamily,
-                        isSongIntroSplashVisible = isSongIntroSplashVisible,
-                        lyricsVisibilityAlpha = lyricsVisibilityAlpha,
-                        songArtist = currentSongArtist,
-                        currentSingerName = currentPlayingSingerName,
-                        instrumentalCountdownState = instrumentalCountdownState,
-                        countdownManager = countdownManager,
-                        onLeaderboardClick = { showLeaderboardDialog = true },
-                        onRouletteClick = {
-                            rouletteSpinTrigger = 0L
-                            showRouletteDialog = true
-                        },
-                        activeDare = currentActivePartyDare,
-                        isLyricScrimEnabled = isLyricScrimEnabled
+                        }
                     )
                 }
 
@@ -3451,9 +3462,8 @@ fun KaraokeScreen(
                     isLandscape = isLandscape
                 )
 
-                // Settings & Audio Configuration Dialog
                 if (showSettingsDialog) {
-                    KaraokeSettingsDialog(
+                    KaraokeSettingsModal(
                         activeSoundFont = activeSoundFont,
                         synthEngineType = synthEngineType,
                         onSynthEngineChange = onSynthEngineChange,
@@ -3464,53 +3474,11 @@ fun KaraokeScreen(
                         onRustBufferProfileChange = onRustBufferProfileChange,
                         onRustSampleRateChange = onRustSampleRateChange,
                         onRustAudioPanic = onRustAudioPanic,
-                        onOpenSoundFontBankList = {
-                            showSettingsDialog = false
-                            showSoundFontDialog = true
-                        },
-                        onRescanSoundFonts = {
-                            val scanned = soundFontManager.scanBosSingSoundFonts()
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("SoundFonts rescanned (${scanned.size} .sf2 found in BosSing/SoundFonts)")
-                            }
-                        },
+                        soundFontManager = soundFontManager,
                         lrcLabel = lrcLabel,
-                        hasLyrics = lyricsData.hasLyrics,
-                        lyricsSource = lyricsData.source,
-                        lyricCount = lyricsData.lines.size,
-                        onOpenLrcPicker = {
-                            showSettingsDialog = false
-                            lrcPickerLauncher.launch(
-                                arrayOf(
-                                    "text/*",
-                                    "application/x-subrip",
-                                    "application/*",
-                                    "*/*"
-                                )
-                            )
-                        },
-                        onOpenLyricsDialog = {
-                            showSettingsDialog = false
-                            showLyricsDialog = true
-                        },
+                        lyricsData = lyricsData,
                         lyricSettings = lyricSettings,
                         lyricFontFamily = lyricFontFamily,
-                        onOpenHighlightColorDialog = {
-                            showSettingsDialog = false
-                            showHighlightColorDialog = true
-                        },
-                        onOpenOutlineThicknessDialog = {
-                            showSettingsDialog = false
-                            showOutlineThicknessDialog = true
-                        },
-                        onOpenFontSizeDialog = {
-                            showSettingsDialog = false
-                            showFontSizeDialog = true
-                        },
-                        onOpenFontSelectionDialog = {
-                            showSettingsDialog = false
-                            showFontSelectionDialog = true
-                        },
                         isMicEnabled = isMicEnabled,
                         micVolume = micVolume,
                         echoLevel = echoLevel,
@@ -3520,32 +3488,20 @@ fun KaraokeScreen(
                         onNoiseGateToggle = onNoiseGateToggle,
                         isTonePresenceEnabled = isTonePresenceEnabled,
                         onTonePresenceToggle = onTonePresenceToggle,
-                        micPeakLevel = micPeakLevel,
+                        micLevelFlow = micEngine.micLevelFlow,
                         isPitchGuideEnabled = isPitchGuideEnabled,
-                        onTogglePitchGuide = { enabled ->
-                            isPitchGuideEnabled = enabled
-                            karaokePrefs.edit().putBoolean("is_pitch_guide_enabled", enabled).apply()
-                        },
+                        onTogglePitchGuide = stageShared.onTogglePitchGuide,
                         onToggleMic = onToggleMic,
                         onMicVolumeChange = onMicVolumeChange,
                         onEchoLevelChange = onEchoLevelChange,
                         melodyGuideMode = melodyGuideMode,
                         customMelodyVolume = customMelodyVolume,
-                        accompanimentVolume = playbackState.volume,
-                        onMelodyGuideModeChange = { newMode ->
-                            applyPlaybackModifications(currentKey, currentTempo, newMode, customMelodyVolume)
-                        },
-                        onCustomMelodyVolumeChange = { newVol ->
-                            customMelodyVolume = newVol
-                        },
-                        onCustomMelodyVolumeChangeFinished = {
-                            if (melodyGuideMode == MelodyGuideMode.SOFT || melodyGuideMode == MelodyGuideMode.AUTO) {
-                                applyPlaybackModifications(currentKey, currentTempo, melodyGuideMode, customMelodyVolume)
-                            }
-                        },
-                        onAccompanimentVolumeChange = { newVol ->
-                            midiPlayer.setVolume(newVol)
-                        },
+                        playbackVolume = playbackState.volume,
+                        currentKey = currentKey,
+                        currentTempo = currentTempo,
+                        applyPlaybackModifications = applyPlaybackModifications,
+                        onCustomMelodyVolumeChange = { customMelodyVolume = it },
+                        midiPlayer = midiPlayer,
                         scoringDifficulty = scoringDifficulty,
                         onScoringDifficultyChange = { newDiff ->
                             scoringDifficulty = newDiff
@@ -3556,20 +3512,7 @@ fun KaraokeScreen(
                         usbScanStatusText = usbScanStatusText,
                         onScanUsbStorage = handleScanUsbStorage,
                         onExportSongbook = handleExportSongbook,
-                        onSyncUserSongs = {
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Scanning /sdcard/BosSing/Songs & User folders...")
-                                val result = songLibraryManager.syncUserSongs(cleanOrphaned = true)
-                                val msg = if (result.addedCount > 0) {
-                                    "User Songs Synced: +${result.addedCount} new songs added (${result.totalUserSongs} total)!"
-                                } else if (result.removedCount > 0) {
-                                    "User Songs Synced: ${result.removedCount} deleted songs cleaned (${result.totalUserSongs} total)."
-                                } else {
-                                    "User Songs Synced: ${result.totalUserSongs} songs up to date in /sdcard/BosSing/Songs."
-                                }
-                                snackbarHostState.showSnackbar(msg)
-                            }
-                        },
+                        songLibraryManager = songLibraryManager,
                         is10FootStageModeEnabled = is10FootStageModeEnabled,
                         onToggle10FootStageMode = { enabled ->
                             is10FootStageModeEnabled = enabled
@@ -3587,10 +3530,6 @@ fun KaraokeScreen(
                             isLyricScrimEnabled = enabled
                             karaokePrefs.edit().putBoolean("is_lyric_scrim_enabled", enabled).apply()
                         },
-                        onOpenLeaderboard = {
-                            showSettingsDialog = false
-                            showLeaderboardDialog = true
-                        },
                         adminPassword = adminPassword,
                         onAdminPasswordChange = { newPass ->
                             adminPassword = newPass
@@ -3599,115 +3538,80 @@ fun KaraokeScreen(
                                 snackbarHostState.showSnackbar("👑 Host Admin Password updated to: $newPass")
                             }
                         },
-                        onDismissRequest = {
+                        coroutineScope = coroutineScope,
+                        snackbarHostState = snackbarHostState,
+                        onOpenSoundFontBankList = {
                             showSettingsDialog = false
-                        }
+                            showSoundFontDialog = true
+                        },
+                        onOpenLrcPicker = {
+                            showSettingsDialog = false
+                            lrcPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "application/*", "*/*"))
+                        },
+                        onOpenLyricsDialog = {
+                            showSettingsDialog = false
+                            showLyricsDialog = true
+                        },
+                        onOpenHighlightColorDialog = {
+                            showSettingsDialog = false
+                            showHighlightColorDialog = true
+                        },
+                        onOpenOutlineThicknessDialog = {
+                            showSettingsDialog = false
+                            showOutlineThicknessDialog = true
+                        },
+                        onOpenFontSizeDialog = {
+                            showSettingsDialog = false
+                            showFontSizeDialog = true
+                        },
+                        onOpenFontSelectionDialog = {
+                            showSettingsDialog = false
+                            showFontSelectionDialog = true
+                        },
+                        onOpenLeaderboard = {
+                            showSettingsDialog = false
+                            showLeaderboardDialog = true
+                        },
+                        onDismissRequest = { showSettingsDialog = false }
                     )
                 }
 
                 if (shouldShowModal) {
-                    BosSingAutoDownloaderDialog(
-                        downloadId = activeDownloadId,
-                        isDownloading = isDownloadInProgress || isDownloadingOrUnpacking,
-                        isExtracting = isZipExtracting,
-                        isComplete = isExtractionComplete,
-                        isFailed = isDownloadFailed,
-                        errorMessage = downloadErrorMessage,
-                        extractingFileName = extractingCurrentFile,
+                    BosSingAutoDownloaderModal(
+                        context = context,
+                        coroutineScope = coroutineScope,
+                        karaokePrefs = karaokePrefs,
+                        activeDownloadId = activeDownloadId,
+                        onActiveDownloadIdChange = { activeDownloadId = it },
+                        isDownloadInProgress = isDownloadInProgress,
+                        onIsDownloadInProgressChange = { isDownloadInProgress = it },
+                        isZipExtracting = isZipExtracting,
+                        isExtractionComplete = isExtractionComplete,
+                        onIsExtractionCompleteChange = { isExtractionComplete = it },
+                        isDownloadFailed = isDownloadFailed,
+                        onIsDownloadFailedChange = { isDownloadFailed = it },
+                        downloadErrorMessage = downloadErrorMessage,
+                        onDownloadErrorMessageChange = { downloadErrorMessage = it },
+                        extractingCurrentFile = extractingCurrentFile,
                         extractingProgressPct = extractingProgressPct,
                         extractedSongsCount = extractedSongsCount,
-                        targetStoragePath = com.example.midikaraokeplayer.util.GDriveDownloaderManager.getTargetStorageDisplayPath(context),
-                        directProgressPct = directDownloadPct,
+                        isDownloadingOrUnpacking = isDownloadingOrUnpacking,
+                        onIsDownloadingOrUnpackingChange = { isDownloadingOrUnpacking = it },
+                        onDownloadStartTimeMsChange = { downloadStartTimeMs = it },
+                        directDownloadPct = directDownloadPct,
+                        onDirectDownloadPctChange = { directDownloadPct = it },
                         directDownloadedMbStr = directDownloadedMbStr,
+                        onDirectDownloadedMbStrChange = { directDownloadedMbStr = it },
                         directTotalMbStr = directTotalMbStr,
+                        onDirectTotalMbStrChange = { directTotalMbStr = it },
                         hasStoragePermission = hasStoragePermission,
-                        onRequestPermission = {
-                            com.example.midikaraokeplayer.util.GDriveDownloaderManager.requestAllFilesAccess(context)
-                        },
-                        onStartDownload = {
-                            isDownloadingOrUnpacking = true
-                            isDownloadInProgress = true
-                            isDownloadFailed = false
-                            isExtractionComplete = false
-                            downloadErrorMessage = ""
-                            directDownloadPct = 0
-                            directDownloadedMbStr = "0 MB"
-                            directTotalMbStr = "-- MB"
-                            karaokePrefs.edit().putBoolean("is_downloading_active", true).apply()
-                            downloadStartTimeMs = System.currentTimeMillis() - 2000L
-
-                            // In-App Direct Coroutine HTTP Downloader
-                            coroutineScope.launch(Dispatchers.IO) {
-                                val downloadedFile = com.example.midikaraokeplayer.util.GDriveDownloaderManager.downloadDirectWithProgress(
-                                    context = context,
-                                    onProgress = { bytesRead, totalBytes, pct ->
-                                        directDownloadPct = pct
-                                        val dMb = (bytesRead / (1024.0 * 1024.0))
-                                        val tMb = (totalBytes / (1024.0 * 1024.0))
-                                        directDownloadedMbStr = String.format(java.util.Locale.US, "%.1f MB", dMb)
-                                        if (tMb > 0) directTotalMbStr = String.format(java.util.Locale.US, "%.1f MB", tMb)
-                                    }
-                                )
-
-                                isDownloadInProgress = false
-                                if (downloadedFile != null && downloadedFile.exists() && downloadedFile.length() > 50_000_000L) {
-                                    executeExtraction(downloadedFile)
-                                } else {
-                                    // Secondary fallback: trigger native DownloadManager
-                                    coroutineScope.launch(Dispatchers.Main) {
-                                        val sysId = com.example.midikaraokeplayer.util.GDriveDownloaderManager.startNativeDownload(context)
-                                        if (sysId > 0L) {
-                                            activeDownloadId = sysId
-                                            isDownloadInProgress = true
-                                            com.example.midikaraokeplayer.util.DownloadStateStore.setDownloading(context, sysId, true)
-                                        } else {
-                                            isDownloadingOrUnpacking = false
-                                            isDownloadFailed = true
-                                            downloadErrorMessage = "Could not complete download from Google Drive. Please check your network connection."
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        executeExtraction = executeExtraction,
                         onSelectLocalZip = {
                             isDownloadingOrUnpacking = false
                             isDownloadInProgress = false
                             isDownloadFailed = false
                             showAutoDownloadModal = false
                             showSongLibraryDialog = true
-                        },
-                        onRetry = {
-                            isDownloadFailed = false
-                            downloadErrorMessage = ""
-                            isDownloadingOrUnpacking = true
-                            isDownloadInProgress = true
-                            directDownloadPct = 0
-                            directDownloadedMbStr = "0 MB"
-                            directTotalMbStr = "-- MB"
-                            karaokePrefs.edit().putBoolean("is_downloading_active", true).apply()
-                            downloadStartTimeMs = System.currentTimeMillis() - 2000L
-
-                            coroutineScope.launch(Dispatchers.IO) {
-                                val downloadedFile = com.example.midikaraokeplayer.util.GDriveDownloaderManager.downloadDirectWithProgress(
-                                    context = context,
-                                    onProgress = { bytesRead, totalBytes, pct ->
-                                        directDownloadPct = pct
-                                        val dMb = (bytesRead / (1024.0 * 1024.0))
-                                        val tMb = (totalBytes / (1024.0 * 1024.0))
-                                        directDownloadedMbStr = String.format(java.util.Locale.US, "%.1f MB", dMb)
-                                        if (tMb > 0) directTotalMbStr = String.format(java.util.Locale.US, "%.1f MB", tMb)
-                                    }
-                                )
-
-                                isDownloadInProgress = false
-                                if (downloadedFile != null && downloadedFile.exists() && downloadedFile.length() > 50_000_000L) {
-                                    executeExtraction(downloadedFile)
-                                } else {
-                                    isDownloadingOrUnpacking = false
-                                    isDownloadFailed = true
-                                    downloadErrorMessage = "Retry download failed. Please verify internet connectivity or import local BosSing.zip."
-                                }
-                            }
                         },
                         onDismiss = {
                             if (!isDownloadInProgress && !isZipExtracting && !isDownloadingOrUnpacking) {
@@ -3720,480 +3624,154 @@ fun KaraokeScreen(
                     )
                 }
 
-                // Host Admin Password Dialog
-                if (showChangePassDialog) {
-                    var newPassInput by remember { mutableStateOf(adminPassword) }
-                    var passErrorMsg by remember { mutableStateOf("") }
-                    val inputFocusRequester = remember { FocusRequester() }
-
-                    LaunchedEffect(Unit) {
-                        delay(150)
-                        try { inputFocusRequester.requestFocus() } catch (_: Exception) {}
-                    }
-
-                    AlertDialog(
-                        onDismissRequest = { showChangePassDialog = false },
-                        containerColor = KaraokeSurfaceVariant,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .widthIn(max = 380.dp)
-                            .border(1.5.dp, NeonGold, RoundedCornerShape(18.dp)),
-                        title = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(Icons.Filled.Lock, contentDescription = null, tint = NeonGold, modifier = Modifier.size(22.dp))
-                                Text(
-                                    text = "Change Host Admin Password",
-                                    color = NeonGold,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        },
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(
-                                    text = "Set a new password for full web remote host access (Master Volume, Clear Queue, Skip, Stop):",
-                                    color = SoftWhite.copy(alpha = 0.8f),
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp
-                                )
-
-                                OutlinedTextField(
-                                    value = newPassInput,
-                                    onValueChange = {
-                                        newPassInput = it
-                                        passErrorMsg = ""
-                                    },
-                                    label = { Text("Host Password", color = CoolGray) },
-                                    singleLine = true,
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedTextColor = Color.White,
-                                        unfocusedTextColor = Color.White,
-                                        focusedBorderColor = NeonGold,
-                                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
-                                        cursorColor = NeonGold
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(inputFocusRequester)
-                                )
-
-                                if (passErrorMsg.isNotEmpty()) {
-                                    Text(
-                                        text = passErrorMsg,
-                                        color = NeonPink,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-
-                                Text(
-                                    text = "Default password: BosSingAdmin",
-                                    color = TextMuted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                        },
-                        confirmButton = {
-                            Button(
-                                onClick = {
-                                    val trimmed = newPassInput.trim()
-                                    if (trimmed.length < 4) {
-                                        passErrorMsg = "Password must be at least 4 characters"
-                                    } else {
-                                        adminPassword = trimmed
-                                        karaokePrefs.edit().putString("admin_password", trimmed).apply()
-                                        coroutineScope.launch {
-                                            snackbarHostState.showSnackbar("👑 Host Admin Password updated to: $trimmed")
-                                        }
-                                        showChangePassDialog = false
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = NeonGold,
-                                    contentColor = Color.Black
-                                ),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text("SAVE", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { showChangePassDialog = false }) {
-                                Text("CANCEL", color = TextMuted, fontSize = 12.sp)
-                            }
+                KaraokeSecondaryDialogs(
+                    showChangePassDialog = showChangePassDialog,
+                    onDismissChangePass = { showChangePassDialog = false },
+                    adminPassword = adminPassword,
+                    onAdminPasswordSaved = { trimmed ->
+                        adminPassword = trimmed
+                        karaokePrefs.edit().putString("admin_password", trimmed).apply()
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("👑 Host Admin Password updated to: $trimmed")
                         }
-                    )
-                }
-
-                // Lyric Settings Dialogs
-                if (showHighlightColorDialog) {
-                    LyricHighlightColorDialog(
-                        initialColorHex = lyricSettings.highlightColorHex,
-                        outlineThickness = lyricSettings.outlineThickness,
-                        fontFamily = lyricFontFamily,
-                        fontSize = lyricSettings.fontSizePortrait,
-                        onColorSelected = { newHex ->
-                            lyricSettingsManager.updateHighlightColor(newHex)
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Highlight Color: $newHex")
-                            }
-                        },
-                        onDismissRequest = { showHighlightColorDialog = false }
-                    )
-                }
-
-                if (showOutlineThicknessDialog) {
-                    LyricOutlineThicknessDialog(
-                        initialThickness = lyricSettings.outlineThickness,
-                        highlightColor = lyricSettings.highlightColor,
-                        fontFamily = lyricFontFamily,
-                        fontSize = lyricSettings.fontSizePortrait,
-                        onThicknessSaved = { newThickness ->
-                            lyricSettingsManager.updateOutlineThickness(newThickness)
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Outline: $newThickness px")
-                            }
-                        },
-                        onDismissRequest = { showOutlineThicknessDialog = false }
-                    )
-                }
-
-                if (showFontSizeDialog) {
-                    LyricFontSizeDialog(
-                        initialPortraitSize = lyricSettings.fontSizePortrait,
-                        initialLandscapeSize = lyricSettings.fontSizeLandscape,
-                        fontFamily = lyricFontFamily,
-                        outlineThickness = lyricSettings.outlineThickness,
-                        highlightColor = lyricSettings.highlightColor,
-                        onSizesSaved = { pSize, lSize ->
-                            lyricSettingsManager.updateFontSizes(pSize, lSize)
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Font Sizes: Portrait $pSize / Landscape $lSize")
-                            }
-                        },
-                        onDismissRequest = { showFontSizeDialog = false }
-                    )
-                }
-
-                if (showFontSelectionDialog) {
-                    LyricFontSelectionDialog(
-                        currentFontId = lyricSettings.fontId,
-                        availableFonts = remember { lyricSettingsManager.scanAvailableFonts() },
-                        onRescanRequested = { lyricSettingsManager.scanAvailableFonts() },
-                        outlineThickness = lyricSettings.outlineThickness,
-                        highlightColor = lyricSettings.highlightColor,
-                        fontSize = lyricSettings.fontSizePortrait,
-                        fontResolver = { fontOption -> lyricSettingsManager.resolveFontFamilyForOption(fontOption) },
-                        onFontSelected = { selectedFont ->
-                            lyricSettingsManager.updateFont(selectedFont)
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Lyric Font: ${selectedFont.displayName}")
-                            }
-                        },
-                        onDismissRequest = { showFontSelectionDialog = false }
-                    )
-                }
-
-                // Phase 18: Wireless Smartphone QR Code Remote Dialog
-                if (showQrRemoteDialog) {
-                    KaraokeQrRemoteDialog(
-                        serverUrl = httpServer.serverUrl,
-                        adminPassword = adminPassword,
-                        cachedBitmap = cachedQrBitmap,
-                        onDismissRequest = { showQrRemoteDialog = false }
-                    )
-                }
-
-                // SoundFont Bank Selection Dialog
-                if (showSoundFontDialog) {
-                    var sfList by remember { mutableStateOf(soundFontManager.getAvailableSoundFonts()) }
-                    var secSf by remember { mutableStateOf(soundFontManager.getSecondarySoundFont()) }
-                    SoundFontSelectionDialog(
-                        availableSoundFonts = sfList,
-                        activeSoundFont = activeSoundFont,
-                        secondarySoundFont = secSf,
-                        isLoadingSoundFont = rustTelemetry.isSoundFontLoading,
-                        loadingSoundFontName = rustTelemetry.loadingSoundFontName,
-                        onRescan = {
-                            sfList = soundFontManager.getAvailableSoundFonts()
-                            val count = sfList.count { it.source == SoundFontSource.CUSTOM_EXTERNAL }
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("SoundFonts rescanned ($count .sf2 found)")
-                            }
-                        },
-                        onSelectSoundFont = { selected ->
-                            soundFontManager.setActiveSoundFont(selected)
-                            activeSoundFont = selected
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Primary .sf2: ${selected.name}")
-                            }
-                        },
-                        onSelectSecondarySoundFont = { selectedSec ->
-                            soundFontManager.setSecondarySoundFont(selectedSec)
-                            secSf = selectedSec
-                            midiPlayer.secondarySoundFont = selectedSec
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (selectedSec != null) "HD Layer: ${selectedSec.name}" else "HD Layer disabled"
-                                )
-                            }
-                        },
-                        onDismiss = { showSoundFontDialog = false }
-                    )
-                }
-
-                // Background Video Selection & Settings Dialog (Phase 6)
-                if (showVideoDialog) {
-                    BackgroundVideoDialog(
-                        activeVideo = activeVideoBackground,
-                        onSelectVideoClick = {
-                            showVideoDialog = false
-                            videoPickerLauncher.launch(
-                                arrayOf(
-                                    "video/mp4",
-                                    "video/x-matroska",
-                                    "video/webm",
-                                    "video/3gpp",
-                                    "video/*",
-                                    "*/*"
-                                )
+                    },
+                    showHighlightColorDialog = showHighlightColorDialog,
+                    onDismissHighlightColor = { showHighlightColorDialog = false },
+                    showOutlineThicknessDialog = showOutlineThicknessDialog,
+                    onDismissOutlineThickness = { showOutlineThicknessDialog = false },
+                    showFontSizeDialog = showFontSizeDialog,
+                    onDismissFontSize = { showFontSizeDialog = false },
+                    showFontSelectionDialog = showFontSelectionDialog,
+                    onDismissFontSelection = { showFontSelectionDialog = false },
+                    lyricSettings = lyricSettings,
+                    lyricFontFamily = lyricFontFamily,
+                    lyricSettingsManager = lyricSettingsManager,
+                    onShowSnackbar = { msg ->
+                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                    },
+                    showQrRemoteDialog = showQrRemoteDialog,
+                    onDismissQrRemote = { showQrRemoteDialog = false },
+                    serverUrl = httpServer.serverUrl,
+                    cachedQrBitmap = cachedQrBitmap,
+                    showSoundFontDialog = showSoundFontDialog,
+                    onDismissSoundFont = { showSoundFontDialog = false },
+                    soundFontManager = soundFontManager,
+                    activeSoundFont = activeSoundFont,
+                    onActiveSoundFontChanged = { activeSoundFont = it },
+                    rustTelemetry = rustTelemetry,
+                    midiPlayer = midiPlayer,
+                    showVideoDialog = showVideoDialog,
+                    onDismissVideo = { showVideoDialog = false },
+                    activeVideoBackground = activeVideoBackground,
+                    onOpenVideoPicker = {
+                        showVideoDialog = false
+                        videoPickerLauncher.launch(
+                            arrayOf(
+                                "video/mp4",
+                                "video/x-matroska",
+                                "video/webm",
+                                "video/3gpp",
+                                "video/*",
+                                "*/*"
                             )
-                        },
-                        onToggleMute = { isMuted ->
-                            songSelectedBgv = songSelectedBgv?.copy(isMuted = isMuted)
-                        },
-                        onClearVideo = {
-                            songSelectedBgv = null
-                            showVideoDialog = false
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Custom video removed. Default BGV restored.")
-                            }
-                        },
-                        onDismiss = { showVideoDialog = false }
-                    )
-                }
-
-                // Lyrics Management Dialog (Phase 7)
-                if (showLyricsDialog) {
-                    LyricsDialog(
-                        lyricsData = lyricsData,
-                        onLoadLrcClick = {
-                            showLyricsDialog = false
-                            lrcPickerLauncher.launch(
-                                arrayOf(
-                                    "text/*",
-                                    "application/x-subrip",
-                                    "application/*",
-                                    "*/*"
-                                )
-                            )
-                        },
-                        onAdjustOffset = { deltaMs ->
-                            lyricsManager.adjustOffset(deltaMs)
-                        },
-                        onClearLyrics = {
-                            lyricsManager.clearLyrics()
-                            showLyricsDialog = false
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Lyrics cleared.")
-                            }
-                        },
-                        onDismiss = { showLyricsDialog = false }
-                    )
-                }
-
-                // Karaoke Score Card Dialog (Phase 15)
-                if (showScoreDialog) {
-                    val nextInQueue = libraryQueue.firstOrNull()
-                    val activeBattle = BattleHelper.parseBattleSingers(currentPlayingSingerName)?.let {
-                        val finalS1 = if (currentSongScore == 0) 0 else BattleHelper.computeFinalSingerScore(battleS1VoicedFrames, battleS1MatchedFrames, scoringDifficulty).let { s -> if (s > 0) s else liveBattleScore1 }
-                        val finalS2 = if (currentSongScore == 0) 0 else BattleHelper.computeFinalSingerScore(battleS2VoicedFrames, battleS2MatchedFrames, scoringDifficulty).let { s -> if (s > 0) s else liveBattleScore2 }
-                        BattleHelper.calculateBattleMatch(
-                            singer1 = it.first,
-                            singer2 = it.second,
-                            baseScore = currentSongScore,
-                            votes1 = battleVotes1,
-                            votes2 = battleVotes2,
-                            score1Base = finalS1,
-                            score2Base = finalS2
                         )
-                    }
-                    KaraokeScoreDialog(
-                        score = currentSongScore,
-                        songTitle = scoredSongTitle,
-                        hasNextSong = nextInQueue != null,
-                        nextSongTitle = nextInQueue?.title,
-                        nextSingerName = nextInQueue?.reservedBy,
-                        isHighScore = leaderboardManager.isHighScore(currentSongScore),
-                        initialSingerName = currentPlayingSingerName,
-                        crowdRatingAverage = crowdRatingManager.averageRating.takeIf { crowdRatingManager.voteCount > 0 },
-                        crowdRatingCount = crowdRatingManager.voteCount,
-                        crowdRatingPraise = crowdRatingManager.audiencePraiseLabel,
-                        rouletteChallengeTitle = currentActivePartyDare?.title,
-                        rouletteDare = currentActivePartyDare?.penaltyDesc,
-                        rouletteTargetScore = currentActivePartyDare?.targetScore,
-                        battleMatch = activeBattle,
-                        isDuetBattle = activeBattle != null,
-                        duetSinger1Name = activeBattle?.singer1 ?: "Singer 1",
-                        duetSinger2Name = activeBattle?.singer2 ?: "Singer 2",
-                        duetScore1 = activeBattle?.score1 ?: currentSongScore,
-                        duetScore2 = activeBattle?.score2 ?: currentSongScore,
-                        onSaveScore = { singerName ->
-                            val nameToSave = if (activeBattle != null) {
-                                "${activeBattle.winnerName} 👑 (vs ${activeBattle.loserName})"
-                            } else singerName
-                            val scoreToSave = if (activeBattle != null) activeBattle.winnerScore else currentSongScore
-                            leaderboardManager.addScore(
-                                singerName = nameToSave,
-                                songTitle = scoredSongTitle,
-                                songArtist = currentPlayingArtist,
-                                score = scoreToSave,
-                                difficulty = scoringDifficulty,
-                                crowdRating = crowdRatingManager.averageRating.takeIf { crowdRatingManager.voteCount > 0 },
-                                crowdRatingCount = crowdRatingManager.voteCount
+                    },
+                    onToggleVideoMute = { muted ->
+                        songSelectedBgv = songSelectedBgv?.copy(isMuted = muted)
+                    },
+                    onClearVideo = {
+                        songSelectedBgv = null
+                        showVideoDialog = false
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar("Custom video removed. Default BGV restored.")
+                        }
+                    },
+                    showLyricsDialog = showLyricsDialog,
+                    onDismissLyrics = { showLyricsDialog = false },
+                    lyricsData = lyricsData,
+                    onOpenLrcPicker = {
+                        showLyricsDialog = false
+                        lrcPickerLauncher.launch(
+                            arrayOf(
+                                "text/*",
+                                "application/x-subrip",
+                                "application/*",
+                                "*/*"
                             )
+                        )
+                    },
+                    lyricsManager = lyricsManager,
+                    showScoreDialog = showScoreDialog,
+                    libraryQueue = libraryQueue,
+                    currentPlayingSingerName = currentPlayingSingerName,
+                    currentSongScore = currentSongScore,
+                    battleS1VoicedFrames = battleS1VoicedFrames,
+                    battleS1MatchedFrames = battleS1MatchedFrames,
+                    battleS2VoicedFrames = battleS2VoicedFrames,
+                    battleS2MatchedFrames = battleS2MatchedFrames,
+                    scoringDifficulty = scoringDifficulty,
+                    battleVotes1 = battleVotes1,
+                    battleVotes2 = battleVotes2,
+                    liveBattleScore1 = liveBattleScore1,
+                    liveBattleScore2 = liveBattleScore2,
+                    scoredSongTitle = scoredSongTitle,
+                    currentPlayingArtist = currentPlayingArtist,
+                    leaderboardManager = leaderboardManager,
+                    crowdRatingManager = crowdRatingManager,
+                    currentActivePartyDare = currentActivePartyDare,
+                    onOpenLeaderboardFromScore = { showLeaderboardDialog = true },
+                    onFinishScoreAndAdvance = {
+                        currentActivePartyDare = null
+                        crowdRatingManager.resetForNewSong()
+                        battleVotes1 = 0
+                        battleVotes2 = 0
+                        showScoreDialog = false
+                        scoreSoundManager.stopSound()
+                        selectedMidi = null
+                        currentPlayingArtist = ""
+                        currentPlayingSingerName = null
+                        lyricsManager.clearLyrics()
+                        currentRawMidiBytes = null
+                        val nextSong = songLibraryManager.popNextQueuedSong()
+                        if (nextSong != null) {
+                            playSongItem(nextSong)
                             coroutineScope.launch {
-                                snackbarHostState.showSnackbar("Saved $nameToSave ($scoreToSave pts) to Hall of Fame!")
-                            }
-                        },
-                        onOpenLeaderboard = {
-                            showLeaderboardDialog = true
-                        },
-                        onNextSong = {
-                            currentActivePartyDare = null
-                            crowdRatingManager.resetForNewSong()
-                            battleVotes1 = 0
-                            battleVotes2 = 0
-                            showScoreDialog = false
-                            scoreSoundManager.stopSound()
-                            selectedMidi = null
-                            currentPlayingArtist = ""
-                            currentPlayingSingerName = null
-                            lyricsManager.clearLyrics()
-                            currentRawMidiBytes = null
-                            val nextSong = songLibraryManager.popNextQueuedSong()
-                            if (nextSong != null) {
-                                playSongItem(nextSong)
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Now Playing Reserved Song: ${nextSong.title}")
-                                }
-                            }
-                        },
-                        onDismiss = {
-                            currentActivePartyDare = null
-                            crowdRatingManager.resetForNewSong()
-                            battleVotes1 = 0
-                            battleVotes2 = 0
-                            showScoreDialog = false
-                            scoreSoundManager.stopSound()
-                            selectedMidi = null
-                            currentPlayingArtist = ""
-                            currentPlayingSingerName = null
-                            lyricsManager.clearLyrics()
-                            currentRawMidiBytes = null
-                            val nextSong = songLibraryManager.popNextQueuedSong()
-                            if (nextSong != null) {
-                                playSongItem(nextSong)
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Now Playing Reserved Song: ${nextSong.title}")
-                                }
+                                snackbarHostState.showSnackbar("Now Playing Reserved Song: ${nextSong.title}")
                             }
                         }
-                    )
-                }
-
-                // Phase 23 Option D: Party Battle Leaderboard & Hall of Fame Dialog
-                if (showLeaderboardDialog) {
-                    KaraokeLeaderboardDialog(
-                        entries = leaderboardEntries,
-                        currentSongTitle = selectedMidi?.title ?: scoredSongTitle,
-                        onResetAll = { leaderboardManager.clearLeaderboard() },
-                        onDismissRequest = { showLeaderboardDialog = false }
-                    )
-                }
-
-                // Party Roulette / Arcade Wheel Dialog Removed as requested
-
-                // Song Library & Karaoke Reservation Queue Dialog (Phase 9)
-                if (showSongLibraryDialog) {
-                    SongLibraryDialog(
-                        libraryManager = songLibraryManager,
-                        initialTab = songLibraryInitialTab,
-                        onDismissRequest = {
-                            showSongLibraryDialog = false
-                            songLibraryInitialTab = SongLibraryTab.ALL
-                        },
-                        onSelectSongToPlay = { song ->
-                            playSongItem(song)
-                        },
-                        onAddNewSongClick = {
-                            librarySongPickerLauncher.launch(
-                                arrayOf(
-                                    "audio/midi",
-                                    "audio/mid",
-                                    "audio/x-midi",
-                                    "video/mp4",
-                                    "video/*",
-                                    "audio/*",
-                                    "*/*"
-                                )
+                    },
+                    showLeaderboardDialog = showLeaderboardDialog,
+                    onDismissLeaderboard = { showLeaderboardDialog = false },
+                    leaderboardEntries = leaderboardEntries,
+                    selectedMidiTitle = selectedMidi?.title,
+                    showSongLibraryDialog = showSongLibraryDialog,
+                    onDismissSongLibrary = {
+                        showSongLibraryDialog = false
+                        songLibraryInitialTab = SongLibraryTab.ALL
+                    },
+                    songLibraryManager = songLibraryManager,
+                    songLibraryInitialTab = songLibraryInitialTab,
+                    onSelectSongToPlay = playSongItem,
+                    onAddNewSongClick = {
+                        librarySongPickerLauncher.launch(
+                            arrayOf(
+                                "audio/midi",
+                                "audio/mid",
+                                "audio/x-midi",
+                                "video/mp4",
+                                "video/*",
+                                "audio/*",
+                                "*/*"
                             )
-                        },
-                        onScanFolderClick = {
-                            scanFolderLauncher.launch(null)
-                        }
-                    )
-                }
-
-                // Error Dialog for playback/file errors
-                if (activeError != null) {
-                    AlertDialog(
-                        onDismissRequest = {
-                            userErrorMessage = null
-                            midiPlayer.clearError()
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Filled.ErrorOutline,
-                                contentDescription = "Error",
-                                tint = NeonPink,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        },
-                        title = {
-                            Text(
-                                text = "MIDI Notice",
-                                color = TextWhite,
-                                fontWeight = FontWeight.Bold
-                            )
-                        },
-                        text = {
-                            Text(
-                                text = activeError,
-                                color = TextMuted,
-                                fontSize = 14.sp
-                            )
-                        },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                userErrorMessage = null
-                                midiPlayer.clearError()
-                            }) {
-                                Text(
-                                    text = "Dismiss",
-                                    color = NeonCyan,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        },
-                        containerColor = KaraokeSurfaceVariant,
-                        shape = RoundedCornerShape(16.dp)
-                    )
-                }
+                        )
+                    },
+                    onScanFolderClick = { scanFolderLauncher.launch(null) },
+                    activeError = activeError,
+                    onDismissActiveError = {
+                        userErrorMessage = null
+                        midiPlayer.clearError()
+                    }
+                )
 
                 // Real-Time Animated TV Reservation Banner (Bossing Party Remote Check-In)
                 AnimatedVisibility(
@@ -4231,6 +3809,1174 @@ fun KaraokeScreen(
                 // Global Host Snackbar removed to prevent intrusive popups/banners during live karaoke/BGV
             }
         }
+    }
+}
+
+@Stable
+private class KaraokeStageSharedParams(
+    val selectedMidi: MidiFileMetadata?,
+    val playbackState: PlaybackState,
+    val libraryQueue: List<SongItem>,
+    val dialBuffer: String,
+    val dialSongPreview: SongItem?,
+    val isPitchGuideEnabled: Boolean,
+    val transposedMelodyNotes: List<MelodyNote>,
+    val currentKey: Int,
+    val currentTempo: Int,
+    val battleVotes1: Int,
+    val battleVotes2: Int,
+    val currentSongScore: Int,
+    val liveBattleScore1: Int,
+    val liveBattleScore2: Int,
+    val singerPitch: PitchResult? = null,
+    val micPeakLevel: Float = 0f,
+    val micRmsLevel: Float = 0f,
+    val micStatus: String = "ACTIVE",
+    val pitchFlow: StateFlow<PitchResult?>? = null,
+    val micLevelFlow: StateFlow<Float>? = null,
+    val micRmsFlow: StateFlow<Float>? = null,
+    val isMicRunningProvider: (() -> Boolean)? = null,
+    val battleS1VoicedFrames: Int,
+    val battleS1MatchedFrames: Int,
+    val battleS2VoicedFrames: Int,
+    val battleS2MatchedFrames: Int,
+    val isMelodyGuideOn: Boolean,
+    val melodyGuideMode: MelodyGuideMode,
+    val customMelodyVolume: Float,
+    val scoringDifficulty: ScoringDifficulty,
+    val playbackVolume: Float,
+    val onEchoLevelChange: (Float) -> Unit,
+    val onMicVolumeChange: (Float) -> Unit,
+    val onToggleMic: (Boolean) -> Unit,
+    val isMicEnabled: Boolean,
+    val micVolume: Float,
+    val echoLevel: Float,
+    val isVocalDuckingEnabled: Boolean,
+    val onToggleVocalDucking: (Boolean) -> Unit,
+    val allSongs: List<SongItem>,
+    val onSearchSongs: (String) -> List<SongItem>,
+    val soundFontManager: SoundFontManager,
+    val synthEngineType: SynthesizerEngineType,
+    val onSynthEngineChange: (SynthesizerEngineType) -> Unit,
+    val bassMidiGain: Float,
+    val onBassMidiGainChange: (Float) -> Unit,
+    val rustTelemetry: RustAudioTelemetry,
+    val onRustMaxPolyphonyChange: (Int) -> Unit,
+    val onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit,
+    val onRustSampleRateChange: (Int) -> Unit,
+    val onRustAudioPanic: () -> Unit,
+    val lyricSettingsManager: LyricSettingsManager,
+    val serverUrl: String,
+    val isScanningUsb: Boolean,
+    val isExportingSongbook: Boolean,
+    val usbScanStatusText: String?,
+    val onScanUsbStorage: () -> Unit,
+    val onExportSongbook: () -> Unit,
+    val onLyricSettingsChange: (LyricSettings) -> Unit,
+    val onCycleBgv: () -> Unit,
+    val onDigitPress: (Char) -> Unit,
+    val onRecordPress: () -> Unit,
+    val isRecording: Boolean,
+    val bgvButtonText: String,
+    val onStop: () -> Unit,
+    val lyrics: List<LyricLine>,
+    val activeLyricIndex: Int,
+    val onSeekToLine: (LyricLine) -> Unit,
+    val onNextLyric: () -> Unit,
+    val onPreviousLyric: () -> Unit,
+    val lyricSettings: LyricSettings,
+    val lyricFontFamily: FontFamily,
+    val isSongIntroSplashVisible: Boolean,
+    val lyricsVisibilityAlpha: Float,
+    val songArtist: String,
+    val currentSingerName: String?,
+    val is10FootStageModeEnabled: Boolean,
+    val concertFontScale: Float,
+    val bgvDimmerLevel: Float,
+    val onBgvDimmerLevelChange: (Float) -> Unit,
+    val instrumentalCountdownState: InstrumentalCountdownState,
+    val countdownManager: KaraokeCountdownManager,
+    val activeDare: RouletteDare?,
+    val isLyricScrimEnabled: Boolean,
+    val songLibraryManager: SongLibraryManager,
+    val midiPlayer: MidiAudioPlayer,
+    val playSongItem: (SongItem) -> Unit,
+    val applyPlaybackModifications: (Int, Int, MelodyGuideMode, Float) -> Unit,
+    val applyKeyOrTempoChange: (Int, Int) -> Unit,
+    val commitDialAction: (Boolean) -> Unit,
+    val onOpenSettings: () -> Unit,
+    val onOpenRsvList: () -> Unit,
+    val onOpenAllSongs: () -> Unit,
+    val onOpenQr: () -> Unit,
+    val onAdminPasswordClick: () -> Unit,
+    val onOpenLeaderboard: () -> Unit,
+    val onOpenRoulette: () -> Unit,
+    val onTogglePitchGuide: (Boolean) -> Unit,
+    val onCustomMelodyVolumeChangeLandscape: (Float) -> Unit,
+    val onScoringDifficultyChangeLandscape: (ScoringDifficulty) -> Unit,
+    val onScoringDifficultyChangePortrait: (ScoringDifficulty) -> Unit,
+    val onCancelDial: () -> Unit,
+    val onPlayPauseToggle: (Boolean) -> Unit,
+    val onToggle10FootStageMode: (Boolean) -> Unit,
+    val onConcertFontScaleChange: (Float) -> Unit,
+    val onPlayFirstReservedPortrait: () -> Unit
+)
+
+@Composable
+private fun KaraokeLandscapeStageHost(
+    stage: KaraokeStageSharedParams,
+    headerFocusRequester: FocusRequester,
+    midiReverbLevel: Float,
+    onMidiReverbLevelChange: (Float) -> Unit
+) {
+    KaraokeLandscapeLayout(
+        midiMetadata = stage.selectedMidi,
+        playbackState = stage.playbackState,
+        onSettingsClick = stage.onOpenSettings,
+        headerFocusRequester = headerFocusRequester,
+        queueCount = stage.libraryQueue.size,
+        nextQueuedSong = stage.libraryQueue.firstOrNull(),
+        dialBuffer = stage.dialBuffer,
+        dialSongPreview = stage.dialSongPreview,
+        onOpenRsvList = stage.onOpenRsvList,
+        isPitchGuideEnabled = stage.isPitchGuideEnabled,
+        onTogglePitchGuide = stage.onTogglePitchGuide,
+        melodyNotes = stage.transposedMelodyNotes,
+        singerPitch = stage.singerPitch,
+        pitchFlow = stage.pitchFlow,
+        onQrClick = stage.onOpenQr,
+        currentKey = stage.currentKey,
+        currentTempo = stage.currentTempo,
+        battleVotes1 = stage.battleVotes1,
+        battleVotes2 = stage.battleVotes2,
+        currentSongScore = stage.currentSongScore,
+        battleScore1 = stage.liveBattleScore1,
+        battleScore2 = stage.liveBattleScore2,
+        micPeakLevel = stage.micPeakLevel,
+        micRmsLevel = stage.micRmsLevel,
+        micStatus = stage.micStatus,
+        micLevelFlow = stage.micLevelFlow,
+        micRmsFlow = stage.micRmsFlow,
+        isMicRunningProvider = stage.isMicRunningProvider,
+        battleS1VoicedFrames = stage.battleS1VoicedFrames,
+        battleS1MatchedFrames = stage.battleS1MatchedFrames,
+        battleS2VoicedFrames = stage.battleS2VoicedFrames,
+        battleS2MatchedFrames = stage.battleS2MatchedFrames,
+        isMelodyGuideOn = stage.isMelodyGuideOn,
+        melodyGuideMode = stage.melodyGuideMode,
+        customMelodyVolume = stage.customMelodyVolume,
+        onCustomMelodyVolumeChange = stage.onCustomMelodyVolumeChangeLandscape,
+        onMelodyGuideModeChange = { newMode ->
+            stage.applyPlaybackModifications(stage.currentKey, stage.currentTempo, newMode, stage.customMelodyVolume)
+        },
+        scoringDifficulty = stage.scoringDifficulty,
+        onScoringDifficultyChange = stage.onScoringDifficultyChangeLandscape,
+        accompanimentVolume = stage.playbackVolume,
+        onAccompanimentVolumeChange = { newVol -> stage.midiPlayer.setVolume(newVol) },
+        onEchoLevelChange = stage.onEchoLevelChange,
+        onMicVolumeChange = stage.onMicVolumeChange,
+        onToggleMic = stage.onToggleMic,
+        isMicEnabled = stage.isMicEnabled,
+        micVolume = stage.micVolume,
+        echoLevel = stage.echoLevel,
+        midiReverbLevel = midiReverbLevel,
+        onMidiReverbLevelChange = onMidiReverbLevelChange,
+        isVocalDuckingEnabled = stage.isVocalDuckingEnabled,
+        onToggleVocalDucking = stage.onToggleVocalDucking,
+        reservedQueue = stage.libraryQueue,
+        allSongs = stage.allSongs,
+        onSearchSongs = stage.onSearchSongs,
+        soundFontManager = stage.soundFontManager,
+        synthEngineType = stage.synthEngineType,
+        onSynthEngineChange = stage.onSynthEngineChange,
+        bassMidiGain = stage.bassMidiGain,
+        onBassMidiGainChange = stage.onBassMidiGainChange,
+        rustTelemetry = stage.rustTelemetry,
+        onRustMaxPolyphonyChange = stage.onRustMaxPolyphonyChange,
+        onRustBufferProfileChange = stage.onRustBufferProfileChange,
+        onRustSampleRateChange = stage.onRustSampleRateChange,
+        onRustAudioPanic = stage.onRustAudioPanic,
+        lyricSettingsManager = stage.lyricSettingsManager,
+        serverUrl = stage.serverUrl,
+        onAdminPasswordClick = stage.onAdminPasswordClick,
+        isScanningUsb = stage.isScanningUsb,
+        isExportingSongbook = stage.isExportingSongbook,
+        usbScanStatusText = stage.usbScanStatusText,
+        onScanUsbStorage = stage.onScanUsbStorage,
+        onExportSongbook = stage.onExportSongbook,
+        onLyricSettingsChange = stage.onLyricSettingsChange,
+        onPlayQueueSong = { song ->
+            stage.songLibraryManager.removeFromQueueById(song.id)
+            stage.playSongItem(song)
+        },
+        onRemoveQueueIndex = { idx -> stage.songLibraryManager.removeFromQueue(idx) },
+        onClearQueue = { stage.songLibraryManager.clearQueue() },
+        onCycleBgv = stage.onCycleBgv,
+        onDigitPress = stage.onDigitPress,
+        onPlayEnterPress = {
+            if (stage.dialBuffer.isNotEmpty()) {
+                stage.commitDialAction(true)
+            } else if (stage.selectedMidi == null) {
+                val next = stage.songLibraryManager.popNextQueuedSong()
+                if (next != null) {
+                    stage.playSongItem(next)
+                } else {
+                    stage.onOpenAllSongs()
+                }
+            } else {
+                stage.midiPlayer.togglePlayPause()
+            }
+        },
+        onRecordPress = stage.onRecordPress,
+        isRecording = stage.isRecording,
+        onCheerPress = stage.onRecordPress,
+        onReservePress = {
+            if (stage.dialBuffer.isNotEmpty()) {
+                stage.commitDialAction(false)
+            } else {
+                stage.onOpenRsvList()
+            }
+        },
+        onCancelPress = stage.onCancelDial,
+        onPlayFirstReserved = {
+            val next = stage.songLibraryManager.popNextQueuedSong()
+            if (next != null) {
+                stage.playSongItem(next)
+            }
+        },
+        onBgvPress = stage.onCycleBgv,
+        bgvButtonText = stage.bgvButtonText,
+        onSearchPress = stage.onOpenAllSongs,
+        onKeyChange = { delta ->
+            val newKey = (stage.currentKey + delta).coerceIn(-6, 6)
+            stage.applyKeyOrTempoChange(newKey, stage.currentTempo)
+        },
+        onTempoChange = { delta ->
+            val newTempo = (stage.currentTempo + delta).coerceIn(-5, 5)
+            stage.applyKeyOrTempoChange(stage.currentKey, newTempo)
+        },
+        onMelodyToggle = {
+            val nextMode = stage.melodyGuideMode.next()
+            stage.applyPlaybackModifications(stage.currentKey, stage.currentTempo, nextMode, stage.customMelodyVolume)
+        },
+        onPlayPauseToggle = { stage.onPlayPauseToggle(true) },
+        onStop = stage.onStop,
+        lyrics = stage.lyrics,
+        activeLyricIndex = stage.activeLyricIndex,
+        currentPositionMs = stage.playbackState.currentPositionMs,
+        onSeekToLine = stage.onSeekToLine,
+        onNextLyric = stage.onNextLyric,
+        onPreviousLyric = stage.onPreviousLyric,
+        lyricSettings = stage.lyricSettings,
+        lyricFontFamily = stage.lyricFontFamily,
+        isSongIntroSplashVisible = stage.isSongIntroSplashVisible,
+        lyricsVisibilityAlpha = stage.lyricsVisibilityAlpha,
+        songArtist = stage.songArtist,
+        currentSingerName = stage.currentSingerName,
+        is10FootStageModeEnabled = stage.is10FootStageModeEnabled,
+        onToggle10FootStageMode = { stage.onToggle10FootStageMode(true) },
+        concertFontScale = stage.concertFontScale,
+        onConcertFontScaleChange = stage.onConcertFontScaleChange,
+        bgvDimmerLevel = stage.bgvDimmerLevel,
+        onBgvDimmerLevelChange = stage.onBgvDimmerLevelChange,
+        instrumentalCountdownState = stage.instrumentalCountdownState,
+        countdownManager = stage.countdownManager,
+        onLeaderboardClick = stage.onOpenLeaderboard,
+        onRouletteClick = stage.onOpenRoulette,
+        activeDare = stage.activeDare,
+        isLyricScrimEnabled = stage.isLyricScrimEnabled
+    )
+}
+
+@Composable
+private fun KaraokePortraitStageHost(
+    stage: KaraokeStageSharedParams,
+    activeVideoBackground: VideoBackgroundInfo?,
+    isAnyDialogOpen: Boolean,
+    onBgvAutoLoopEnded: () -> Unit,
+    onProgressChange: (Float) -> Unit,
+    onMuteToggle: () -> Unit,
+    playPauseFocusRequester: FocusRequester,
+    onOpenFilePicker: () -> Unit
+) {
+    KaraokePortraitLayout(
+        midiMetadata = stage.selectedMidi,
+        playbackState = stage.playbackState,
+        videoUri = activeVideoBackground?.uri,
+        isVideoMuted = activeVideoBackground?.isMuted ?: true,
+        bgvDimmerLevel = stage.bgvDimmerLevel,
+        onBgvDimmerLevelChange = stage.onBgvDimmerLevelChange,
+        isAnyDialogOpen = isAnyDialogOpen,
+        allSongs = stage.allSongs,
+        onSearchSongs = stage.onSearchSongs,
+        soundFontManager = stage.soundFontManager,
+        synthEngineType = stage.synthEngineType,
+        onSynthEngineChange = stage.onSynthEngineChange,
+        bassMidiGain = stage.bassMidiGain,
+        onBassMidiGainChange = stage.onBassMidiGainChange,
+        rustTelemetry = stage.rustTelemetry,
+        onRustMaxPolyphonyChange = stage.onRustMaxPolyphonyChange,
+        onRustBufferProfileChange = stage.onRustBufferProfileChange,
+        onRustSampleRateChange = stage.onRustSampleRateChange,
+        onRustAudioPanic = stage.onRustAudioPanic,
+        lyricSettingsManager = stage.lyricSettingsManager,
+        serverUrl = stage.serverUrl,
+        onAdminPasswordClick = stage.onAdminPasswordClick,
+        isScanningUsb = stage.isScanningUsb,
+        isExportingSongbook = stage.isExportingSongbook,
+        usbScanStatusText = stage.usbScanStatusText,
+        onScanUsbStorage = stage.onScanUsbStorage,
+        onExportSongbook = stage.onExportSongbook,
+        onLyricSettingsChange = stage.onLyricSettingsChange,
+        onSettingsClick = stage.onOpenSettings,
+        queueCount = stage.libraryQueue.size,
+        nextQueuedSong = stage.libraryQueue.firstOrNull(),
+        dialBuffer = stage.dialBuffer,
+        dialSongPreview = stage.dialSongPreview,
+        currentKey = stage.currentKey,
+        currentTempo = stage.currentTempo,
+        battleVotes1 = stage.battleVotes1,
+        battleVotes2 = stage.battleVotes2,
+        currentSongScore = stage.currentSongScore,
+        battleScore1 = stage.liveBattleScore1,
+        battleScore2 = stage.liveBattleScore2,
+        micPeakLevel = stage.micPeakLevel,
+        micRmsLevel = stage.micRmsLevel,
+        micStatus = stage.micStatus,
+        micLevelFlow = stage.micLevelFlow,
+        micRmsFlow = stage.micRmsFlow,
+        isMicRunningProvider = stage.isMicRunningProvider,
+        battleS1VoicedFrames = stage.battleS1VoicedFrames,
+        battleS1MatchedFrames = stage.battleS1MatchedFrames,
+        battleS2VoicedFrames = stage.battleS2VoicedFrames,
+        battleS2MatchedFrames = stage.battleS2MatchedFrames,
+        isMelodyGuideOn = stage.isMelodyGuideOn,
+        melodyGuideMode = stage.melodyGuideMode,
+        isPitchGuideEnabled = stage.isPitchGuideEnabled,
+        onTogglePitchGuide = { stage.onTogglePitchGuide(!stage.isPitchGuideEnabled) },
+        onEchoLevelChange = stage.onEchoLevelChange,
+        onMicVolumeChange = stage.onMicVolumeChange,
+        onToggleMic = stage.onToggleMic,
+        isMicEnabled = stage.isMicEnabled,
+        micVolume = stage.micVolume,
+        echoLevel = stage.echoLevel,
+        isVocalDuckingEnabled = stage.isVocalDuckingEnabled,
+        onToggleVocalDucking = stage.onToggleVocalDucking,
+        customMelodyVolume = stage.customMelodyVolume,
+        onCustomMelodyVolumeChange = { newVol ->
+            stage.applyPlaybackModifications(stage.currentKey, stage.currentTempo, stage.melodyGuideMode, newVol)
+        },
+        onMelodyGuideModeChange = { newMode ->
+            stage.applyPlaybackModifications(stage.currentKey, stage.currentTempo, newMode, stage.customMelodyVolume)
+        },
+        scoringDifficulty = stage.scoringDifficulty,
+        onScoringDifficultyChange = stage.onScoringDifficultyChangePortrait,
+        accompanimentVolume = stage.playbackVolume,
+        onAccompanimentVolumeChange = { newVol -> stage.midiPlayer.setVolume(newVol) },
+        is10FootStageModeEnabled = stage.is10FootStageModeEnabled,
+        onToggle10FootStageMode = { stage.onToggle10FootStageMode(false) },
+        concertFontScale = stage.concertFontScale,
+        onConcertFontScaleChange = stage.onConcertFontScaleChange,
+        onCycleBgv = stage.onCycleBgv,
+        onOpenLeaderboard = stage.onOpenLeaderboard,
+        reservedQueue = stage.libraryQueue,
+        onPlayQueueSong = { song -> stage.playSongItem(song) },
+        onRemoveQueueIndex = { idx ->
+            val song = stage.libraryQueue.getOrNull(idx)
+            if (song != null) {
+                stage.songLibraryManager.removeFromQueueById(song.id)
+            }
+        },
+        onClearQueue = { stage.songLibraryManager.clearQueue() },
+        melodyNotes = stage.transposedMelodyNotes,
+        singerPitch = stage.singerPitch,
+        pitchFlow = stage.pitchFlow,
+        onQrClick = stage.onOpenQr,
+        onDigitPress = stage.onDigitPress,
+        onPlayEnterPress = {
+            if (stage.dialBuffer.isNotEmpty()) {
+                stage.commitDialAction(true)
+            } else if (stage.selectedMidi == null) {
+                val next = stage.songLibraryManager.popNextQueuedSong()
+                if (next != null) {
+                    stage.playSongItem(next)
+                } else {
+                    stage.onOpenAllSongs()
+                }
+            } else {
+                stage.midiPlayer.togglePlayPause()
+            }
+        },
+        onRecordPress = stage.onRecordPress,
+        isRecording = stage.isRecording,
+        onCheerPress = stage.onRecordPress,
+        onReservePress = {
+            if (stage.dialBuffer.isNotEmpty()) {
+                stage.commitDialAction(false)
+            } else {
+                stage.onOpenRsvList()
+            }
+        },
+        onCancelPress = stage.onCancelDial,
+        onPlayFirstReserved = stage.onPlayFirstReservedPortrait,
+        onOpenRsvList = stage.onOpenRsvList,
+        onBgvPress = stage.onCycleBgv,
+        onBgvAutoLoopEnded = onBgvAutoLoopEnded,
+        bgvButtonText = stage.bgvButtonText,
+        onSearchPress = stage.onOpenAllSongs,
+        onKeyChange = { delta ->
+            val newKey = (stage.currentKey + delta).coerceIn(-6, 6)
+            stage.applyKeyOrTempoChange(newKey, stage.currentTempo)
+        },
+        onTempoChange = { delta ->
+            val newTempo = (stage.currentTempo + delta).coerceIn(-5, 5)
+            stage.applyKeyOrTempoChange(stage.currentKey, newTempo)
+        },
+        onMelodyToggle = {
+            val nextMode = stage.melodyGuideMode.next()
+            stage.applyPlaybackModifications(stage.currentKey, stage.currentTempo, nextMode, stage.customMelodyVolume)
+        },
+        onPlayPauseToggle = { stage.onPlayPauseToggle(false) },
+        onProgressChange = onProgressChange,
+        onMuteToggle = onMuteToggle,
+        onStop = stage.onStop,
+        lyrics = stage.lyrics,
+        activeLyricIndex = stage.activeLyricIndex,
+        currentPositionMs = stage.playbackState.currentPositionMs,
+        onSeekToLine = stage.onSeekToLine,
+        onNextLyric = stage.onNextLyric,
+        onPreviousLyric = stage.onPreviousLyric,
+        playPauseFocusRequester = playPauseFocusRequester,
+        onOpenFilePicker = onOpenFilePicker,
+        lyricSettings = stage.lyricSettings,
+        lyricFontFamily = stage.lyricFontFamily,
+        isSongIntroSplashVisible = stage.isSongIntroSplashVisible,
+        lyricsVisibilityAlpha = stage.lyricsVisibilityAlpha,
+        songArtist = stage.songArtist,
+        currentSingerName = stage.currentSingerName,
+        instrumentalCountdownState = stage.instrumentalCountdownState,
+        countdownManager = stage.countdownManager,
+        onLeaderboardClick = stage.onOpenLeaderboard,
+        onRouletteClick = stage.onOpenRoulette,
+        activeDare = stage.activeDare,
+        isLyricScrimEnabled = stage.isLyricScrimEnabled
+    )
+}
+
+@Composable
+private fun KaraokeSettingsModal(
+    activeSoundFont: SoundFontInfo,
+    synthEngineType: SynthesizerEngineType,
+    onSynthEngineChange: (SynthesizerEngineType) -> Unit,
+    bassMidiGain: Float,
+    onBassMidiGainChange: (Float) -> Unit,
+    rustTelemetry: RustAudioTelemetry,
+    onRustMaxPolyphonyChange: (Int) -> Unit,
+    onRustBufferProfileChange: (RustAudioBufferProfile) -> Unit,
+    onRustSampleRateChange: (Int) -> Unit,
+    onRustAudioPanic: () -> Unit,
+    soundFontManager: SoundFontManager,
+    lrcLabel: String,
+    lyricsData: LyricsData,
+    lyricSettings: LyricSettings,
+    lyricFontFamily: FontFamily,
+    isMicEnabled: Boolean,
+    micVolume: Float,
+    echoLevel: Float,
+    vocalPreset: VocalReverbPreset,
+    onVocalPresetChange: (VocalReverbPreset) -> Unit,
+    isNoiseGateEnabled: Boolean,
+    onNoiseGateToggle: (Boolean) -> Unit,
+    isTonePresenceEnabled: Boolean,
+    onTonePresenceToggle: (Boolean) -> Unit,
+    micPeakLevel: Float = 0f,
+    micLevelFlow: StateFlow<Float>? = null,
+    isPitchGuideEnabled: Boolean,
+    onTogglePitchGuide: (Boolean) -> Unit,
+    onToggleMic: (Boolean) -> Unit,
+    onMicVolumeChange: (Float) -> Unit,
+    onEchoLevelChange: (Float) -> Unit,
+    melodyGuideMode: MelodyGuideMode,
+    customMelodyVolume: Float,
+    playbackVolume: Float,
+    currentKey: Int,
+    currentTempo: Int,
+    applyPlaybackModifications: (Int, Int, MelodyGuideMode, Float) -> Unit,
+    onCustomMelodyVolumeChange: (Float) -> Unit,
+    midiPlayer: MidiAudioPlayer,
+    scoringDifficulty: ScoringDifficulty,
+    onScoringDifficultyChange: (ScoringDifficulty) -> Unit,
+    isScanningUsb: Boolean,
+    isExportingSongbook: Boolean,
+    usbScanStatusText: String?,
+    onScanUsbStorage: () -> Unit,
+    onExportSongbook: () -> Unit,
+    songLibraryManager: SongLibraryManager,
+    is10FootStageModeEnabled: Boolean,
+    onToggle10FootStageMode: (Boolean) -> Unit,
+    concertFontScale: Float,
+    onConcertFontScaleChange: (Float) -> Unit,
+    bgvDimmerLevel: Float,
+    onBgvDimmerLevelChange: (Float) -> Unit,
+    isLyricScrimEnabled: Boolean,
+    onToggleLyricScrim: (Boolean) -> Unit,
+    adminPassword: String,
+    onAdminPasswordChange: (String) -> Unit,
+    coroutineScope: CoroutineScope,
+    snackbarHostState: SnackbarHostState,
+    onOpenSoundFontBankList: () -> Unit,
+    onOpenLrcPicker: () -> Unit,
+    onOpenLyricsDialog: () -> Unit,
+    onOpenHighlightColorDialog: () -> Unit,
+    onOpenOutlineThicknessDialog: () -> Unit,
+    onOpenFontSizeDialog: () -> Unit,
+    onOpenFontSelectionDialog: () -> Unit,
+    onOpenLeaderboard: () -> Unit,
+    onDismissRequest: () -> Unit
+) {
+    KaraokeSettingsDialog(
+        activeSoundFont = activeSoundFont,
+        synthEngineType = synthEngineType,
+        onSynthEngineChange = onSynthEngineChange,
+        bassMidiGain = bassMidiGain,
+        onBassMidiGainChange = onBassMidiGainChange,
+        rustTelemetry = rustTelemetry,
+        onRustMaxPolyphonyChange = onRustMaxPolyphonyChange,
+        onRustBufferProfileChange = onRustBufferProfileChange,
+        onRustSampleRateChange = onRustSampleRateChange,
+        onRustAudioPanic = onRustAudioPanic,
+        onOpenSoundFontBankList = onOpenSoundFontBankList,
+        onRescanSoundFonts = {
+            val scanned = soundFontManager.scanBosSingSoundFonts()
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("SoundFonts rescanned (${scanned.size} .sf2 found in BosSing/SoundFonts)")
+            }
+        },
+        lrcLabel = lrcLabel,
+        hasLyrics = lyricsData.hasLyrics,
+        lyricsSource = lyricsData.source,
+        lyricCount = lyricsData.lines.size,
+        onOpenLrcPicker = onOpenLrcPicker,
+        onOpenLyricsDialog = onOpenLyricsDialog,
+        lyricSettings = lyricSettings,
+        lyricFontFamily = lyricFontFamily,
+        onOpenHighlightColorDialog = onOpenHighlightColorDialog,
+        onOpenOutlineThicknessDialog = onOpenOutlineThicknessDialog,
+        onOpenFontSizeDialog = onOpenFontSizeDialog,
+        onOpenFontSelectionDialog = onOpenFontSelectionDialog,
+        isMicEnabled = isMicEnabled,
+        micVolume = micVolume,
+        echoLevel = echoLevel,
+        vocalPreset = vocalPreset,
+        onVocalPresetChange = onVocalPresetChange,
+        isNoiseGateEnabled = isNoiseGateEnabled,
+        onNoiseGateToggle = onNoiseGateToggle,
+        isTonePresenceEnabled = isTonePresenceEnabled,
+        onTonePresenceToggle = onTonePresenceToggle,
+        micPeakLevel = micPeakLevel,
+        micLevelFlow = micLevelFlow,
+        isPitchGuideEnabled = isPitchGuideEnabled,
+        onTogglePitchGuide = onTogglePitchGuide,
+        onToggleMic = onToggleMic,
+        onMicVolumeChange = onMicVolumeChange,
+        onEchoLevelChange = onEchoLevelChange,
+        melodyGuideMode = melodyGuideMode,
+        customMelodyVolume = customMelodyVolume,
+        accompanimentVolume = playbackVolume,
+        onMelodyGuideModeChange = { newMode ->
+            applyPlaybackModifications(currentKey, currentTempo, newMode, customMelodyVolume)
+        },
+        onCustomMelodyVolumeChange = onCustomMelodyVolumeChange,
+        onCustomMelodyVolumeChangeFinished = {
+            if (melodyGuideMode == MelodyGuideMode.SOFT || melodyGuideMode == MelodyGuideMode.AUTO) {
+                applyPlaybackModifications(currentKey, currentTempo, melodyGuideMode, customMelodyVolume)
+            }
+        },
+        onAccompanimentVolumeChange = { newVol -> midiPlayer.setVolume(newVol) },
+        scoringDifficulty = scoringDifficulty,
+        onScoringDifficultyChange = onScoringDifficultyChange,
+        isScanningUsb = isScanningUsb,
+        isExportingSongbook = isExportingSongbook,
+        usbScanStatusText = usbScanStatusText,
+        onScanUsbStorage = onScanUsbStorage,
+        onExportSongbook = onExportSongbook,
+        onSyncUserSongs = {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("Scanning /sdcard/BosSing/Songs & User folders...")
+                val result = songLibraryManager.syncUserSongs(cleanOrphaned = true)
+                val msg = if (result.addedCount > 0) {
+                    "User Songs Synced: +${result.addedCount} new songs added (${result.totalUserSongs} total)!"
+                } else if (result.removedCount > 0) {
+                    "User Songs Synced: ${result.removedCount} deleted songs cleaned (${result.totalUserSongs} total)."
+                } else {
+                    "User Songs Synced: ${result.totalUserSongs} songs up to date in /sdcard/BosSing/Songs."
+                }
+                snackbarHostState.showSnackbar(msg)
+            }
+        },
+        is10FootStageModeEnabled = is10FootStageModeEnabled,
+        onToggle10FootStageMode = onToggle10FootStageMode,
+        concertFontScale = concertFontScale,
+        onConcertFontScaleChange = onConcertFontScaleChange,
+        bgvDimmerLevel = bgvDimmerLevel,
+        onBgvDimmerLevelChange = onBgvDimmerLevelChange,
+        isLyricScrimEnabled = isLyricScrimEnabled,
+        onToggleLyricScrim = onToggleLyricScrim,
+        onOpenLeaderboard = onOpenLeaderboard,
+        adminPassword = adminPassword,
+        onAdminPasswordChange = onAdminPasswordChange,
+        onDismissRequest = onDismissRequest
+    )
+}
+
+@Composable
+private fun BosSingAutoDownloaderModal(
+    context: Context,
+    coroutineScope: CoroutineScope,
+    karaokePrefs: SharedPreferences,
+    activeDownloadId: Long,
+    onActiveDownloadIdChange: (Long) -> Unit,
+    isDownloadInProgress: Boolean,
+    onIsDownloadInProgressChange: (Boolean) -> Unit,
+    isZipExtracting: Boolean,
+    isExtractionComplete: Boolean,
+    onIsExtractionCompleteChange: (Boolean) -> Unit,
+    isDownloadFailed: Boolean,
+    onIsDownloadFailedChange: (Boolean) -> Unit,
+    downloadErrorMessage: String,
+    onDownloadErrorMessageChange: (String) -> Unit,
+    extractingCurrentFile: String,
+    extractingProgressPct: Int,
+    extractedSongsCount: Int,
+    isDownloadingOrUnpacking: Boolean,
+    onIsDownloadingOrUnpackingChange: (Boolean) -> Unit,
+    onDownloadStartTimeMsChange: (Long) -> Unit,
+    directDownloadPct: Int,
+    onDirectDownloadPctChange: (Int) -> Unit,
+    directDownloadedMbStr: String,
+    onDirectDownloadedMbStrChange: (String) -> Unit,
+    directTotalMbStr: String,
+    onDirectTotalMbStrChange: (String) -> Unit,
+    hasStoragePermission: Boolean,
+    executeExtraction: (java.io.File?) -> Unit,
+    onSelectLocalZip: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    BosSingAutoDownloaderDialog(
+        downloadId = activeDownloadId,
+        isDownloading = isDownloadInProgress || isDownloadingOrUnpacking,
+        isExtracting = isZipExtracting,
+        isComplete = isExtractionComplete,
+        isFailed = isDownloadFailed,
+        errorMessage = downloadErrorMessage,
+        extractingFileName = extractingCurrentFile,
+        extractingProgressPct = extractingProgressPct,
+        extractedSongsCount = extractedSongsCount,
+        targetStoragePath = com.example.midikaraokeplayer.util.GDriveDownloaderManager.getTargetStorageDisplayPath(context),
+        directProgressPct = directDownloadPct,
+        directDownloadedMbStr = directDownloadedMbStr,
+        directTotalMbStr = directTotalMbStr,
+        hasStoragePermission = hasStoragePermission,
+        onRequestPermission = {
+            com.example.midikaraokeplayer.util.GDriveDownloaderManager.requestAllFilesAccess(context)
+        },
+        onStartDownload = {
+            onIsDownloadingOrUnpackingChange(true)
+            onIsDownloadInProgressChange(true)
+            onIsDownloadFailedChange(false)
+            onIsExtractionCompleteChange(false)
+            onDownloadErrorMessageChange("")
+            onDirectDownloadPctChange(0)
+            onDirectDownloadedMbStrChange("0 MB")
+            onDirectTotalMbStrChange("-- MB")
+            karaokePrefs.edit().putBoolean("is_downloading_active", true).apply()
+            onDownloadStartTimeMsChange(System.currentTimeMillis() - 2000L)
+
+            coroutineScope.launch(Dispatchers.IO) {
+                val downloadedFile = com.example.midikaraokeplayer.util.GDriveDownloaderManager.downloadDirectWithProgress(
+                    context = context,
+                    onProgress = { bytesRead, totalBytes, pct ->
+                        onDirectDownloadPctChange(pct)
+                        val dMb = (bytesRead / (1024.0 * 1024.0))
+                        val tMb = (totalBytes / (1024.0 * 1024.0))
+                        onDirectDownloadedMbStrChange(String.format(java.util.Locale.US, "%.1f MB", dMb))
+                        if (tMb > 0) onDirectTotalMbStrChange(String.format(java.util.Locale.US, "%.1f MB", tMb))
+                    }
+                )
+
+                onIsDownloadInProgressChange(false)
+                if (downloadedFile != null && downloadedFile.exists() && downloadedFile.length() > 50_000_000L) {
+                    executeExtraction(downloadedFile)
+                } else {
+                    coroutineScope.launch(Dispatchers.Main) {
+                        val sysId = com.example.midikaraokeplayer.util.GDriveDownloaderManager.startNativeDownload(context)
+                        if (sysId > 0L) {
+                            onActiveDownloadIdChange(sysId)
+                            onIsDownloadInProgressChange(true)
+                            com.example.midikaraokeplayer.util.DownloadStateStore.setDownloading(context, sysId, true)
+                        } else {
+                            onIsDownloadingOrUnpackingChange(false)
+                            onIsDownloadFailedChange(true)
+                            onDownloadErrorMessageChange("Could not complete download from Google Drive. Please check your network connection.")
+                        }
+                    }
+                }
+            }
+        },
+        onSelectLocalZip = onSelectLocalZip,
+        onRetry = {
+            onIsDownloadFailedChange(false)
+            onDownloadErrorMessageChange("")
+            onIsDownloadingOrUnpackingChange(true)
+            onIsDownloadInProgressChange(true)
+            onDirectDownloadPctChange(0)
+            onDirectDownloadedMbStrChange("0 MB")
+            onDirectTotalMbStrChange("-- MB")
+            karaokePrefs.edit().putBoolean("is_downloading_active", true).apply()
+            onDownloadStartTimeMsChange(System.currentTimeMillis() - 2000L)
+
+            coroutineScope.launch(Dispatchers.IO) {
+                val downloadedFile = com.example.midikaraokeplayer.util.GDriveDownloaderManager.downloadDirectWithProgress(
+                    context = context,
+                    onProgress = { bytesRead, totalBytes, pct ->
+                        onDirectDownloadPctChange(pct)
+                        val dMb = (bytesRead / (1024.0 * 1024.0))
+                        val tMb = (totalBytes / (1024.0 * 1024.0))
+                        onDirectDownloadedMbStrChange(String.format(java.util.Locale.US, "%.1f MB", dMb))
+                        if (tMb > 0) onDirectTotalMbStrChange(String.format(java.util.Locale.US, "%.1f MB", tMb))
+                    }
+                )
+
+                onIsDownloadInProgressChange(false)
+                if (downloadedFile != null && downloadedFile.exists() && downloadedFile.length() > 50_000_000L) {
+                    executeExtraction(downloadedFile)
+                } else {
+                    onIsDownloadingOrUnpackingChange(false)
+                    onIsDownloadFailedChange(true)
+                    onDownloadErrorMessageChange("Retry download failed. Please verify internet connectivity or import local BosSing.zip.")
+                }
+            }
+        },
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+private fun KaraokeSecondaryDialogs(
+    showChangePassDialog: Boolean,
+    onDismissChangePass: () -> Unit,
+    adminPassword: String,
+    onAdminPasswordSaved: (String) -> Unit,
+    showHighlightColorDialog: Boolean,
+    onDismissHighlightColor: () -> Unit,
+    showOutlineThicknessDialog: Boolean,
+    onDismissOutlineThickness: () -> Unit,
+    showFontSizeDialog: Boolean,
+    onDismissFontSize: () -> Unit,
+    showFontSelectionDialog: Boolean,
+    onDismissFontSelection: () -> Unit,
+    lyricSettings: LyricSettings,
+    lyricFontFamily: FontFamily,
+    lyricSettingsManager: LyricSettingsManager,
+    onShowSnackbar: (String) -> Unit,
+    showQrRemoteDialog: Boolean,
+    onDismissQrRemote: () -> Unit,
+    serverUrl: String,
+    cachedQrBitmap: Bitmap?,
+    showSoundFontDialog: Boolean,
+    onDismissSoundFont: () -> Unit,
+    soundFontManager: SoundFontManager,
+    activeSoundFont: SoundFontInfo,
+    onActiveSoundFontChanged: (SoundFontInfo) -> Unit,
+    rustTelemetry: RustAudioTelemetry,
+    midiPlayer: MidiAudioPlayer,
+    showVideoDialog: Boolean,
+    onDismissVideo: () -> Unit,
+    activeVideoBackground: VideoBackgroundInfo?,
+    onOpenVideoPicker: () -> Unit,
+    onToggleVideoMute: (Boolean) -> Unit,
+    onClearVideo: () -> Unit,
+    showLyricsDialog: Boolean,
+    onDismissLyrics: () -> Unit,
+    lyricsData: LyricsData,
+    onOpenLrcPicker: () -> Unit,
+    lyricsManager: LyricsManager,
+    showScoreDialog: Boolean,
+    libraryQueue: List<SongItem>,
+    currentPlayingSingerName: String?,
+    currentSongScore: Int,
+    battleS1VoicedFrames: Int,
+    battleS1MatchedFrames: Int,
+    battleS2VoicedFrames: Int,
+    battleS2MatchedFrames: Int,
+    scoringDifficulty: ScoringDifficulty,
+    battleVotes1: Int,
+    battleVotes2: Int,
+    liveBattleScore1: Int,
+    liveBattleScore2: Int,
+    scoredSongTitle: String,
+    currentPlayingArtist: String,
+    leaderboardManager: LeaderboardManager,
+    crowdRatingManager: CrowdRatingManager,
+    currentActivePartyDare: RouletteDare?,
+    onOpenLeaderboardFromScore: () -> Unit,
+    onFinishScoreAndAdvance: () -> Unit,
+    showLeaderboardDialog: Boolean,
+    onDismissLeaderboard: () -> Unit,
+    leaderboardEntries: List<com.example.midikaraokeplayer.model.LeaderboardEntry>,
+    selectedMidiTitle: String?,
+    showSongLibraryDialog: Boolean,
+    onDismissSongLibrary: () -> Unit,
+    songLibraryManager: SongLibraryManager,
+    songLibraryInitialTab: SongLibraryTab,
+    onSelectSongToPlay: (SongItem) -> Unit,
+    onAddNewSongClick: () -> Unit,
+    onScanFolderClick: () -> Unit,
+    activeError: String?,
+    onDismissActiveError: () -> Unit
+) {
+    if (showChangePassDialog) {
+        var newPassInput by remember { mutableStateOf(adminPassword) }
+        var passErrorMsg by remember { mutableStateOf("") }
+        val inputFocusRequester = remember { FocusRequester() }
+
+        LaunchedEffect(Unit) {
+            delay(150)
+            try { inputFocusRequester.requestFocus() } catch (_: Exception) {}
+        }
+
+        AlertDialog(
+            onDismissRequest = onDismissChangePass,
+            containerColor = KaraokeSurfaceVariant,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier
+                .widthIn(max = 380.dp)
+                .border(1.5.dp, NeonGold, RoundedCornerShape(18.dp)),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Filled.Lock, contentDescription = null, tint = NeonGold, modifier = Modifier.size(22.dp))
+                    Text(
+                        text = "Change Host Admin Password",
+                        color = NeonGold,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Set a new password for full web remote host access (Master Volume, Clear Queue, Skip, Stop):",
+                        color = SoftWhite.copy(alpha = 0.8f),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+
+                    OutlinedTextField(
+                        value = newPassInput,
+                        onValueChange = {
+                            newPassInput = it
+                            passErrorMsg = ""
+                        },
+                        label = { Text("Host Password", color = CoolGray) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = NeonGold,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                            cursorColor = NeonGold
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(inputFocusRequester)
+                    )
+
+                    if (passErrorMsg.isNotEmpty()) {
+                        Text(
+                            text = passErrorMsg,
+                            color = NeonPink,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Text(
+                        text = "Default password: BosSingAdmin",
+                        color = TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = newPassInput.trim()
+                        if (trimmed.length < 4) {
+                            passErrorMsg = "Password must be at least 4 characters"
+                        } else {
+                            onAdminPasswordSaved(trimmed)
+                            onDismissChangePass()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonGold,
+                        contentColor = Color.Black
+                    ),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("SAVE", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissChangePass) {
+                    Text("CANCEL", color = TextMuted, fontSize = 12.sp)
+                }
+            }
+        )
+    }
+
+    if (showHighlightColorDialog) {
+        LyricHighlightColorDialog(
+            initialColorHex = lyricSettings.highlightColorHex,
+            outlineThickness = lyricSettings.outlineThickness,
+            fontFamily = lyricFontFamily,
+            fontSize = lyricSettings.fontSizePortrait,
+            onColorSelected = { newHex ->
+                lyricSettingsManager.updateHighlightColor(newHex)
+                onShowSnackbar("Highlight Color: $newHex")
+            },
+            onDismissRequest = onDismissHighlightColor
+        )
+    }
+
+    if (showOutlineThicknessDialog) {
+        LyricOutlineThicknessDialog(
+            initialThickness = lyricSettings.outlineThickness,
+            highlightColor = lyricSettings.highlightColor,
+            fontFamily = lyricFontFamily,
+            fontSize = lyricSettings.fontSizePortrait,
+            onThicknessSaved = { newThickness ->
+                lyricSettingsManager.updateOutlineThickness(newThickness)
+                onShowSnackbar("Outline: $newThickness px")
+            },
+            onDismissRequest = onDismissOutlineThickness
+        )
+    }
+
+    if (showFontSizeDialog) {
+        LyricFontSizeDialog(
+            initialPortraitSize = lyricSettings.fontSizePortrait,
+            initialLandscapeSize = lyricSettings.fontSizeLandscape,
+            fontFamily = lyricFontFamily,
+            outlineThickness = lyricSettings.outlineThickness,
+            highlightColor = lyricSettings.highlightColor,
+            onSizesSaved = { pSize, lSize ->
+                lyricSettingsManager.updateFontSizes(pSize, lSize)
+                onShowSnackbar("Font Sizes: Portrait $pSize / Landscape $lSize")
+            },
+            onDismissRequest = onDismissFontSize
+        )
+    }
+
+    if (showFontSelectionDialog) {
+        LyricFontSelectionDialog(
+            currentFontId = lyricSettings.fontId,
+            availableFonts = remember { lyricSettingsManager.scanAvailableFonts() },
+            onRescanRequested = { lyricSettingsManager.scanAvailableFonts() },
+            outlineThickness = lyricSettings.outlineThickness,
+            highlightColor = lyricSettings.highlightColor,
+            fontSize = lyricSettings.fontSizePortrait,
+            fontResolver = { fontOption -> lyricSettingsManager.resolveFontFamilyForOption(fontOption) },
+            onFontSelected = { selectedFont ->
+                lyricSettingsManager.updateFont(selectedFont)
+                onShowSnackbar("Lyric Font: ${selectedFont.displayName}")
+            },
+            onDismissRequest = onDismissFontSelection
+        )
+    }
+
+    if (showQrRemoteDialog) {
+        KaraokeQrRemoteDialog(
+            serverUrl = serverUrl,
+            adminPassword = adminPassword,
+            cachedBitmap = cachedQrBitmap,
+            onDismissRequest = onDismissQrRemote
+        )
+    }
+
+    if (showSoundFontDialog) {
+        var sfList by remember { mutableStateOf(soundFontManager.getAvailableSoundFonts()) }
+        var secSf by remember { mutableStateOf(soundFontManager.getSecondarySoundFont()) }
+        SoundFontSelectionDialog(
+            availableSoundFonts = sfList,
+            activeSoundFont = activeSoundFont,
+            secondarySoundFont = secSf,
+            isLoadingSoundFont = rustTelemetry.isSoundFontLoading,
+            loadingSoundFontName = rustTelemetry.loadingSoundFontName,
+            onRescan = {
+                sfList = soundFontManager.getAvailableSoundFonts()
+                val count = sfList.count { it.source == SoundFontSource.CUSTOM_EXTERNAL }
+                onShowSnackbar("SoundFonts rescanned ($count .sf2 found)")
+            },
+            onSelectSoundFont = { selected ->
+                soundFontManager.setActiveSoundFont(selected)
+                onActiveSoundFontChanged(selected)
+                onShowSnackbar("Primary .sf2: ${selected.name}")
+            },
+            onSelectSecondarySoundFont = { selectedSec ->
+                soundFontManager.setSecondarySoundFont(selectedSec)
+                secSf = selectedSec
+                midiPlayer.secondarySoundFont = selectedSec
+                onShowSnackbar(
+                    if (selectedSec != null) "HD Layer: ${selectedSec.name}" else "HD Layer disabled"
+                )
+            },
+            onDismiss = onDismissSoundFont
+        )
+    }
+
+    if (showVideoDialog) {
+        BackgroundVideoDialog(
+            activeVideo = activeVideoBackground,
+            onSelectVideoClick = onOpenVideoPicker,
+            onToggleMute = onToggleVideoMute,
+            onClearVideo = onClearVideo,
+            onDismiss = onDismissVideo
+        )
+    }
+
+    if (showLyricsDialog) {
+        LyricsDialog(
+            lyricsData = lyricsData,
+            onLoadLrcClick = onOpenLrcPicker,
+            onAdjustOffset = { deltaMs -> lyricsManager.adjustOffset(deltaMs) },
+            onClearLyrics = {
+                lyricsManager.clearLyrics()
+                onDismissLyrics()
+                onShowSnackbar("Lyrics cleared.")
+            },
+            onDismiss = onDismissLyrics
+        )
+    }
+
+    if (showScoreDialog) {
+        val nextInQueue = libraryQueue.firstOrNull()
+        val activeBattle = BattleHelper.parseBattleSingers(currentPlayingSingerName)?.let {
+            val finalS1 = if (currentSongScore == 0) 0 else BattleHelper.computeFinalSingerScore(battleS1VoicedFrames, battleS1MatchedFrames, scoringDifficulty).let { s -> if (s > 0) s else liveBattleScore1 }
+            val finalS2 = if (currentSongScore == 0) 0 else BattleHelper.computeFinalSingerScore(battleS2VoicedFrames, battleS2MatchedFrames, scoringDifficulty).let { s -> if (s > 0) s else liveBattleScore2 }
+            BattleHelper.calculateBattleMatch(
+                singer1 = it.first,
+                singer2 = it.second,
+                baseScore = currentSongScore,
+                votes1 = battleVotes1,
+                votes2 = battleVotes2,
+                score1Base = finalS1,
+                score2Base = finalS2
+            )
+        }
+        KaraokeScoreDialog(
+            score = currentSongScore,
+            songTitle = scoredSongTitle,
+            hasNextSong = nextInQueue != null,
+            nextSongTitle = nextInQueue?.title,
+            nextSingerName = nextInQueue?.reservedBy,
+            isHighScore = leaderboardManager.isHighScore(currentSongScore),
+            initialSingerName = currentPlayingSingerName,
+            crowdRatingAverage = crowdRatingManager.averageRating.takeIf { crowdRatingManager.voteCount > 0 },
+            crowdRatingCount = crowdRatingManager.voteCount,
+            crowdRatingPraise = crowdRatingManager.audiencePraiseLabel,
+            rouletteChallengeTitle = currentActivePartyDare?.title,
+            rouletteDare = currentActivePartyDare?.penaltyDesc,
+            rouletteTargetScore = currentActivePartyDare?.targetScore,
+            battleMatch = activeBattle,
+            isDuetBattle = activeBattle != null,
+            duetSinger1Name = activeBattle?.singer1 ?: "Singer 1",
+            duetSinger2Name = activeBattle?.singer2 ?: "Singer 2",
+            duetScore1 = activeBattle?.score1 ?: currentSongScore,
+            duetScore2 = activeBattle?.score2 ?: currentSongScore,
+            onSaveScore = { singerName ->
+                val nameToSave = if (activeBattle != null) {
+                    "${activeBattle.winnerName} 👑 (vs ${activeBattle.loserName})"
+                } else singerName
+                val scoreToSave = if (activeBattle != null) activeBattle.winnerScore else currentSongScore
+                leaderboardManager.addScore(
+                    singerName = nameToSave,
+                    songTitle = scoredSongTitle,
+                    songArtist = currentPlayingArtist,
+                    score = scoreToSave,
+                    difficulty = scoringDifficulty,
+                    crowdRating = crowdRatingManager.averageRating.takeIf { crowdRatingManager.voteCount > 0 },
+                    crowdRatingCount = crowdRatingManager.voteCount
+                )
+                onShowSnackbar("Saved $nameToSave ($scoreToSave pts) to Hall of Fame!")
+            },
+            onOpenLeaderboard = onOpenLeaderboardFromScore,
+            onNextSong = onFinishScoreAndAdvance,
+            onDismiss = onFinishScoreAndAdvance
+        )
+    }
+
+    if (showLeaderboardDialog) {
+        KaraokeLeaderboardDialog(
+            entries = leaderboardEntries,
+            currentSongTitle = selectedMidiTitle ?: scoredSongTitle,
+            onResetAll = { leaderboardManager.clearLeaderboard() },
+            onDismissRequest = onDismissLeaderboard
+        )
+    }
+
+    if (showSongLibraryDialog) {
+        SongLibraryDialog(
+            libraryManager = songLibraryManager,
+            initialTab = songLibraryInitialTab,
+            onDismissRequest = onDismissSongLibrary,
+            onSelectSongToPlay = onSelectSongToPlay,
+            onAddNewSongClick = onAddNewSongClick,
+            onScanFolderClick = onScanFolderClick
+        )
+    }
+
+    if (activeError != null) {
+        AlertDialog(
+            onDismissRequest = onDismissActiveError,
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.ErrorOutline,
+                    contentDescription = "Error",
+                    tint = NeonPink,
+                    modifier = Modifier.size(36.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "MIDI Notice",
+                    color = TextWhite,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = activeError,
+                    color = TextMuted,
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissActiveError) {
+                    Text(
+                        text = "Dismiss",
+                        color = NeonCyan,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            containerColor = KaraokeSurfaceVariant,
+            shape = RoundedCornerShape(16.dp)
+        )
     }
 }
 
@@ -4283,6 +5029,7 @@ private fun KaraokePortraitLayout(
     onMidiReverbLevelChange: (Float) -> Unit = {},
     melodyNotes: List<MelodyNote> = emptyList(),
     singerPitch: PitchResult? = null,
+    pitchFlow: StateFlow<PitchResult?>? = null,
     battleVotes1: Int = 0,
     battleVotes2: Int = 0,
     currentSongScore: Int = 0,
@@ -4291,6 +5038,9 @@ private fun KaraokePortraitLayout(
     micPeakLevel: Float = 0f,
     micRmsLevel: Float = 0f,
     micStatus: String = "ACTIVE",
+    micLevelFlow: StateFlow<Float>? = null,
+    micRmsFlow: StateFlow<Float>? = null,
+    isMicRunningProvider: (() -> Boolean)? = null,
     battleS1VoicedFrames: Int = 0,
     battleS1MatchedFrames: Int = 0,
     battleS2VoicedFrames: Int = 0,
@@ -4488,12 +5238,14 @@ private fun KaraokePortraitLayout(
                             }
                         }
                     } else {
-                        val parsedBattlePortrait = currentSingerName?.let { BattleHelper.parseBattleSingers(it) }
+                        val parsedBattlePortrait = remember(currentSingerName) {
+                            currentSingerName?.let { BattleHelper.parseBattleSingers(it) }
+                        }
                         val portraitTargetIdx = if (lyrics.isNotEmpty()) {
-                            val effPos = playbackState.currentPositionMs + 3000L
+                            val effPos = currentPositionMs + 3000L
                             lyrics.indexOfLast { it.timestampMs <= effPos }.coerceAtLeast(activeLyricIndex.coerceAtLeast(0)).coerceIn(0, lyrics.lastIndex)
                         } else 0
-                        val portraitTurn = com.example.midikaraokeplayer.ui.component.DuetStanzaResolver.resolveTurn(lyrics, portraitTargetIdx, playbackState.currentPositionMs)
+                        val portraitTurn = com.example.midikaraokeplayer.ui.component.DuetStanzaResolver.resolveTurn(lyrics, portraitTargetIdx, currentPositionMs)
                         val activeMatchPortrait = if (parsedBattlePortrait != null) {
                             BattleHelper.calculateBattleMatch(
                                 singer1 = parsedBattlePortrait.first,
@@ -4563,6 +5315,10 @@ private fun KaraokePortraitLayout(
                                 battleS2MatchedFrames = battleS2MatchedFrames,
                                 battleS2Score = activeMatchPortrait?.score2 ?: 0,
                                 currentSingerTurn = portraitTurn.name,
+                                pitchFlow = pitchFlow,
+                                micLevelFlow = micLevelFlow,
+                                micRmsFlow = micRmsFlow,
+                                isMicRunningProvider = isMicRunningProvider,
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -4599,7 +5355,8 @@ private fun KaraokePortraitLayout(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.47f),
+                .weight(0.47f)
+                .background(KaraokeDarkBackground),
             contentAlignment = Alignment.Center
         ) {
             KaraokeSideDrawer(
@@ -4718,6 +5475,7 @@ private fun KaraokeLandscapeLayout(
     onTogglePitchGuide: (Boolean) -> Unit = {},
     melodyNotes: List<MelodyNote> = emptyList(),
     singerPitch: PitchResult? = null,
+    pitchFlow: StateFlow<PitchResult?>? = null,
     battleVotes1: Int = 0,
     battleVotes2: Int = 0,
     currentSongScore: Int = 0,
@@ -4726,6 +5484,9 @@ private fun KaraokeLandscapeLayout(
     micPeakLevel: Float = 0f,
     micRmsLevel: Float = 0f,
     micStatus: String = "ACTIVE",
+    micLevelFlow: StateFlow<Float>? = null,
+    micRmsFlow: StateFlow<Float>? = null,
+    isMicRunningProvider: (() -> Boolean)? = null,
     battleS1VoicedFrames: Int = 0,
     battleS1MatchedFrames: Int = 0,
     battleS2VoicedFrames: Int = 0,
@@ -4934,12 +5695,14 @@ private fun KaraokeLandscapeLayout(
                     }
                 }
             } else {
-                val parsedBattleLandscape = currentSingerName?.let { BattleHelper.parseBattleSingers(it) }
+                val parsedBattleLandscape = remember(currentSingerName) {
+                    currentSingerName?.let { BattleHelper.parseBattleSingers(it) }
+                }
                 val landscapeTargetIdx = if (lyrics.isNotEmpty()) {
-                    val effPos = playbackState.currentPositionMs + 3000L
+                    val effPos = currentPositionMs + 3000L
                     lyrics.indexOfLast { it.timestampMs <= effPos }.coerceAtLeast(activeLyricIndex.coerceAtLeast(0)).coerceIn(0, lyrics.lastIndex)
                 } else 0
-                val landscapeTurn = com.example.midikaraokeplayer.ui.component.DuetStanzaResolver.resolveTurn(lyrics, landscapeTargetIdx, playbackState.currentPositionMs)
+                val landscapeTurn = com.example.midikaraokeplayer.ui.component.DuetStanzaResolver.resolveTurn(lyrics, landscapeTargetIdx, currentPositionMs)
                 val activeMatchLandscape = if (parsedBattleLandscape != null) {
                     BattleHelper.calculateBattleMatch(
                         singer1 = parsedBattleLandscape.first,
@@ -5007,6 +5770,10 @@ private fun KaraokeLandscapeLayout(
                         battleS2MatchedFrames = battleS2MatchedFrames,
                         battleS2Score = activeMatchLandscape?.score2 ?: 0,
                         currentSingerTurn = landscapeTurn.name,
+                        pitchFlow = pitchFlow,
+                        micLevelFlow = micLevelFlow,
+                        micRmsFlow = micRmsFlow,
+                        isMicRunningProvider = isMicRunningProvider,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = 24.dp, vertical = 8.dp)
@@ -5050,7 +5817,7 @@ private fun KaraokeLandscapeLayout(
                     artist = songArtist,
                     currentPositionFormatted = playbackState.currentPositionFormatted,
                     durationFormatted = playbackState.durationFormatted,
-                    progress = if (playbackState.durationMs > 0) playbackState.currentPositionMs.toFloat() / playbackState.durationMs else 0f,
+                    progress = playbackState.progress,
                     currentKey = currentKey,
                     currentTempo = currentTempo,
                     melodyGuideMode = melodyGuideMode,
@@ -5550,7 +6317,7 @@ private fun FloatingConcertStageHud(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(progress.coerceIn(0f, 1f))
+                    .fillMaxWidth(progress)
                     .fillMaxHeight()
                     .background(
                         Brush.horizontalGradient(
@@ -5982,6 +6749,7 @@ private fun KaraokeSettingsDialog(
     isTonePresenceEnabled: Boolean = true,
     onTonePresenceToggle: (Boolean) -> Unit = {},
     micPeakLevel: Float = 0f,
+    micLevelFlow: StateFlow<Float>? = null,
     isPitchGuideEnabled: Boolean = false,
     onTogglePitchGuide: (Boolean) -> Unit = {},
     onToggleMic: (Boolean) -> Unit = {},
@@ -6946,51 +7714,10 @@ private fun KaraokeSettingsDialog(
                                             }
 
                                             // Live Vocal VU Meter
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Text(
-                                                    text = "Live Vocal Level",
-                                                    color = TextWhite.copy(alpha = 0.85f),
-                                                    fontSize = 12.sp,
-                                                    modifier = Modifier.width(96.dp)
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .height(8.dp)
-                                                        .clip(RoundedCornerShape(4.dp))
-                                                        .background(Color(0xFF131A2C))
-                                                        .border(1.dp, Color(0xFF283750), RoundedCornerShape(4.dp))
-                                                ) {
-                                                    val animatedLevel by animateFloatAsState(
-                                                        targetValue = micPeakLevel.coerceIn(0f, 1f),
-                                                        animationSpec = tween(durationMillis = 60),
-                                                        label = "micVuAnim"
-                                                    )
-                                                    val barColor = when {
-                                                        animatedLevel > 0.80f -> Color(0xFFFF1744)
-                                                        animatedLevel > 0.40f -> Color(0xFFFFD700)
-                                                        else -> Color(0xFF00E676)
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxHeight()
-                                                            .fillMaxWidth(animatedLevel.coerceIn(0.01f, 1f))
-                                                            .background(barColor)
-                                                    )
-                                                }
-                                                Text(
-                                                    text = "${(micPeakLevel * 100).toInt()}%",
-                                                    color = if (micPeakLevel > 0.05f) Color(0xFF00E676) else TextMuted,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.width(36.dp),
-                                                    textAlign = TextAlign.End
-                                                )
-                                            }
+                                            LiveVocalVuMeterRow(
+                                                micLevelFlow = micLevelFlow,
+                                                fallbackPeak = micPeakLevel
+                                            )
 
                                             // Vocal Reverb Style Presets
                                             Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
@@ -8227,6 +8954,59 @@ private fun KaraokeSettingsDialog(
 }
 
 @Composable
+private fun LiveVocalVuMeterRow(
+    micLevelFlow: StateFlow<Float>?,
+    fallbackPeak: Float = 0f
+) {
+    val currentPeak = if (micLevelFlow != null) micLevelFlow.collectAsState().value else fallbackPeak
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Live Vocal Level",
+            color = TextWhite.copy(alpha = 0.85f),
+            fontSize = 12.sp,
+            modifier = Modifier.width(96.dp)
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color(0xFF131A2C))
+                .border(1.dp, Color(0xFF283750), RoundedCornerShape(4.dp))
+        ) {
+            val animatedLevel by animateFloatAsState(
+                targetValue = currentPeak.coerceIn(0f, 1f),
+                animationSpec = tween(durationMillis = 60),
+                label = "micVuAnim"
+            )
+            val barColor = when {
+                animatedLevel > 0.80f -> Color(0xFFFF1744)
+                animatedLevel > 0.40f -> Color(0xFFFFD700)
+                else -> Color(0xFF00E676)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(animatedLevel.coerceIn(0.01f, 1f))
+                    .background(barColor)
+            )
+        }
+        Text(
+            text = "${(currentPeak * 100).toInt()}%",
+            color = if (currentPeak > 0.05f) Color(0xFF00E676) else TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(36.dp),
+            textAlign = TextAlign.End
+        )
+    }
+}
+
+@Composable
 private fun DisplayAndVideoBackgroundCard(
     is10FootStageModeEnabled: Boolean,
     onToggle10FootStageMode: (Boolean) -> Unit,
@@ -8758,16 +9538,14 @@ private fun TvFocusableChip(
 private fun SoundFontSelectionDialog(
     availableSoundFonts: List<SoundFontInfo>,
     activeSoundFont: SoundFontInfo,
-    secondarySoundFont: SoundFontInfo?,
+    secondarySoundFont: SoundFontInfo? = null,
     isLoadingSoundFont: Boolean = false,
     loadingSoundFontName: String? = null,
     onRescan: () -> Unit = {},
     onSelectSoundFont: (SoundFontInfo) -> Unit,
-    onSelectSecondarySoundFont: (SoundFontInfo?) -> Unit,
+    onSelectSecondarySoundFont: (SoundFontInfo?) -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: Primary GM Bank, 1: HD Sound Layer
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -8788,7 +9566,7 @@ private fun SoundFontSelectionDialog(
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "SoundFont Manager",
+                            text = "Select Active SoundFont Bank",
                             color = TextWhite,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.5.sp
@@ -8819,82 +9597,10 @@ private fun SoundFontSelectionDialog(
                         modifier = Modifier.fillMaxWidth().height(3.dp)
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-
-                // Selector Tabs: Base GM vs HD Layer
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF141B2D))
-                        .padding(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (selectedTab == 0) NeonCyan.copy(alpha = 0.25f) else Color.Transparent)
-                            .border(1.dp, if (selectedTab == 0) NeonCyan else Color.Transparent, RoundedCornerShape(6.dp))
-                            .clickable { selectedTab = 0 }
-                            .padding(vertical = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("1️⃣ Primary GM Bank", color = if (selectedTab == 0) NeonCyan else TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (selectedTab == 1) NeonGold.copy(alpha = 0.25f) else Color.Transparent)
-                            .border(1.dp, if (selectedTab == 1) NeonGold else Color.Transparent, RoundedCornerShape(6.dp))
-                            .clickable { selectedTab = 1 }
-                            .padding(vertical = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("2️⃣ HD Sound Layer", color = if (selectedTab == 1) NeonGold else TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
             }
         },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                if (selectedTab == 1) {
-                    Text(
-                        text = "HD Layer overrides Drums/Piano while GM Bank plays backing instruments.",
-                        color = Color(0xFFFFD700),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(bottom = 6.dp)
-                    )
-
-                    val isNoneSelected = secondarySoundFont == null
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectSecondarySoundFont(null) },
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(if (isNoneSelected) 1.5.dp else 0.5.dp, if (isNoneSelected) NeonGold else Color.DarkGray),
-                        colors = CardDefaults.cardColors(containerColor = if (isNoneSelected) NeonGold.copy(alpha = 0.18f) else KaraokeSurfaceDark)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = isNoneSelected,
-                                onClick = { onSelectSecondarySoundFont(null) },
-                                colors = RadioButtonDefaults.colors(selectedColor = NeonGold)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("🔴 OFF (Single GM Bank Only)", color = if (isNoneSelected) NeonGold else TextWhite, fontWeight = FontWeight.Bold, fontSize = 11.5.sp)
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                }
-
                 if (availableSoundFonts.isEmpty()) {
                     Text(
                         text = "No soundfont files found in BosSing/SoundFonts",
@@ -8906,11 +9612,15 @@ private fun SoundFontSelectionDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 200.dp),
+                            .heightIn(max = 240.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        items(availableSoundFonts) { sf ->
-                            val isSelected = if (selectedTab == 0) sf.id == activeSoundFont.id else sf.id == secondarySoundFont?.id
+                        items(
+                            items = availableSoundFonts,
+                            key = { it.id },
+                            contentType = { "soundfont" }
+                        ) { sf ->
+                            val isSelected = sf.id == activeSoundFont.id
                             val itemInteractionSource = remember { MutableInteractionSource() }
                             val isItemFocused by itemInteractionSource.collectIsFocusedAsState()
 
@@ -8922,18 +9632,18 @@ private fun SoundFontSelectionDialog(
                                         interactionSource = itemInteractionSource,
                                         indication = null
                                     ) {
-                                        if (selectedTab == 0) onSelectSoundFont(sf) else onSelectSecondarySoundFont(sf)
+                                        onSelectSoundFont(sf)
                                     },
                                 shape = RoundedCornerShape(8.dp),
                                 border = when {
-                                    isItemFocused -> BorderStroke(2.dp, if (selectedTab == 0) NeonCyan else NeonGold)
-                                    isSelected -> BorderStroke(1.5.dp, if (selectedTab == 0) NeonPurple else NeonGold)
+                                    isItemFocused -> BorderStroke(2.dp, NeonCyan)
+                                    isSelected -> BorderStroke(1.5.dp, NeonPurple)
                                     else -> BorderStroke(0.5.dp, Color.DarkGray)
                                 },
                                 colors = CardDefaults.cardColors(
                                     containerColor = when {
-                                        isItemFocused -> (if (selectedTab == 0) NeonCyan else NeonGold).copy(alpha = 0.25f)
-                                        isSelected -> (if (selectedTab == 0) NeonPurple else NeonGold).copy(alpha = 0.18f)
+                                        isItemFocused -> NeonCyan.copy(alpha = 0.25f)
+                                        isSelected -> NeonPurple.copy(alpha = 0.18f)
                                         else -> KaraokeSurfaceDark
                                     }
                                 )
@@ -8946,15 +9656,13 @@ private fun SoundFontSelectionDialog(
                                 ) {
                                     RadioButton(
                                         selected = isSelected,
-                                        onClick = {
-                                            if (selectedTab == 0) onSelectSoundFont(sf) else onSelectSecondarySoundFont(sf)
-                                        },
-                                        colors = RadioButtonDefaults.colors(selectedColor = if (selectedTab == 0) NeonCyan else NeonGold)
+                                        onClick = { onSelectSoundFont(sf) },
+                                        colors = RadioButtonDefaults.colors(selectedColor = NeonCyan)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = sf.name,
-                                        color = if (isSelected) (if (selectedTab == 0) NeonCyan else NeonGold) else TextWhite,
+                                        color = if (isSelected) NeonCyan else TextWhite,
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 12.5.sp,
                                         maxLines = 1,
@@ -8974,7 +9682,7 @@ private fun SoundFontSelectionDialog(
                                         Icon(
                                             imageVector = Icons.Filled.Check,
                                             contentDescription = null,
-                                            tint = if (selectedTab == 0) NeonCyan else NeonGold,
+                                            tint = NeonCyan,
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -9504,15 +10212,24 @@ private fun SelectASongVideoBanner(
             repeatMode = Player.REPEAT_MODE_ALL
             volume = 0f
             videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-            val mediaItem = MediaItem.fromUri(Uri.fromFile(videoFile))
-            setMediaItem(mediaItem)
+            setMediaItem(MediaItem.fromUri(Uri.fromFile(videoFile)))
             prepare()
             play()
         }
     }
 
-    DisposableEffect(exoPlayer) {
+    val bannerLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(bannerLifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> exoPlayer.pause()
+                Lifecycle.Event.ON_RESUME -> exoPlayer.play()
+                else -> Unit
+            }
+        }
+        bannerLifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            bannerLifecycleOwner.lifecycle.removeObserver(observer)
             exoPlayer.release()
         }
     }
@@ -9815,11 +10532,11 @@ private fun SelectASongStageBanner(
             }
         }
 
-        // LAYER 2: STEADY 3D Banner with Moving Glass Sheen Reflection
+        // LAYER 2: STEADY 3D Banner with Moving Glass Sheen Reflection clipped strictly to the logo silhouette (SrcAtop)
         val steadyBannerModifier = Modifier
             .fillMaxSize()
+            .clipToBounds()
             .graphicsLayer {
-                // Steady: scale 1.0f, translation 0f, rotation 0f
                 compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
             }
             .drawWithContent {
@@ -9829,16 +10546,16 @@ private fun SelectASongStageBanner(
                 // Draw the steady 3D Banner Image
                 drawContent()
 
-                // Moving Glass Sheen Sweep across banner surface (clipped via SrcAtop)
+                // Paint the moving sheen sweep strictly over the opaque banner pixels (SrcAtop)
                 val sweepCenterX = w * shimmerProgress
-                val bandHalfWidth = w * 0.18f
+                val bandHalfWidth = w * 0.16f
                 drawRect(
                     brush = Brush.linearGradient(
                         colors = listOf(
                             Color.Transparent,
-                            Color(0x33FFFFFF),
-                            Color(0x99FFFFFF),
-                            Color(0x4400E5FF),
+                            Color(0x18FFFFFF),
+                            Color(0x3CFFFFFF),
+                            Color(0x1A00E5FF),
                             Color.Transparent
                         ),
                         start = Offset(sweepCenterX - bandHalfWidth, 0f),
@@ -9848,24 +10565,52 @@ private fun SelectASongStageBanner(
                 )
             }
 
+        val decodedGifDrawable by produceState<android.graphics.drawable.Drawable?>(
+            initialValue = null,
+            key1 = customGifFile
+        ) {
+            value = if (customGifFile != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        val src = android.graphics.ImageDecoder.createSource(customGifFile)
+                        android.graphics.ImageDecoder.decodeDrawable(src)
+                    }.getOrNull()
+                }
+            } else {
+                null
+            }
+        }
+
+        DisposableEffect(decodedGifDrawable) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                (decodedGifDrawable as? android.graphics.drawable.AnimatedImageDrawable)?.start()
+            }
+            onDispose {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    (decodedGifDrawable as? android.graphics.drawable.AnimatedImageDrawable)?.stop()
+                }
+            }
+        }
+
         when {
             customGifFile != null -> {
                 AndroidView(
                     factory = { ctx ->
                         android.widget.ImageView(ctx).apply {
                             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                                runCatching {
-                                    val src = android.graphics.ImageDecoder.createSource(customGifFile)
-                                    val drawable = android.graphics.ImageDecoder.decodeDrawable(src)
-                                    setImageDrawable(drawable)
-                                    if (drawable is android.graphics.drawable.AnimatedImageDrawable) {
-                                        drawable.start()
-                                    }
-                                }
-                            } else {
+                            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) {
                                 setImageURI(Uri.fromFile(customGifFile))
                             }
+                        }
+                    },
+                    update = { imageView ->
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            if (imageView.drawable !== decodedGifDrawable) {
+                                imageView.setImageDrawable(decodedGifDrawable)
+                                (decodedGifDrawable as? android.graphics.drawable.AnimatedImageDrawable)?.start()
+                            }
+                        } else {
+                            imageView.setImageURI(Uri.fromFile(customGifFile))
                         }
                     },
                     modifier = steadyBannerModifier
@@ -10157,23 +10902,30 @@ private fun RealExoPlayerView(
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnVideoLoopEnded by androidx.compose.runtime.rememberUpdatedState(onVideoLoopEnded)
     var hasRotatedForCurrentUri by remember(videoUri) { mutableStateOf(false) }
+    var lastLoadedUri by remember { mutableStateOf<Uri?>(null) }
+    val errorRetryCount = remember { AtomicInteger(0) }
 
     // Persistent single ExoPlayer instance kept alive across songs without recreating/releasing
     val player = remember(context) {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_ALL
-            volume = 0f // Audio disabled so it never interferes with MIDI playback
+            volume = if (isMuted) 0f else 1f
             videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-            // Pre-prepare initial bundled BGV immediately so frame 1 is decoded and ready at startup!
-            val initialItem = MediaItem.fromUri(videoUri)
-            setMediaItem(initialItem)
-            prepare()
-            play()
+            playWhenReady = isPlaying
             addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        errorRetryCount.set(0)
+                    }
+                }
+
                 override fun onPlayerError(error: PlaybackException) {
-                    error.printStackTrace()
-                    prepare()
-                    play()
+                    val retry = errorRetryCount.incrementAndGet()
+                    android.util.Log.w("RealExoPlayerView", "ExoPlayer error (attempt=$retry): ${error.message}", error)
+                    if (retry <= 2) {
+                        prepare()
+                        play()
+                    }
                 }
             })
         }
@@ -10201,7 +10953,7 @@ private fun RealExoPlayerView(
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT && !hasRotatedForCurrentUri) {
+                if ((reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) && !hasRotatedForCurrentUri) {
                     hasRotatedForCurrentUri = true
                     currentOnVideoLoopEnded()
                 }
@@ -10213,28 +10965,24 @@ private fun RealExoPlayerView(
         }
     }
 
-    // Audio track control (volume = 0f when isMuted = true)
     LaunchedEffect(isMuted) {
         player.volume = if (isMuted) 0f else 1f
     }
 
-    // Persistent playback across tracks: only switch MediaItem if videoUri actually changed
-    var lastUri by remember { mutableStateOf<Uri?>(videoUri) }
     LaunchedEffect(videoUri) {
-        if (videoUri != lastUri) {
-            lastUri = videoUri
-            hasRotatedForCurrentUri = false
+        hasRotatedForCurrentUri = false
+        if (lastLoadedUri != videoUri) {
+            lastLoadedUri = videoUri
+            errorRetryCount.set(0)
             player.setMediaItem(MediaItem.fromUri(videoUri))
             player.prepare()
-            if (isPlaying) player.play()
+            player.playWhenReady = isPlaying
         }
     }
 
     LaunchedEffect(isPlaying) {
-        if (isPlaying) {
-            player.play()
-        } else {
-            player.pause()
+        if (player.playWhenReady != isPlaying) {
+            player.playWhenReady = isPlaying
         }
     }
 
@@ -10267,9 +11015,6 @@ private fun RealExoPlayerView(
                 }
                 if (playerView.resizeMode != resizeMode) {
                     playerView.resizeMode = resizeMode
-                }
-                if (player.videoScalingMode != C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
-                    player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
                 }
             },
             modifier = Modifier.fillMaxSize()

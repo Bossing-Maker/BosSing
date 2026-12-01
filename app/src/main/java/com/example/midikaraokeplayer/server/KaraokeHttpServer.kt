@@ -11,12 +11,20 @@ import java.io.OutputStreamWriter
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
  * Phase 18: Lightweight embedded HTTP Server for Wireless Smartphone Web Remote.
@@ -156,16 +164,53 @@ class KaraokeHttpServer(
 
     companion object {
         private const val TAG = "KaraokeHttpServer"
+        private const val MAX_HEADER_BYTES = 65_536
+        private const val MAX_BODY_BYTES = 1_048_576
+        private const val MAX_CLIENT_THREADS = 24
+        private const val CLIENT_QUEUE_CAPACITY = 64
+        private const val ADMIN_MAX_FAILURES = 5
+        private const val ADMIN_LOCKOUT_MS = 30_000L
+        private const val ADMIN_ATTEMPT_WINDOW_MS = 60_000L
     }
 
     val serverSessionId: String = java.util.UUID.randomUUID().toString()
     val checkedInSingers: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet<String>())
     val guestDeviceSessions = ConcurrentHashMap<String, GuestDeviceSession>()
+    private val adminFailureMap = ConcurrentHashMap<String, Pair<Int, Long>>()
+
+    private fun parseJsonObject(body: String): JSONObject? {
+        val trimmed = body.trim()
+        if (!trimmed.startsWith("{")) return null
+        return try {
+            JSONObject(trimmed)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun JSONObject?.optCleanString(key: String): String {
+        if (this == null || !has(key) || isNull(key)) return ""
+        return opt(key)?.toString() ?: ""
+    }
+
+    private fun isPasswordMatch(input: String, expected: String): Boolean {
+        if (input.isBlank() || expected.isBlank()) return false
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val inputHash = digest.digest(input.toByteArray(StandardCharsets.UTF_8))
+            digest.reset()
+            val expectedHash = digest.digest(expected.toByteArray(StandardCharsets.UTF_8))
+            MessageDigest.isEqual(inputHash, expectedHash)
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun recordGuestSession(clientIp: String, rawName: String?) {
         if (clientIp.isBlank()) return
         val now = System.currentTimeMillis()
         val cleanTag = rawName?.trim()?.takeIf { it.isNotBlank() } ?: ""
+        var staleSingerNormToRemove: String? = null
 
         synchronized(guestDeviceSessions) {
             val existing = guestDeviceSessions[clientIp]
@@ -173,8 +218,7 @@ class KaraokeHttpServer(
                 existing.lastActiveMs = now
                 if (cleanTag.isNotBlank()) {
                     if (existing.currentSingerTag.isNotBlank() && normalizeSingerName(existing.currentSingerTag) != normalizeSingerName(cleanTag)) {
-                        val oldNorm = normalizeSingerName(existing.currentSingerTag)
-                        checkedInSingers.removeAll { normalizeSingerName(it) == oldNorm }
+                        staleSingerNormToRemove = normalizeSingerName(existing.currentSingerTag)
                     }
                     existing.currentSingerTag = cleanTag
                 } else if (rawName != null) {
@@ -189,6 +233,13 @@ class KaraokeHttpServer(
                 )
             }
         }
+
+        val oldNorm = staleSingerNormToRemove
+        if (!oldNorm.isNullOrBlank()) {
+            synchronized(checkedInSingers) {
+                checkedInSingers.removeAll { normalizeSingerName(it) == oldNorm }
+            }
+        }
     }
 
     private fun normalizeSingerName(raw: String): String {
@@ -201,19 +252,43 @@ class KaraokeHttpServer(
 
     fun persistCheckedInSingers() {
         try {
+            val snapshot = synchronized(checkedInSingers) { checkedInSingers.toSet() }
             context?.getSharedPreferences("KaraokeSettings", Context.MODE_PRIVATE)
                 ?.edit()
-                ?.putStringSet("registered_singers", checkedInSingers.toSet())
+                ?.putStringSet("registered_singers", snapshot)
                 ?.apply()
         } catch (_: Exception) {}
     }
 
     fun clearAllSingers() {
-        checkedInSingers.clear()
+        synchronized(checkedInSingers) {
+            checkedInSingers.clear()
+        }
         persistCheckedInSingers()
     }
+
+    private fun createClientExecutor(): ThreadPoolExecutor {
+        val threadCounter = AtomicInteger(1)
+        val factory = ThreadFactory { runnable ->
+            Thread(runnable, "KaraokeHttpWorker-${threadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
+        return ThreadPoolExecutor(
+            4,
+            MAX_CLIENT_THREADS,
+            30L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(CLIENT_QUEUE_CAPACITY),
+            factory
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+    }
+
     private var serverSocket: ServerSocket? = null
-    private var threadPool = Executors.newCachedThreadPool()
+    private var acceptThread: Thread? = null
+    private var threadPool: ThreadPoolExecutor = createClientExecutor()
     val isRunning = AtomicBoolean(false)
     var activePort: Int = port
         private set
@@ -246,25 +321,40 @@ class KaraokeHttpServer(
             serverSocket = createdSocket ?: throw IllegalStateException("Could not bind HTTP server to port $port..${port + 5}")
             isRunning.set(true)
             if (threadPool.isShutdown) {
-                threadPool = Executors.newCachedThreadPool()
+                threadPool = createClientExecutor()
             }
 
-            threadPool.execute {
+            acceptThread = Thread({
                 while (isRunning.get()) {
                     try {
                         val client = serverSocket?.accept() ?: break
-                        threadPool.execute {
-                            try {
-                                handleClient(client)
-                            } catch (t: Throwable) {
-                                Log.w(TAG, "Client handling caught error: ${t.message}")
+                        try {
+                            threadPool.execute {
+                                try {
+                                    handleClient(client)
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "Client handling caught error: ${t.message}")
+                                }
                             }
+                        } catch (_: RejectedExecutionException) {
+                            runCatching {
+                                writeResponse(
+                                    client.getOutputStream(),
+                                    "503 Service Unavailable",
+                                    "text/plain",
+                                    "Server busy".toByteArray(StandardCharsets.UTF_8)
+                                )
+                            }
+                            runCatching { client.close() }
                         }
                     } catch (e: Exception) {
                         if (!isRunning.get()) break
                         Log.e(TAG, "Error accepting client: ${e.message}")
                     }
                 }
+            }, "KaraokeHttpAccept").apply {
+                isDaemon = true
+                start()
             }
 
             Log.i(TAG, "Karaoke Web Remote Server live at $serverUrl")
@@ -282,8 +372,19 @@ class KaraokeHttpServer(
         } catch (_: Exception) {}
         serverSocket = null
         try {
-            threadPool.shutdownNow()
+            acceptThread?.interrupt()
         } catch (_: Exception) {}
+        acceptThread = null
+        try {
+            threadPool.shutdown()
+            if (!threadPool.awaitTermination(500, TimeUnit.MILLISECONDS)) {
+                threadPool.shutdownNow()
+            }
+        } catch (_: InterruptedException) {
+            runCatching { threadPool.shutdownNow() }
+        } catch (_: Exception) {
+            runCatching { threadPool.shutdownNow() }
+        }
     }
 
     private fun handleClient(socket: Socket) {
@@ -295,14 +396,19 @@ class KaraokeHttpServer(
                 val rawInput = java.io.BufferedInputStream(client.getInputStream(), 8192)
                 val output = client.getOutputStream()
 
-                // Read HTTP headers into a buffer until \r\n\r\n or EOF
+                // Read HTTP headers into a bounded buffer until \r\n\r\n or EOF
                 val headerBytes = java.io.ByteArrayOutputStream()
                 var prev1 = -1
                 var prev2 = -1
                 var prev3 = -1
+                var headerExceeded = false
                 while (true) {
                     val b = rawInput.read()
                     if (b == -1) break
+                    if (headerBytes.size() >= MAX_HEADER_BYTES) {
+                        headerExceeded = true
+                        break
+                    }
                     headerBytes.write(b)
                     if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
                         break
@@ -310,6 +416,15 @@ class KaraokeHttpServer(
                     prev3 = prev2
                     prev2 = prev1
                     prev1 = b
+                }
+                if (headerExceeded) {
+                    writeResponse(
+                        output,
+                        "431 Request Header Fields Too Large",
+                        "application/json",
+                        """{"success":false,"error":"HTTP headers exceed limit"}""".toByteArray(StandardCharsets.UTF_8)
+                    )
+                    return
                 }
                 if (headerBytes.size() == 0) return
 
@@ -323,13 +438,53 @@ class KaraokeHttpServer(
             val method = parts[0]
             val fullPath = parts[1]
 
-            // Parse Content-Length header for POST body
+            // Parse Content-Length, Host, and Origin headers
             var contentLength = 0
+            var hostHeader: String? = null
+            var originHeader: String? = null
             for (i in 1 until lines.size) {
                 val l = lines[i]
-                if (l.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = l.substringAfter(":").trim().toIntOrNull() ?: 0
+                when {
+                    l.startsWith("Host:", ignoreCase = true) -> {
+                        hostHeader = l.substringAfter(":").trim()
+                    }
+                    l.startsWith("Origin:", ignoreCase = true) -> {
+                        originHeader = l.substringAfter(":").trim()
+                    }
+                    l.startsWith("Content-Length:", ignoreCase = true) -> {
+                        val rawLen = l.substringAfter(":").trim().toLongOrNull()
+                        if (rawLen == null || rawLen < 0L) {
+                            writeResponse(
+                                output,
+                                "400 Bad Request",
+                                "application/json",
+                                """{"success":false,"error":"Invalid Content-Length"}""".toByteArray(StandardCharsets.UTF_8)
+                            )
+                            return
+                        }
+                        if (rawLen > MAX_BODY_BYTES) {
+                            writeResponse(
+                                output,
+                                "413 Payload Too Large",
+                                "application/json",
+                                """{"success":false,"error":"Request body exceeds limit"}""".toByteArray(StandardCharsets.UTF_8)
+                            )
+                            return
+                        }
+                        contentLength = rawLen.toInt()
+                    }
                 }
+            }
+
+            // Block cross-origin browser CSRF POST requests when an external Origin header is present
+            if (method == "POST" && !isAllowedPostOrigin(originHeader, hostHeader)) {
+                writeResponse(
+                    output,
+                    "403 Forbidden",
+                    "application/json",
+                    """{"success":false,"error":"Cross-origin POST request blocked"}""".toByteArray(StandardCharsets.UTF_8)
+                )
+                return
             }
 
             // Read exact byte count if Content-Length specified (supports UTF-8 emojis & multibyte)
@@ -361,8 +516,8 @@ class KaraokeHttpServer(
                 path == "/api/qr" || path == "/api/qr.svg" -> serveQrSvg(output)
                 path == "/api/songs" -> serveSongs(output, queryString)
                 path.startsWith("/api/sound/") -> serveSound(output, path.substringAfterLast("/"))
-                path == "/api/admin/verify" && method == "POST" -> handleAdminVerify(output, requestBody)
-                path == "/api/leaderboard/reset" && method == "POST" -> handleResetLeaderboard(output)
+                path == "/api/admin/verify" && method == "POST" -> handleAdminVerify(output, requestBody, clientIp)
+                path == "/api/leaderboard/reset" && method == "POST" -> handleResetLeaderboard(output, requestBody)
                 path == "/api/reserve" && method == "POST" -> handleReserve(output, requestBody)
                 path == "/api/control" && method == "POST" -> handleControl(output, requestBody, clientIp)
                 path == "/api/reaction" && method == "POST" -> handleReaction(output, requestBody)
@@ -379,6 +534,29 @@ class KaraokeHttpServer(
         } catch (t: Throwable) {
             Log.w(TAG, "Client handling error: ${t.message}")
         }
+    }
+
+    private fun isAllowedPostOrigin(originHeader: String?, hostHeader: String?): Boolean {
+        if (originHeader.isNullOrBlank()) {
+            return true
+        }
+        if (originHeader.equals("null", ignoreCase = true)) {
+            return false
+        }
+        val expectedHost = hostHeader?.trim()?.let { rawHost ->
+            if (rawHost.startsWith("[")) rawHost.substringAfter("[").substringBefore("]")
+            else rawHost.substringBefore(":")
+        }?.lowercase() ?: return true
+
+        val originHost = try {
+            URI(originHeader).host?.trim('[', ']')?.lowercase()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+
+        if (originHost == expectedHost) return true
+        val loopbackHosts = setOf("localhost", "127.0.0.1", "::1")
+        return originHost in loopbackHosts && expectedHost in loopbackHosts
     }
 
     private fun handleOptions(output: OutputStream) {
@@ -434,7 +612,8 @@ class KaraokeHttpServer(
         val queueDetailsJson = status.queuedSongs.joinToString(",") { q ->
             """{"index":${q.index},"number":${q.songNumber ?: 0},"title":"${escapeJson(q.title)}","artist":"${escapeJson(q.artist)}","singerName":"${escapeJson(q.singerName ?: "")}"}"""
         }
-        val allActiveSingers = (checkedInSingers +
+        val checkedInSnapshot = synchronized(checkedInSingers) { checkedInSingers.toList() }
+        val allActiveSingers = (checkedInSnapshot +
                 listOfNotNull(status.currentSinger.takeIf { it.isNotBlank() }) +
                 status.queuedSongs.mapNotNull { it.singerName?.takeIf { s -> s.isNotBlank() } })
             .distinctBy { it.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase().ifBlank { it.lowercase() } }
@@ -461,12 +640,10 @@ class KaraokeHttpServer(
                 .filter { it.isNotBlank() }
                 .toSet()
 
-            val offlineRegistered = synchronized(checkedInSingers) {
-                checkedInSingers.filter { s ->
-                    normalizeSingerName(s) !in registeredNormalizedInSessions
-                }.map { s ->
-                    Triple(s, false, true)
-                }
+            val offlineRegistered = checkedInSnapshot.filter { s ->
+                normalizeSingerName(s) !in registeredNormalizedInSessions
+            }.map { s ->
+                Triple(s, false, true)
             }
 
             (fromSessions + offlineRegistered).map { (name, isOnline, isRegistered) ->
@@ -511,7 +688,16 @@ class KaraokeHttpServer(
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
-    private fun handleResetLeaderboard(output: OutputStream) {
+    private fun handleResetLeaderboard(output: OutputStream, body: String = "") {
+        val json = parseJsonObject(body)
+        val adminKey = json.optCleanString("adminKey")
+        val expectedAdminPass = getAdminPassword?.invoke()
+        val isAdmin = expectedAdminPass == null || isPasswordMatch(adminKey, expectedAdminPass)
+        if (!isAdmin) {
+            val jsonString = """{"success":false,"error":"Host Admin permission required to reset Hall of Fame"}"""
+            writeResponse(output, "403 Forbidden", "application/json", jsonString.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
         onResetLeaderboard?.invoke() ?: onControlAction("reset_leaderboard")
         val jsonString = """{"success":true,"message":"Hall of Fame reset"}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
@@ -527,9 +713,10 @@ class KaraokeHttpServer(
             ?.lowercase(java.util.Locale.ROOT) ?: ""
 
         val status = getStatus()
+        val checkedInSnapshot = synchronized(checkedInSingers) { checkedInSingers.toList() }
         val registeredSingers = (listOfNotNull(status.currentSinger.takeIf { it.isNotBlank() }) +
                 status.queuedSongs.mapNotNull { it.singerName?.takeIf { s -> s.isNotBlank() } } +
-                checkedInSingers)
+                checkedInSnapshot)
             .flatMap { raw ->
                 com.example.midikaraokeplayer.model.BattleHelper.parseBattleSingers(raw)?.let { listOf(it.first, it.second) }
                     ?: listOf(raw)
@@ -611,7 +798,16 @@ class KaraokeHttpServer(
     }
 
     private fun serveSound(output: OutputStream, fileName: String) {
-        val bytes = getSoundBytes?.invoke(fileName)
+        val cleanName = try {
+            URLDecoder.decode(fileName, "UTF-8")
+        } catch (_: Exception) {
+            fileName
+        }
+        if (cleanName.isBlank() || cleanName.contains("..") || cleanName.contains("/") || cleanName.contains("\\")) {
+            serveNotFound(output)
+            return
+        }
+        val bytes = getSoundBytes?.invoke(cleanName)
         if (bytes != null && bytes.isNotEmpty()) {
             writeResponse(output, "200 OK", "audio/mpeg", bytes)
         } else {
@@ -665,17 +861,16 @@ class KaraokeHttpServer(
     }
 
     private fun handleReserve(output: OutputStream, body: String) {
-        val numRegex = Regex(""""songNumber"\s*:\s*(\d+)""")
-        val isFirstRegex = Regex(""""isFirst"\s*:\s*(true|false)""")
-        val singerRegex = Regex(""""singerName"\s*:\s*"([^"]*)"""")
-        val adminKeyRegex = Regex(""""adminKey"\s*:\s*"([^"]*)"""")
-        val songNumber = numRegex.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val isFirst = isFirstRegex.find(body)?.groupValues?.get(1)?.toBoolean() ?: false
-        val singerName = singerRegex.find(body)?.groupValues?.get(1)?.trim()?.ifBlank { null }
-        val adminKey = adminKeyRegex.find(body)?.groupValues?.get(1) ?: ""
+        val json = parseJsonObject(body)
+        val songNumber = if (json != null && json.has("songNumber") && !json.isNull("songNumber")) {
+            json.opt("songNumber")?.toString()?.toIntOrNull() ?: 0
+        } else 0
+        val isFirst = json?.optBoolean("isFirst", false) ?: false
+        val singerName = json.optCleanString("singerName").trim().ifBlank { null }
+        val adminKey = json.optCleanString("adminKey")
 
         val expectedAdminPass = getAdminPassword?.invoke()
-        val isAdmin = expectedAdminPass == null || (adminKey.isNotBlank() && adminKey == expectedAdminPass)
+        val isAdmin = expectedAdminPass == null || isPasswordMatch(adminKey, expectedAdminPass)
 
         if (isFirst && !isAdmin) {
             val jsonString = """{"success":false,"error":"Host Admin permission required for Priority RSV"}"""
@@ -686,61 +881,79 @@ class KaraokeHttpServer(
         if (!singerName.isNullOrBlank()) {
             val fullSinger = if (singerName.startsWith("🎤") || Regex("""^\p{So}|\p{Sk}""", RegexOption.IGNORE_CASE).containsMatchIn(singerName)) singerName.trim() else "🎤 ${singerName.trim()}"
             val norm = singerName.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
-            checkedInSingers.removeAll { s ->
-                val sNorm = s.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
-                sNorm == norm
+            synchronized(checkedInSingers) {
+                checkedInSingers.removeAll { s ->
+                    val sNorm = s.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
+                    sNorm == norm
+                }
+                checkedInSingers.add(fullSinger)
             }
-            checkedInSingers.add(fullSinger)
             persistCheckedInSingers()
         }
 
         val success = onReserveSong(songNumber, isFirst, singerName)
         val singerMsg = if (!singerName.isNullOrBlank()) " for $singerName" else ""
-        val jsonString = """{"success":$success,"message":"${if (success) "Song #$songNumber Reserved$singerMsg!" else "Could not reserve song."}"}"""
+        val messageText = if (success) "Song #$songNumber Reserved$singerMsg!" else "Could not reserve song."
+        val jsonString = """{"success":$success,"message":"${escapeJson(messageText)}"}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
-    private fun handleAdminVerify(output: OutputStream, body: String) {
-        val passRegex = Regex(""""password"\s*:\s*"([^"]*)"""")
-        val keyRegex = Regex(""""key"\s*:\s*"([^"]*)"""")
-        val inputPass = passRegex.find(body)?.groupValues?.get(1)
-            ?: keyRegex.find(body)?.groupValues?.get(1) ?: ""
-        val expected = getAdminPassword?.invoke() ?: "BosSingAdmin"
-        val correct = inputPass.isNotBlank() && inputPass == expected
+    private fun handleAdminVerify(output: OutputStream, body: String, clientIp: String = "127.0.0.1") {
+        val now = System.currentTimeMillis()
+        val ipKey = clientIp.ifBlank { "127.0.0.1" }
+        val prevAttempt = adminFailureMap[ipKey]
+        if (prevAttempt != null && prevAttempt.first >= ADMIN_MAX_FAILURES && (now - prevAttempt.second) < ADMIN_LOCKOUT_MS) {
+            val jsonString = """{"success":false,"error":"Too many failed admin attempts. Please wait 30 seconds."}"""
+            writeResponse(output, "429 Too Many Requests", "application/json", jsonString.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        val json = parseJsonObject(body)
+        val inputPass = json.optCleanString("password").ifBlank { json.optCleanString("key") }
+        val expected = getAdminPassword?.invoke()?.ifBlank { "BosSingAdmin" } ?: "BosSingAdmin"
+        val correct = isPasswordMatch(inputPass, expected)
+        if (correct) {
+            adminFailureMap.remove(ipKey)
+        } else {
+            val newCount = if (prevAttempt != null && (now - prevAttempt.second) <= ADMIN_ATTEMPT_WINDOW_MS) {
+                prevAttempt.first + 1
+            } else {
+                1
+            }
+            adminFailureMap[ipKey] = newCount to now
+        }
         val jsonString = """{"success":$correct,"sessionId":"$serverSessionId","message":"${if (correct) "Host Admin Unlocked" else "Incorrect Host Password"}"}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
     private fun handleControl(output: OutputStream, body: String, clientIp: String = "") {
-        val actionRegex = Regex(""""action"\s*:\s*"([^"]+)"""")
-        val action = actionRegex.find(body)?.groupValues?.get(1) ?: ""
-        val digitRegex = Regex(""""digit"\s*:\s*"?([0-9a-zA-Z])"?""")
-        val digit = digitRegex.find(body)?.groupValues?.get(1)
-        val songNumberRegex = Regex(""""songNumber"\s*:\s*(\d+)""")
-        val songNumber = songNumberRegex.find(body)?.groupValues?.get(1)?.toIntOrNull()
-        val indexRegex = Regex(""""index"\s*:\s*(\d+)""")
-        val index = indexRegex.find(body)?.groupValues?.get(1)?.toIntOrNull()
-        val adminKeyRegex = Regex(""""adminKey"\s*:\s*"([^"]*)"""")
-        val adminKey = adminKeyRegex.find(body)?.groupValues?.get(1) ?: ""
-        val singerRegex = Regex(""""singerName"\s*:\s*"([^"]*)"""")
-        val singerName = singerRegex.find(body)?.groupValues?.get(1)?.trim() ?: ""
-        val volumeRegex = Regex(""""volume"\s*:\s*([0-9.]+)""")
-        val volumeVal = volumeRegex.find(body)?.groupValues?.get(1)?.toFloatOrNull()
-        val presetRegex = Regex(""""preset"\s*:\s*"([^"]*)"""")
-        val presetVal = presetRegex.find(body)?.groupValues?.get(1)?.trim() ?: ""
-        val dimmerRegex = Regex(""""dimmer"\s*:\s*([0-9.]+)""")
-        val dimmerVal = dimmerRegex.find(body)?.groupValues?.get(1)?.toFloatOrNull()
+        val json = parseJsonObject(body)
+        val action = json.optCleanString("action")
+        val digit = json.optCleanString("digit").trim().takeIf { it.length == 1 && it[0].isLetterOrDigit() }
+        val songNumber = if (json != null && json.has("songNumber") && !json.isNull("songNumber")) {
+            json.opt("songNumber")?.toString()?.toIntOrNull()
+        } else null
+        val index = if (json != null && json.has("index") && !json.isNull("index")) {
+            json.opt("index")?.toString()?.toIntOrNull()
+        } else null
+        val adminKey = json.optCleanString("adminKey")
+        val singerName = json.optCleanString("singerName").trim()
+        val volumeVal = if (json != null && json.has("volume") && !json.isNull("volume")) {
+            json.optDouble("volume", Double.NaN).takeIf { !it.isNaN() }?.toFloat()
+        } else null
+        val presetVal = json.optCleanString("preset").trim()
+        val dimmerVal = if (json != null && json.has("dimmer") && !json.isNull("dimmer")) {
+            json.optDouble("dimmer", Double.NaN).takeIf { !it.isNaN() }?.toFloat()
+        } else null
 
         val expectedAdminPass = getAdminPassword?.invoke()
-        val isAdmin = expectedAdminPass == null || (adminKey.isNotBlank() && adminKey == expectedAdminPass)
+        val isAdmin = expectedAdminPass == null || isPasswordMatch(adminKey, expectedAdminPass)
 
         if (action == "reaction") {
-            val emojiRegex = Regex(""""emoji"\s*:\s*"([^"]*)"""")
-            val labelRegex = Regex(""""label"\s*:\s*"([^"]*)"""")
-            val emoji = emojiRegex.find(body)?.groupValues?.get(1)?.trim() ?: "🔥"
-            val label = labelRegex.find(body)?.groupValues?.get(1)?.trim() ?: "Hype"
+            val emoji = json.optCleanString("emoji").trim().ifBlank { "🔥" }
+            val label = json.optCleanString("label").trim().ifBlank { "Hype" }
             onReaction?.invoke(emoji, label, singerName.ifBlank { null })
             val jsonString = """{"success":true}"""
             writeResponse(output, "200 OK", "application/json", jsonString.toByteArray(StandardCharsets.UTF_8))
@@ -766,14 +979,44 @@ class KaraokeHttpServer(
             return
         }
 
+        val isHostMixerAction = action == "mic_toggle" ||
+            action == "mic_volume" ||
+            action == "echo_level" ||
+            action == "vocal_preset" ||
+            action == "noise_gate_toggle" ||
+            action == "tone_presence_toggle" ||
+            action == "bgv_dimmer"
+        if (isHostMixerAction && !isAdmin) {
+            val jsonString = """{"success":false,"error":"Host Admin permission required for audio mixer controls"}"""
+            writeResponse(output, "403 Forbidden", "application/json", jsonString.toByteArray(StandardCharsets.UTF_8))
+            return
+        }
+
+        if (action.startsWith("remove_singer:") && !isAdmin) {
+            val singerToRemove = action.removePrefix("remove_singer:").trim()
+            val normToRemove = normalizeSingerName(singerToRemove)
+            val callerTag = synchronized(guestDeviceSessions) {
+                guestDeviceSessions[clientIp]?.currentSingerTag.orEmpty()
+            }
+            val normCaller = normalizeSingerName(callerTag)
+            val isSelfRemoval = normCaller.isNotBlank() && normToRemove.isNotBlank() && normCaller == normToRemove
+            if (!isSelfRemoval) {
+                val jsonString = """{"success":false,"error":"Host Admin permission required to remove other singers"}"""
+                writeResponse(output, "403 Forbidden", "application/json", jsonString.toByteArray(StandardCharsets.UTF_8))
+                return
+            }
+        }
+
         if (singerName.isNotBlank()) {
             val fullSinger = if (singerName.startsWith("🎤") || Regex("""^\p{So}|\p{Sk}""", RegexOption.IGNORE_CASE).containsMatchIn(singerName)) singerName.trim() else "🎤 ${singerName.trim()}"
             val norm = singerName.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
-            checkedInSingers.removeAll { s ->
-                val sNorm = s.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
-                sNorm == norm
+            synchronized(checkedInSingers) {
+                checkedInSingers.removeAll { s ->
+                    val sNorm = s.trim().replace(Regex("^[^a-zA-Z0-9]+"), "").replace(Regex("[^a-zA-Z0-9]+$"), "").trim().lowercase()
+                    sNorm == norm
+                }
+                checkedInSingers.add(fullSinger)
             }
-            checkedInSingers.add(fullSinger)
             persistCheckedInSingers()
         }
 
@@ -783,14 +1026,22 @@ class KaraokeHttpServer(
                 if (singerName.isNotBlank()) "play_song:$songNumber:$singerName" else "play_song:$songNumber"
             }
             action == "remove_queue" && index != null -> {
-                // If not admin, check if user reserved this song
-                if (!isAdmin && singerName.isNotBlank()) {
+                // If not admin, verify caller owns this queued song (via singerName or IP session)
+                if (!isAdmin) {
+                    val effectiveSinger = singerName.ifBlank {
+                        synchronized(guestDeviceSessions) {
+                            guestDeviceSessions[clientIp]?.currentSingerTag.orEmpty()
+                        }
+                    }
                     val status = getStatus()
                     val item = status.queuedSongs.getOrNull(index)
                     val itemSinger = item?.singerName ?: ""
-                    val isOwner = itemSinger.isNotBlank() && (
-                        itemSinger.contains(singerName, ignoreCase = true) ||
-                        singerName.contains(itemSinger, ignoreCase = true)
+                    val normEffective = normalizeSingerName(effectiveSinger)
+                    val normItem = normalizeSingerName(itemSinger)
+                    val isOwner = effectiveSinger.isNotBlank() && itemSinger.isNotBlank() && (
+                        (normEffective.isNotBlank() && normEffective == normItem) ||
+                        itemSinger.contains(effectiveSinger, ignoreCase = true) ||
+                        effectiveSinger.contains(itemSinger, ignoreCase = true)
                     )
                     if (!isOwner) {
                         val jsonString = """{"success":false,"error":"You can only remove your own reserved songs"}"""
@@ -843,12 +1094,10 @@ class KaraokeHttpServer(
     }
 
     private fun handleReaction(output: OutputStream, body: String) {
-        val emojiRegex = Regex(""""emoji"\s*:\s*"([^"]*)"""")
-        val labelRegex = Regex(""""label"\s*:\s*"([^"]*)"""")
-        val senderRegex = Regex(""""sender"\s*:\s*"([^"]*)"""")
-        val emoji = emojiRegex.find(body)?.groupValues?.get(1)?.trim() ?: "🔥"
-        val label = labelRegex.find(body)?.groupValues?.get(1)?.trim() ?: "Hype"
-        val sender = senderRegex.find(body)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        val json = parseJsonObject(body)
+        val emoji = json.optCleanString("emoji").trim().ifBlank { "🔥" }
+        val label = json.optCleanString("label").trim().ifBlank { "Hype" }
+        val sender = json.optCleanString("sender").trim().ifBlank { null }
 
         onReaction?.invoke(emoji, label, sender)
 
@@ -858,30 +1107,38 @@ class KaraokeHttpServer(
     }
 
     private fun handleSoundboard(output: OutputStream, requestBody: String) {
-        val soundRegex = Regex(""""?sound"?\s*:\s*"?([^",}\s]+)"?""")
-        val senderRegex = Regex(""""?sender"?\s*:\s*"([^"]*)"""")
-        val soundId = soundRegex.find(requestBody)?.groupValues?.get(1)?.trim() ?: ""
-        val sender = senderRegex.find(requestBody)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        val json = parseJsonObject(requestBody)
+        val soundId = if (json != null) {
+            json.optCleanString("sound").trim()
+        } else {
+            Regex(""""?sound"?\s*:\s*"?([^",}\s]+)"?""").find(requestBody)?.groupValues?.get(1)?.trim() ?: ""
+        }
+        val sender = if (json != null) {
+            json.optCleanString("sender").trim().ifBlank { null }
+        } else {
+            Regex(""""?sender"?\s*:\s*"([^"]*)"""").find(requestBody)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        }
 
         val handled = onSoundboard?.invoke(soundId, sender) ?: false
-        val jsonString = """{"success":$handled,"sound":"$soundId","message":"Sound played on TV"}"""
+        val jsonString = """{"success":$handled,"sound":"${escapeJson(soundId)}","message":"Sound played on TV"}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
     private fun handleSoundboardList(output: OutputStream) {
-        val sounds = getSoundboardList?.invoke() ?: listOf("2beses", "buseng", "buzzer", "fahhh", "horn", "iyot", "kupal", "laugh")
-        val jsonArray = sounds.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+        val sounds = getSoundboardList?.invoke() ?: listOf("airhorn", "buzzer", "laugh")
+        val jsonArray = sounds.joinToString(prefix = "[", postfix = "]") { "\"${escapeJson(it)}\"" }
         val jsonString = """{"success":true,"sounds":$jsonArray}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         writeResponse(output, "200 OK", "application/json", bytes)
     }
 
     private fun handleRateSong(output: OutputStream, body: String) {
-        val ratingRegex = Regex(""""rating"\s*:\s*(\d+)""")
-        val guestRegex = Regex(""""guestName"\s*:\s*"([^"]*)"""")
-        val rating = ratingRegex.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val guest = guestRegex.find(body)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        val json = parseJsonObject(body)
+        val rating = if (json != null && json.has("rating") && !json.isNull("rating")) {
+            json.opt("rating")?.toString()?.toIntOrNull() ?: 0
+        } else 0
+        val guest = json.optCleanString("guestName").trim().ifBlank { null }
 
         val accepted = onRateSong?.invoke(rating, guest) ?: false
 
@@ -891,11 +1148,9 @@ class KaraokeHttpServer(
     }
 
     private fun handleGreeting(output: OutputStream, requestBody: String) {
-        val body = requestBody.trim()
-        val messageRegex = Regex(""""message"\s*:\s*"([^"]*)"""")
-        val senderRegex = Regex(""""senderName"\s*:\s*"([^"]*)"""")
-        val message = messageRegex.find(body)?.groupValues?.get(1)?.trim() ?: ""
-        val sender = senderRegex.find(body)?.groupValues?.get(1)?.trim()?.ifBlank { null }
+        val json = parseJsonObject(requestBody)
+        val message = json.optCleanString("message").trim()
+        val sender = json.optCleanString("senderName").trim().ifBlank { null }
 
         if (message.isBlank()) {
             val jsonString = """{"success":false,"error":"Greeting message cannot be empty"}"""
@@ -911,13 +1166,10 @@ class KaraokeHttpServer(
     }
 
     private fun handleCheckIn(output: OutputStream, requestBody: String, clientIp: String = "127.0.0.1") {
-        val body = requestBody.trim()
-        val singerRegex = Regex(""""singerName"\s*:\s*"([^"]*)"""")
-        val avatarRegex = Regex(""""avatar"\s*:\s*"([^"]*)"""")
-        val oldNameRegex = Regex(""""oldName"\s*:\s*"([^"]*)"""")
-        val singerName = singerRegex.find(body)?.groupValues?.get(1)?.trim() ?: ""
-        val avatar = avatarRegex.find(body)?.groupValues?.get(1)?.trim() ?: "🎤"
-        val oldName = oldNameRegex.find(body)?.groupValues?.get(1)?.trim() ?: ""
+        val json = parseJsonObject(requestBody)
+        val singerName = json.optCleanString("singerName").trim()
+        val avatar = json.optCleanString("avatar").trim().ifBlank { "🎤" }
+        val oldName = json.optCleanString("oldName").trim()
 
         if (singerName.isBlank()) {
             val jsonString = """{"success":false,"error":"Singer name cannot be empty"}"""
@@ -936,9 +1188,11 @@ class KaraokeHttpServer(
             }
             otherSession != null
         }
-        val isTakenByOther = checkedInSingers.any { s ->
-            val sNorm = normalizeSingerName(s)
-            sNorm == norm && (oldNorm.isBlank() || sNorm != oldNorm)
+        val isTakenByOther = synchronized(checkedInSingers) {
+            checkedInSingers.any { s ->
+                val sNorm = normalizeSingerName(s)
+                sNorm == norm && (oldNorm.isBlank() || sNorm != oldNorm)
+            }
         }
 
         if (isRegisteredOnAnotherActiveDevice || isTakenByOther) {
@@ -973,7 +1227,7 @@ class KaraokeHttpServer(
         val accepted = onCheckInWithOld?.invoke(singerName, avatar, oldName.ifBlank { null })
             ?: onCheckIn?.invoke(singerName, avatar)
             ?: true
-        val jsonString = """{"success":$accepted,"message":"Welcome $fullSingerTag! Check-in displayed on TV."}"""
+        val jsonString = """{"success":$accepted,"message":"Welcome ${escapeJson(fullSingerTag)}! Check-in displayed on TV."}"""
         val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
         writeResponse(output, "200 OK", "application/json", bytes)
     }
@@ -3079,13 +3333,7 @@ private const val HTML_PART2_A = """
     async function initAdminMode() {
       const urlParams = new URLSearchParams(window.location.search);
       const isLoginPrompt = urlParams.get('admin_login') === '1' || urlParams.get('mode') === 'admin' || urlParams.has('admin_login');
-      const urlKey = urlParams.get('admin_key') || urlParams.get('admin');
-      if (urlKey) {
-        adminKey = urlKey;
-        sessionStorage.setItem('bossing_admin_key', adminKey);
-      } else {
-        adminKey = sessionStorage.getItem('bossing_admin_key') || '';
-      }
+      adminKey = sessionStorage.getItem('bossing_admin_key') || '';
       // Remove any persistent localStorage key to ensure clean logout on app restart/offline
       localStorage.removeItem('bossing_admin_key');
 
@@ -4333,16 +4581,26 @@ private const val HTML_PART2_B = """
 
 private const val HTML_PART2_C = """
     async function confirmResetLeaderboard() {
+      if (!isAdmin && !adminKey) {
+        showToast('🔒 Unlock Host Admin first to reset Hall of Fame!');
+        openAdminModal();
+        return;
+      }
       if (!confirm("Are you sure you want to reset all party battle scores in the Hall of Fame?")) {
         return;
       }
       try {
-        const res = await fetch('/api/leaderboard/reset', { method: 'POST' });
+        const res = await fetch('/api/leaderboard/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ adminKey: adminKey })
+        });
         if (res.ok) {
           openLeaderboard();
           showToast('🏆 Hall of Fame scores reset!');
         } else {
-          showToast('Failed to reset Hall of Fame');
+          const errData = await res.json().catch(() => ({}));
+          showToast(errData.error || 'Host Admin permission required');
         }
       } catch(e) {
         showToast('Error: ' + e.message);
@@ -5138,9 +5396,11 @@ private const val HTML_PART3_A = """
         };
         grid.innerHTML = data.sounds.map(s => {
           const em = emojiMap[s.toLowerCase()] || '🔊';
-          return '<button type="button" class="btn-sfx" onclick="triggerSoundFx(\'' + s + '\', \'' + s + '\', event)" title="' + s + '">' +
+          const safeHtml = escapeHtml(s);
+          const safeJs = escapeHtml(s).replace(/'/g, "\\'");
+          return '<button type="button" class="btn-sfx" onclick="triggerSoundFx(\'' + safeJs + '\', \'' + safeJs + '\', event)" title="' + safeHtml + '">' +
             '<span class="sfx-emoji">' + em + '</span>' +
-            '<span class="sfx-label">' + s + '</span>' +
+            '<span class="sfx-label">' + safeHtml + '</span>' +
           '</button>';
         }).join('');
       } catch (_) {}

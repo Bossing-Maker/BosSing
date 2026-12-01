@@ -57,6 +57,7 @@ object DesktopSoundFontManager {
             add(File(appBaseDir, "SoundFonts"))
             add(File(appBaseDir, "Assets/sf2"))
             add(File(appBaseDir, "build/install/desktop/Assets/SoundFonts"))
+            add(File(appBaseDir, "release_staging/BosSingKaraokePC/Assets/SoundFonts"))
             add(File(userHome, "Documents/BosSing/Assets/SoundFonts"))
             add(File(userHome, "Documents/BosSing/SoundFonts"))
         }

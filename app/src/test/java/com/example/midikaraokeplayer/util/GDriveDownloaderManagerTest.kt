@@ -42,5 +42,52 @@ class GDriveDownloaderManagerTest {
         val extractedFile = File(outDir, "test.txt")
         assertTrue("Extracted file must exist", extractedFile.exists())
         assertEquals("Hello BosSing", extractedFile.readText())
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun testZipExtractorBlocksZipSlipTraversal() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "zip_slip_test_${System.currentTimeMillis()}")
+        tempDir.mkdirs()
+        try {
+            val zipFile = File(tempDir, "evil.zip")
+            val outDir = File(tempDir, "output")
+            val escapedFile = File(tempDir, "pwned.txt")
+            assertFalse(escapedFile.exists())
+
+            val bos = ByteArrayOutputStream()
+            ZipOutputStream(bos).use { zos ->
+                zos.putNextEntry(ZipEntry("../../pwned.txt"))
+                zos.write("malicious".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val zipBytes = bos.toByteArray()
+            zipFile.writeBytes(zipBytes)
+
+            val fileSuccess = BosSingZipExtractor.extractZipFile(zipFile, outDir)
+            assertFalse("extractZipFile must reject Zip Slip path traversal", fileSuccess)
+            assertFalse("Escaped file must not be created via extractZipFile", escapedFile.exists())
+
+            val streamSuccess = BosSingZipExtractor.extractZipStream(zipBytes.inputStream(), outDir)
+            assertFalse("extractZipStream must reject Zip Slip path traversal", streamSuccess)
+            assertFalse("Escaped file must not be created via extractZipStream", escapedFile.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testResolveRedirectUrlAndCookieForwardingPolicy() {
+        val base = java.net.URL("https://drive.usercontent.google.com/download?id=123")
+        val relative = GDriveDownloaderManager.resolveRedirectUrl(base, "/uc?export=download&id=123")
+        assertEquals("https://drive.usercontent.google.com/uc?export=download&id=123", relative.toString())
+
+        val absolute = GDriveDownloaderManager.resolveRedirectUrl(base, "https://doc-00-docs.googleusercontent.com/docs/securesc/abc")
+        assertEquals("doc-00-docs.googleusercontent.com", absolute.host)
+
+        assertTrue(GDriveDownloaderManager.shouldForwardCookiesOnRedirect("drive.usercontent.google.com", "drive.google.com"))
+        assertTrue(GDriveDownloaderManager.shouldForwardCookiesOnRedirect("drive.google.com", "doc-00-docs.googleusercontent.com"))
+        assertFalse(GDriveDownloaderManager.shouldForwardCookiesOnRedirect("drive.google.com", "evil.example.com"))
+        assertFalse(GDriveDownloaderManager.shouldForwardCookiesOnRedirect("evil.example.com", "drive.google.com"))
     }
 }

@@ -89,6 +89,22 @@ class KaraokeMicEngine {
         const val PITCH_BUFFER_SIZE = 1024
         const val MAX_DELAY_MS = 500
         const val DEFAULT_DELAY_MS = 160 // Classic videoke echo timing
+        private const val SOFT_KNEE_THRESHOLD = 0.80f * 32767f
+        private const val SOFT_KNEE_HEADROOM = 32767f - SOFT_KNEE_THRESHOLD
+
+        /**
+         * Smooth C1-continuous soft-knee peak limiter.
+         * Leaves samples within 80% full scale bit-for-bit untouched while gently compressing peaks
+         * above 80% so loud vocal shouts never hard-clip or wrap around.
+         */
+        internal fun softLimitSample(sample: Float): Float {
+            val absVal = abs(sample)
+            if (absVal <= SOFT_KNEE_THRESHOLD) return sample
+            val excess = absVal - SOFT_KNEE_THRESHOLD
+            val limitedAbs = SOFT_KNEE_THRESHOLD + SOFT_KNEE_HEADROOM * kotlin.math.tanh(excess / SOFT_KNEE_HEADROOM)
+            val signed = if (sample >= 0f) limitedAbs else -limitedAbs
+            return signed.coerceIn(-32767f, 32767f)
+        }
 
         internal fun audioSourceName(source: Int): String = when (source) {
             MediaRecorder.AudioSource.DEFAULT -> "DEFAULT(0)"
@@ -211,13 +227,20 @@ class KaraokeMicEngine {
             isNoiseGateEnabled: Boolean = true,
             noiseGateThreshold: Float = 0.015f,
             initialGateGain: Float = 1.0f,
-            initialPrevSample: Float = 0.0f
+            initialPrevSample: Float = 0.0f,
+            sampleRateHz: Int = SAMPLE_RATE
         ): DspProcessResult {
             var currWrite = writeIndex
             val bufferSize = delayBuffer.size
             var currentGateGain = initialGateGain
             var prevSample = initialPrevSample
             var peakShort = 0
+
+            val safeRate = sampleRateHz.coerceAtLeast(SAMPLE_RATE)
+            val rateRatio = SAMPLE_RATE.toDouble() / safeRate.toDouble()
+            val attackCoeff = if (safeRate == SAMPLE_RATE) 0.25f else (1.0 - Math.pow(0.75, rateRatio)).toFloat()
+            val releaseCoeff = if (safeRate == SAMPLE_RATE) 0.003f else (1.0 - Math.pow(0.997, rateRatio)).toFloat()
+            val toneRateScale = if (safeRate == SAMPLE_RATE) 1.0f else (safeRate.toFloat() / SAMPLE_RATE.toFloat()).coerceIn(1.0f, 3.0f)
 
             // 1. Calculate peak signal for noise gate & VU meter
             for (i in 0 until length) {
@@ -239,9 +262,9 @@ class KaraokeMicEngine {
             for (i in 0 until length) {
                 // Smooth envelope for Noise Gate (prevent clicks/pops)
                 if (targetGateGain > currentGateGain) {
-                    currentGateGain += (targetGateGain - currentGateGain) * 0.25f
+                    currentGateGain += (targetGateGain - currentGateGain) * attackCoeff
                 } else {
-                    currentGateGain += (targetGateGain - currentGateGain) * 0.003f
+                    currentGateGain += (targetGateGain - currentGateGain) * releaseCoeff
                 }
                 if (currentGateGain < 0.001f) currentGateGain = 0f
 
@@ -251,7 +274,7 @@ class KaraokeMicEngine {
                 val rawDry = input[i] * effectiveGain
                 val highFreq = rawDry - prevSample
                 val dryWithTone = if (toneBoost > 1.0f && effectiveGain > 0.001f) {
-                    rawDry + (highFreq * (toneBoost - 1.0f) * 0.35f)
+                    rawDry + (highFreq * (toneBoost - 1.0f) * 0.35f * toneRateScale)
                 } else {
                     rawDry
                 }
@@ -262,8 +285,8 @@ class KaraokeMicEngine {
                 val delayed = if (delaySamples > 0 && bufferSize > 0) delayBuffer[readPos] else 0f
 
                 val wet = dryWithTone + delayed * (echoLevel * echoMixRatio)
-                val clamped = wet.coerceIn(-32767f, 32767f)
-                output[i] = clamped.toInt().toShort()
+                val limited = softLimitSample(wet)
+                output[i] = limited.toInt().toShort()
 
                 // Feedback loop into delay buffer
                 val feedback = if (delaySamples > 0 && bufferSize > 0) {
@@ -287,11 +310,16 @@ class KaraokeMicEngine {
     }
 
     private val lifecycleLock = Any()
+    private val audioTrackLock = Any()
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var processingThread: Thread? = null
     private var audioManager: AudioManager? = null
-    private var isBluetoothScoActive = false
+    @Volatile
+    private var lastContext: Context? = null
+    // Bluetooth music uses A2DP/BLE rather than HFP/SCO so MIDI music stays stereo high-fidelity.
+    @Volatile
+    private var delayBufferDirty = false
 
     val isRunning = AtomicBoolean(false)
     var performanceRecorder: KaraokePerformanceRecorder? = null
@@ -359,34 +387,61 @@ class KaraokeMicEngine {
     }
     private val isPitchAnalyzing = AtomicBoolean(false)
 
-    private val delayBuffer = FloatArray((SAMPLE_RATE * MAX_DELAY_MS) / 1000)
+    @Volatile
+    private var monitorSampleRate: Int = SAMPLE_RATE
+
+    @Volatile
+    private var delayBuffer = FloatArray((FALLBACK_SAMPLE_RATE_48K * MAX_DELAY_MS) / 1000)
     private var writePosition = 0
 
-    @Synchronized
-    private fun startAudioTrackIfNeeded() {
-        if (!isMicEnabled) return
-        if (audioTrack != null && audioTrack?.state == AudioTrack.STATE_INITIALIZED) {
-            if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                try { audioTrack?.play() } catch (_: Exception) {}
+    private fun ensureDelayBufferCapacity(rateHz: Int) {
+        val requiredSize = ((maxOf(FALLBACK_SAMPLE_RATE_48K, rateHz).toLong() * MAX_DELAY_MS) / 1000L).toInt()
+        if (delayBuffer.size < requiredSize) {
+            delayBuffer = FloatArray(requiredSize)
+            writePosition = 0
+            delayBufferDirty = false
+        }
+    }
+
+    private fun startAudioTrackIfNeeded() = synchronized(audioTrackLock) {
+        if (!isMicEnabled || !isRunning.get()) return
+        val targetRate = monitorSampleRate.coerceAtLeast(SAMPLE_RATE)
+        val existingTrack = audioTrack
+        if (existingTrack != null && existingTrack.state == AudioTrack.STATE_INITIALIZED) {
+            if (existingTrack.sampleRate == targetRate) {
+                if (existingTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    try { existingTrack.play() } catch (_: Exception) {}
+                }
+                return
+            } else {
+                try { existingTrack.stop() } catch (_: Exception) {}
+                try { existingTrack.release() } catch (_: Exception) {}
+                audioTrack = null
             }
-            return
         }
 
         try {
-            val minTrackBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_OUT, ENCODING)
-            val trackBufSize = (minTrackBuf * 2).coerceAtLeast(CHUNK_SIZE * 4)
+            val isBtOutput = lastContext?.let { AndroidAudioRouteMonitor.isBluetoothOutputActive(it) } == true
+            val minTrackBuf = AudioTrack.getMinBufferSize(targetRate, CHANNEL_OUT, ENCODING)
+            val framesPerChunkAtRate = ((CHUNK_SIZE.toLong() * targetRate) / SAMPLE_RATE).toInt().coerceAtLeast(CHUNK_SIZE)
+            val baseBuf = if (minTrackBuf > 0) {
+                minTrackBuf.coerceAtLeast(framesPerChunkAtRate * 2)
+            } else {
+                framesPerChunkAtRate * 4
+            }
+            val trackBufSize = if (isBtOutput) baseBuf * 2 else baseBuf
 
             val attrBuilder = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isBtOutput) {
                 attrBuilder.setFlags(AudioAttributes.FLAG_LOW_LATENCY)
             }
             val audioAttributes = attrBuilder.build()
 
             val audioFormat = AudioFormat.Builder()
-                .setSampleRate(SAMPLE_RATE)
+                .setSampleRate(targetRate)
                 .setEncoding(ENCODING)
                 .setChannelMask(CHANNEL_OUT)
                 .build()
@@ -397,7 +452,9 @@ class KaraokeMicEngine {
                     .setAudioFormat(audioFormat)
                     .setBufferSizeInBytes(trackBufSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setPerformanceMode(
+                        if (isBtOutput) AudioTrack.PERFORMANCE_MODE_NONE else AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                    )
                     .build()
             } else {
                 @Suppress("DEPRECATION")
@@ -419,8 +476,7 @@ class KaraokeMicEngine {
         } catch (_: Exception) {}
     }
 
-    @Synchronized
-    private fun stopAudioTrack() {
+    private fun stopAudioTrack() = synchronized(audioTrackLock) {
         try {
             audioTrack?.stop()
         } catch (_: Exception) {}
@@ -533,6 +589,7 @@ class KaraokeMicEngine {
         }
 
         return runCatching {
+            lastContext = context.applicationContext ?: context
             val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             audioManager = audioMgr
 
@@ -654,6 +711,8 @@ class KaraokeMicEngine {
             )
 
             audioRecord = record
+            monitorSampleRate = actualSampleRate
+            ensureDelayBufferCapacity(actualSampleRate)
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 record.startRecording()
             }
@@ -677,8 +736,9 @@ class KaraokeMicEngine {
 
             processingThread = Thread {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                val inChunk = ShortArray(CHUNK_SIZE)
-                val outChunk = ShortArray(CHUNK_SIZE)
+                val paddedChunkCapacity = CHUNK_SIZE + 16
+                val inChunk = ShortArray(paddedChunkCapacity)
+                val outChunk = ShortArray(paddedChunkCapacity)
 
                 // Allocate capture buffer sized to match ~32ms (CHUNK_SIZE @ 16kHz) at the actual AudioRecord sample rate
                 val rawChunkSamples = if (captureRate != SAMPLE_RATE) {
@@ -689,6 +749,7 @@ class KaraokeMicEngine {
                     CHUNK_SIZE
                 }
                 val rawCaptureBuffer = if (captureRate != SAMPLE_RATE) ShortArray(rawChunkSamples) else null
+                val monitorOutChunk = if (rawCaptureBuffer != null) ShortArray(rawCaptureBuffer.size) else outChunk
 
                 // Accumulator buffer for pitch analysis (1024 samples @ 16kHz = 64ms window)
                 val pitchAccumulator = ShortArray(PITCH_BUFFER_SIZE)
@@ -728,7 +789,7 @@ class KaraokeMicEngine {
                             sourceLength = rawRead,
                             sourceSampleRate = captureRate,
                             targetBuffer = inChunk,
-                            maxTargetLength = CHUNK_SIZE,
+                            maxTargetLength = paddedChunkCapacity,
                             targetSampleRate = SAMPLE_RATE
                         )
                     } else {
@@ -761,24 +822,33 @@ class KaraokeMicEngine {
                         val absVal = abs(inChunk[i].toInt())
                         if (absVal > peakShort) peakShort = absVal
                     }
-                    val currentPeak = (peakShort / 3200f).coerceIn(0f, 1f)
-                    _micLevelFlow.value = currentPeak
+                    val rawPeak = (peakShort / 3200f).coerceIn(0f, 1f)
+                    val currentPeak = if (rawPeak < 0.002f) 0f else (kotlin.math.round(rawPeak * 200f) / 200f)
+                    if (_micLevelFlow.value != currentPeak) {
+                        _micLevelFlow.value = currentPeak
+                    }
+
+                    val monitorInput = rawCaptureBuffer ?: inChunk
+                    val monitorRead = if (rawCaptureBuffer != null) rawReadCount else read
 
                     if (isMicEnabled) {
-                        val track = audioTrack
-                        if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                        val activeTrack = synchronized(audioTrackLock) {
+                            val t = audioTrack
+                            if (t != null && t.state == AudioTrack.STATE_INITIALIZED) t else null
+                        }
+                        if (activeTrack != null) {
                             val preset = vocalPreset
-                            val delaySamples = if (preset.delayMs > 0) {
-                                ((SAMPLE_RATE * preset.delayMs) / 1000).coerceIn(100, delayBuffer.size - 1)
+                            val delaySamples = if (preset.delayMs > 0 && delayBuffer.isNotEmpty()) {
+                                ((captureRate.toLong() * preset.delayMs) / 1000L).toInt().coerceIn(100, delayBuffer.size - 1)
                             } else {
                                 0
                             }
                             val toneMultiplier = if (isTonePresenceEnabled) preset.toneBoost else 1.0f
 
                             val dspResult = processEnhancedDsp(
-                                input = inChunk,
-                                output = outChunk,
-                                length = read,
+                                input = monitorInput,
+                                output = monitorOutChunk,
+                                length = monitorRead,
                                 delayBuffer = delayBuffer,
                                 writeIndex = writePosition,
                                 delaySamples = delaySamples,
@@ -790,23 +860,61 @@ class KaraokeMicEngine {
                                 isNoiseGateEnabled = isNoiseGateEnabled,
                                 noiseGateThreshold = noiseGateThreshold,
                                 initialGateGain = gateGain,
-                                initialPrevSample = prevSample
+                                initialPrevSample = prevSample,
+                                sampleRateHz = captureRate
                             )
                             writePosition = dspResult.writeIndex
                             gateGain = dspResult.lastGateGain
                             prevSample = dspResult.lastPrevSample
+                            if (delaySamples > 0) {
+                                delayBufferDirty = true
+                            }
 
-                            track.write(outChunk, 0, read)
+                            if (isMicEnabled && isRunning.get()) {
+                                try {
+                                    // Non-blocking write prevents Bluetooth/HAL stalls from freezing AudioRecord,
+                                    // pitch detection, and performance recording on KaraokeMicDspThread.
+                                    val written = activeTrack.write(
+                                        monitorOutChunk,
+                                        0,
+                                        monitorRead,
+                                        AudioTrack.WRITE_NON_BLOCKING
+                                    )
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        stopAudioTrack()
+                                        startAudioTrackIfNeeded()
+                                    }
+                                } catch (_: Exception) {}
+                            }
                         }
                     } else {
                         // Speaker monitor muted: do NOT write silence to AudioTrack.
-                        delayBuffer.fill(0f)
+                        if (delayBufferDirty) {
+                            delayBuffer.fill(0f)
+                            delayBufferDirty = false
+                        }
                     }
 
-                    // Phase 27 Performance Audio Recording: pass live PCM to recorder
+                    // Phase 27 Performance Audio Recording: pass 16kHz-normalized PCM to recorder
                     val rec = performanceRecorder
                     if (rec != null && rec.isRecording.get()) {
-                        rec.writePcmData(if (isMicEnabled) outChunk else inChunk, read)
+                        if (isMicEnabled) {
+                            val recLen = if (captureRate != SAMPLE_RATE) {
+                                downsampleToTargetRate(
+                                    sourceBuffer = monitorOutChunk,
+                                    sourceLength = monitorRead,
+                                    sourceSampleRate = captureRate,
+                                    targetBuffer = outChunk,
+                                    maxTargetLength = paddedChunkCapacity,
+                                    targetSampleRate = SAMPLE_RATE
+                                )
+                            } else {
+                                monitorRead
+                            }
+                            rec.writePcmData(outChunk, recLen)
+                        } else {
+                            rec.writePcmData(inChunk, read)
+                        }
                     }
 
                     // Real-Time Vocal Pitch Detection: runs continuously from raw 16kHz-normalized microphone input
@@ -997,19 +1105,6 @@ class KaraokeMicEngine {
         _micLevelFlow.value = 0f
         isPitchAnalyzing.set(false)
 
-        if (isBluetoothScoActive) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    audioManager?.clearCommunicationDevice()
-                }
-                @Suppress("DEPRECATION")
-                audioManager?.stopBluetoothSco()
-                @Suppress("DEPRECATION")
-                audioManager?.isBluetoothScoOn = false
-            } catch (_: Exception) {}
-            isBluetoothScoActive = false
-        }
-
         // Stop AudioRecord BEFORE joining processingThread so any blocking AudioRecord.read()
         // inside Samsung/OEM AudioHAL unblocks immediately.
         try {
@@ -1028,6 +1123,10 @@ class KaraokeMicEngine {
         audioRecord = null
 
         stopAudioTrack()
+        delayBuffer.fill(0f)
+        delayBufferDirty = false
+        writePosition = 0
+        monitorSampleRate = SAMPLE_RATE
     }
 
     /**

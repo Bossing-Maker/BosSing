@@ -306,4 +306,89 @@ class KaraokeMicEngineTest {
             assertTrue("Frequency should be ~329.6Hz, was ${it.frequencyHz}", it.frequencyHz in 324f..335f)
         }
     }
+
+    @Test
+    fun testEnhancedDspSoftKneeLimiterCompressesHotPeaksWithoutWraparound() {
+        val delayBuffer = FloatArray(1000)
+        // Below 80% full scale (~26213): stays linear
+        val linearIn = shortArrayOf(15000, -15000)
+        val linearOut = ShortArray(linearIn.size)
+        KaraokeMicEngine.processEnhancedDsp(
+            input = linearIn,
+            output = linearOut,
+            length = linearIn.size,
+            delayBuffer = delayBuffer,
+            writeIndex = 0,
+            delaySamples = 0,
+            gain = 1.0f,
+            echoLevel = 0.0f,
+            toneBoost = 1.0f,
+            isNoiseGateEnabled = false
+        )
+        assertEquals(15000.toShort(), linearOut[0])
+        assertEquals((-15000).toShort(), linearOut[1])
+
+        // Overdrive > 100% full scale (32000 * 1.5 = 48000): smoothly compressed below 32767
+        val hotIn = shortArrayOf(32000, -32000)
+        val hotOut = ShortArray(hotIn.size)
+        KaraokeMicEngine.processEnhancedDsp(
+            input = hotIn,
+            output = hotOut,
+            length = hotIn.size,
+            delayBuffer = delayBuffer,
+            writeIndex = 0,
+            delaySamples = 0,
+            gain = 1.5f,
+            echoLevel = 0.0f,
+            toneBoost = 1.0f,
+            isNoiseGateEnabled = false
+        )
+        assertTrue("Hot positive peak must stay softly limited below clip ceiling: ${hotOut[0]}", hotOut[0] in 28000..32766)
+        assertTrue("Hot negative peak must stay softly limited above negative ceiling: ${hotOut[1]}", hotOut[1] in -32766..-28000)
+    }
+
+    @Test
+    fun testEnhancedDspNoiseGateNormalizesReleaseBySampleRate() {
+        val quiet16k = ShortArray(160) { 100 } // 10ms at 16kHz
+        val quiet48k = ShortArray(480) { 100 } // 10ms at 48kHz
+        val out16k = ShortArray(quiet16k.size)
+        val out48k = ShortArray(quiet48k.size)
+
+        val res16k = KaraokeMicEngine.processEnhancedDsp(
+            input = quiet16k,
+            output = out16k,
+            length = quiet16k.size,
+            delayBuffer = FloatArray(500),
+            writeIndex = 0,
+            delaySamples = 0,
+            gain = 1.0f,
+            echoLevel = 0.0f,
+            isNoiseGateEnabled = true,
+            noiseGateThreshold = 0.015f,
+            initialGateGain = 1.0f,
+            sampleRateHz = 16000
+        )
+
+        val res48k = KaraokeMicEngine.processEnhancedDsp(
+            input = quiet48k,
+            output = out48k,
+            length = quiet48k.size,
+            delayBuffer = FloatArray(1500),
+            writeIndex = 0,
+            delaySamples = 0,
+            gain = 1.0f,
+            echoLevel = 0.0f,
+            isNoiseGateEnabled = true,
+            noiseGateThreshold = 0.015f,
+            initialGateGain = 1.0f,
+            sampleRateHz = 48000
+        )
+
+        assertEquals(
+            "10ms gate release gain should match between 16kHz and 48kHz",
+            res16k.lastGateGain,
+            res48k.lastGateGain,
+            0.02f
+        )
+    }
 }

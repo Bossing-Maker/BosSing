@@ -25,10 +25,40 @@ class DesktopPitchScorer(
         val targetMidiNote: Int = 0,
         val targetNoteName: String = "--",
         val pitchDiffSemitones: Float = 0f,
+        val signedDiffSemitones: Float = 0f,
+        val pitchCentsOffset: Int = 0,
         val rating: String? = null, // "PERFECT", "GOOD", "MISS"
         val runningScore: Int = 0,
         val isMicEnabled: Boolean = false
     )
+
+    companion object {
+        private const val HISTORY_RETENTION_MS = 1500L
+        private const val MAX_HISTORY_POINTS = 80
+
+        /**
+         * Returns the shortest signed octave-neutral pitch error in semitones in [-6.0, +6.0].
+         * Negative means flat (singer below target), positive means sharp (singer above target).
+         */
+        fun computeSignedOctaveDiffSemitones(singerMidiNote: Float, referenceMidiNote: Float): Float {
+            if (!singerMidiNote.isFinite() || !referenceMidiNote.isFinite()) return 0f
+            val rawDiff = singerMidiNote - referenceMidiNote
+            var wrapped = ((rawDiff % 12f) + 12f) % 12f
+            if (wrapped > 6f) wrapped -= 12f
+            return wrapped
+        }
+
+        /**
+         * Aligns [singerMidiNote] by whole octaves (+/- 12 semitones) so it sits in the octave
+         * nearest to [referenceMidiNote] while preserving exact fractional semitone & cent error.
+         */
+        fun alignPitchOctaveToReference(singerMidiNote: Float, referenceMidiNote: Float): Float {
+            if (!singerMidiNote.isFinite() || singerMidiNote <= 0f) return referenceMidiNote
+            if (!referenceMidiNote.isFinite()) return singerMidiNote
+            val signedDiff = computeSignedOctaveDiffSemitones(singerMidiNote, referenceMidiNote)
+            return referenceMidiNote + signedDiff
+        }
+    }
 
     data class PitchPoint(
         val midiNote: Float,
@@ -135,6 +165,18 @@ class DesktopPitchScorer(
         currentSongKeyTranspose = keyTranspose
     }
 
+    private fun appendPitchHistory(midiNote: Float, timestampMs: Long, rating: String?) {
+        synchronized(pitchHistoryList) {
+            pitchHistoryList.add(PitchPoint(midiNote, timestampMs, rating))
+            pitchHistoryList.removeIf {
+                timestampMs - it.timestampMs > HISTORY_RETENTION_MS || timestampMs + 200L < it.timestampMs
+            }
+            while (pitchHistoryList.size > MAX_HISTORY_POINTS) {
+                pitchHistoryList.removeAt(0)
+            }
+        }
+    }
+
     private fun processAudioBuffer(buffer: FloatArray, rms: Float) {
         DesktopAudioEngine.updateMicActivityLevel(rms)
         val pitchResult = pitchDetector.process(buffer, micCapture.silenceThreshold)
@@ -152,10 +194,17 @@ class DesktopPitchScorer(
         val targetNote = currentLyricsData.getActiveMelodyNote(currentPlaybackPositionMs)
         if (targetNote == null) {
             clearPendingValidation()
+            // Keep visual pitch trail alive during free-singing / instrumental gaps without polluting final score
+            appendPitchHistory(pitchResult.midiNote, currentPlaybackPositionMs, null)
             _scoreState.value = _scoreState.value.copy(
                 isSinging = true,
                 singerMidiNote = pitchResult.midiNote,
                 singerNoteName = pitchResult.noteName,
+                targetMidiNote = 0,
+                targetNoteName = "--",
+                pitchDiffSemitones = 0f,
+                signedDiffSemitones = 0f,
+                pitchCentsOffset = 0,
                 rating = null
             )
             return
@@ -181,6 +230,7 @@ class DesktopPitchScorer(
             previousTargetMidiNote = currentTargetNoteNumber
 
             if (!isValidTwoFrames) {
+                appendPitchHistory(pitchResult.midiNote, currentPlaybackPositionMs, null)
                 _scoreState.value = _scoreState.value.copy(
                     isSinging = true,
                     singerMidiNote = pitchResult.midiNote,
@@ -195,9 +245,9 @@ class DesktopPitchScorer(
 
         val transposedTarget = currentTargetNoteNumber
         val singerNote = pitchResult.midiNote
-        val diffRaw = abs(singerNote - transposedTarget)
-        val diffInOctave = (diffRaw % 12f)
-        val diffSemitones = min(diffInOctave, 12f - diffInOctave)
+        val signedDiff = computeSignedOctaveDiffSemitones(singerNote, transposedTarget.toFloat())
+        val diffSemitones = abs(signedDiff)
+        val centsOffset = kotlin.math.round(signedDiff * 100f).toInt()
 
         val thresholds = when (scoringDifficulty) {
             "EASY" -> DifficultyThresholds(1.30f, 2.50f, 100f, 88f, 68f)
@@ -226,13 +276,7 @@ class DesktopPitchScorer(
             }
         }
 
-        synchronized(pitchHistoryList) {
-            pitchHistoryList.add(PitchPoint(pitchResult.midiNote, currentPlaybackPositionMs, rating))
-            pitchHistoryList.removeIf { currentPlaybackPositionMs - it.timestampMs > 1000L || currentPlaybackPositionMs < it.timestampMs }
-            while (pitchHistoryList.size > 60) {
-                pitchHistoryList.removeAt(0)
-            }
-        }
+        appendPitchHistory(pitchResult.midiNote, currentPlaybackPositionMs, rating)
 
         val targetName = YinPitchDetector.midiNoteToName(transposedTarget.toFloat())
         val running = if (evaluatedFrameCount > 0) {
@@ -246,6 +290,8 @@ class DesktopPitchScorer(
             targetMidiNote = transposedTarget,
             targetNoteName = targetName,
             pitchDiffSemitones = diffSemitones,
+            signedDiffSemitones = signedDiff,
+            pitchCentsOffset = centsOffset,
             rating = rating,
             runningScore = running
         )

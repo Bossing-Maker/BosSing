@@ -107,4 +107,27 @@ class PlayPauseStateSyncTest {
         assertEquals("03:00", completedState.currentPositionFormatted)
         assertEquals(1f, completedState.progress, 0.0001f)
     }
+
+    @Test
+    fun testSubSecondTrackingTickReusesFormattedTimestampUntilSecondBoundary() {
+        val initial = PlaybackState(
+            isPlaying = true,
+            durationMs = 180_000L,
+            durationFormatted = "03:00"
+        )
+
+        val tickAt15000 = initial.onEngineTrackingTick(currentMs = 15_000L)
+        assertEquals("00:15", tickAt15000.currentPositionFormatted)
+
+        val tickAt15500 = tickAt15000.onEngineTrackingTick(currentMs = 15_500L)
+        assertEquals("00:15", tickAt15500.currentPositionFormatted)
+        org.junit.Assert.assertSame(
+            "Sub-second tick should reuse formatted string instance",
+            tickAt15000.currentPositionFormatted,
+            tickAt15500.currentPositionFormatted
+        )
+
+        val tickAt16000 = tickAt15500.onEngineTrackingTick(currentMs = 16_000L)
+        assertEquals("00:16", tickAt16000.currentPositionFormatted)
+    }
 }

@@ -11,6 +11,7 @@ import android.os.Environment
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -21,6 +22,7 @@ import java.io.File
 object GDriveDownloaderManager {
 
     private const val TAG = "GDriveDownloader"
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Default configurable Google Drive File ID & Direct Download URL
     @Volatile
@@ -63,29 +65,36 @@ object GDriveDownloaderManager {
     }
 
     private fun registerDownloadReceiver(context: Context, targetDownloadId: Long) {
+        val appContext = context.applicationContext ?: context
         try {
             val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
                     if (id == targetDownloadId) {
-                        Log.i(TAG, "Native DownloadManager completed download ID $id!")
-                        ctx?.let { c ->
-                            CoroutineScope(Dispatchers.IO).launch {
-                                autoExtractDownloadedZip(c)
+                        val effectiveCtx = ctx ?: appContext
+                        val progress = getDownloadProgress(effectiveCtx, id)
+                        if (progress.status == DownloadManager.STATUS_SUCCESSFUL) {
+                            Log.i(TAG, "Native DownloadManager completed download ID $id!")
+                            downloadScope.launch {
+                                autoExtractDownloadedZip(effectiveCtx)
                             }
+                        } else {
+                            Log.w(TAG, "Native DownloadManager finished ID $id with non-success status=${progress.status}; skipping extraction")
                         }
                         try {
-                            ctx?.unregisterReceiver(this)
-                        } catch (_: Exception) {}
+                            appContext.unregisterReceiver(this)
+                        } catch (_: Exception) {
+                            runCatching { ctx?.unregisterReceiver(this) }
+                        }
                     }
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                appContext.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             } else {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
-                context.registerReceiver(receiver, filter)
+                appContext.registerReceiver(receiver, filter)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed registering download receiver: ${e.message}")
@@ -354,6 +363,24 @@ object GDriveDownloaderManager {
         return success
     }
 
+    internal fun resolveRedirectUrl(baseUrl: java.net.URL, location: String): java.net.URL {
+        return java.net.URL(baseUrl, location)
+    }
+
+    private fun isTrustedGoogleHost(host: String): Boolean {
+        val h = host.trim().lowercase()
+        return h == "google.com" ||
+            h.endsWith(".google.com") ||
+            h == "googleusercontent.com" ||
+            h.endsWith(".googleusercontent.com")
+    }
+
+    internal fun shouldForwardCookiesOnRedirect(fromHost: String, toHost: String): Boolean {
+        if (fromHost.isBlank() || toHost.isBlank()) return false
+        if (fromHost.equals(toHost, ignoreCase = true)) return true
+        return isTrustedGoogleHost(fromHost) && isTrustedGoogleHost(toHost)
+    }
+
     /**
      * In-App Direct Coroutine HTTP Downloader.
      * Bypasses system DownloadManager and downloads GDrive package directly inside app thread with live 64KB progress callback.
@@ -365,36 +392,49 @@ object GDriveDownloaderManager {
     ): File? {
         val downloadUrl = getDirectDownloadUrl(fileId)
         val targetFile = getWritableDownloadFile(context, "BosSing.zip")
+        var activeConnection: java.net.HttpURLConnection? = null
+        var downloadSucceeded = false
 
         try {
             var url = java.net.URL(downloadUrl)
-            var connection = url.openConnection() as java.net.HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.instanceFollowRedirects = true
-            connection.connectTimeout = 20000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BosSingKaraoke/1.0")
-            connection.connect()
+            var currentConn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = 20000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BosSingKaraoke/1.0")
+                connect()
+            }
+            activeConnection = currentConn
 
-            var responseCode = connection.responseCode
+            var responseCode = currentConn.responseCode
             var redirectCount = 0
-            var cookies: String? = connection.getHeaderField("Set-Cookie")
+            var cookies: String? = currentConn.getHeaderField("Set-Cookie")
 
             while ((responseCode == 301 || responseCode == 302 || responseCode == 303 || responseCode == 307) && redirectCount < 6) {
-                val newUrlStr = connection.getHeaderField("Location") ?: break
-                url = java.net.URL(newUrlStr)
-                connection = url.openConnection() as java.net.HttpURLConnection
-                connection.requestMethod = "GET"
-                connection.instanceFollowRedirects = true
-                connection.connectTimeout = 20000
-                connection.readTimeout = 30000
-                connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BosSingKaraoke/1.0")
-                if (!cookies.isNullOrBlank()) {
-                    connection.setRequestProperty("Cookie", cookies)
+                val newUrlStr = currentConn.getHeaderField("Location") ?: break
+                val previousHost = url.host ?: ""
+                currentConn.disconnect()
+                val nextUrl = resolveRedirectUrl(url, newUrlStr)
+                val forwardCookies = shouldForwardCookiesOnRedirect(previousHost, nextUrl.host ?: "")
+                if (!forwardCookies) {
+                    cookies = null
                 }
-                connection.connect()
-                responseCode = connection.responseCode
-                val newCookies = connection.getHeaderField("Set-Cookie")
+                url = nextUrl
+                currentConn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 20000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BosSingKaraoke/1.0")
+                    if (forwardCookies && !cookies.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookies)
+                    }
+                    connect()
+                }
+                activeConnection = currentConn
+                responseCode = currentConn.responseCode
+                val newCookies = currentConn.getHeaderField("Set-Cookie")
                 if (!newCookies.isNullOrBlank()) {
                     cookies = newCookies
                 }
@@ -406,38 +446,41 @@ object GDriveDownloaderManager {
                 return null
             }
 
-            var contentLength = connection.contentLengthLong
+            val contentLength = currentConn.contentLengthLong
             // If server does not report content length (e.g. gzip or chunked), estimate based on ~620MB
             val estimatedTotalBytes = if (contentLength > 50_000_000L) contentLength else 620_000_000L
 
-            val inputStream = connection.inputStream
-            val outputStream = java.io.FileOutputStream(targetFile)
-
-            val buffer = ByteArray(65536)
             var bytesReadTotal = 0L
-            var read: Int
-
-            while (inputStream.read(buffer).also { read = it } != -1) {
-                outputStream.write(buffer, 0, read)
-                bytesReadTotal += read
-                val reportedTotal = if (contentLength > 0) contentLength else estimatedTotalBytes
-                val pct = ((bytesReadTotal * 100) / reportedTotal).toInt().coerceIn(0, 99)
-                onProgress(bytesReadTotal, reportedTotal, pct)
+            currentConn.inputStream.use { inputStream ->
+                java.io.FileOutputStream(targetFile).use { outputStream ->
+                    val buffer = ByteArray(65536)
+                    var read: Int
+                    while (inputStream.read(buffer).also { read = it } != -1) {
+                        outputStream.write(buffer, 0, read)
+                        bytesReadTotal += read
+                        val reportedTotal = if (contentLength > 0) contentLength else estimatedTotalBytes
+                        val pct = ((bytesReadTotal * 100) / reportedTotal).toInt().coerceIn(0, 99)
+                        onProgress(bytesReadTotal, reportedTotal, pct)
+                    }
+                    outputStream.flush()
+                }
             }
-
-            outputStream.flush()
-            outputStream.close()
-            inputStream.close()
 
             // 100% complete signal
             onProgress(bytesReadTotal, bytesReadTotal, 100)
 
             if (targetFile.exists() && targetFile.length() > 500_000L) {
+                downloadSucceeded = true
                 Log.i(TAG, "Download finished successfully: ${targetFile.absolutePath} (${targetFile.length()} bytes)")
                 return targetFile
             }
         } catch (e: Exception) {
             Log.e(TAG, "Direct HTTP coroutine download failed: ${e.message}", e)
+        } finally {
+            runCatching { activeConnection?.disconnect() }
+            if (!downloadSucceeded) {
+                runCatching { if (targetFile.exists()) targetFile.delete() }
+            }
         }
         return null
     }

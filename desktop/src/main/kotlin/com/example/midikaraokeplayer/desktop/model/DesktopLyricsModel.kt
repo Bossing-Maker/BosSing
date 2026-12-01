@@ -32,12 +32,14 @@ data class DesktopLyricLine(
 
     fun resolveSyllableEndMs(index: Int): Long {
         val syl = syllables.getOrNull(index) ?: return timestampMs
-        if (syl.durationMs > 0L) {
-            return syl.startMs + syl.durationMs
-        }
         val nextSyl = syllables.getOrNull(index + 1)
-        if (nextSyl != null && nextSyl.startMs > syl.startMs) {
-            return nextSyl.startMs
+        val nextStartMs = if (nextSyl != null && nextSyl.startMs > syl.startMs) nextSyl.startMs else null
+        if (syl.durationMs > 0L) {
+            val rawEnd = syl.startMs + syl.durationMs
+            return if (nextStartMs != null) minOf(rawEnd, nextStartMs) else rawEnd
+        }
+        if (nextStartMs != null) {
+            return nextStartMs
         }
         if (durationMs > 0L) {
             val lineEnd = timestampMs + durationMs
@@ -132,19 +134,77 @@ data class DesktopLyricsData(
     val lineCount: Int get() = lines.size
     val hasMelody: Boolean get() = melodyNotes.isNotEmpty()
 
+    @Transient
+    private val maxMelodyNoteDurationMs: Long =
+        melodyNotes.maxOfOrNull { it.durationMs.coerceAtLeast(0L) } ?: 0L
+
+    @Transient
+    private val isMelodySortedByStart: Boolean =
+        melodyNotes.size <= 1 || (1 until melodyNotes.size).all { melodyNotes[it - 1].startMs <= melodyNotes[it].startMs }
+
     fun getActiveMelodyNote(currentMs: Long): DesktopMelodyNote? {
         if (melodyNotes.isEmpty()) return null
-        return melodyNotes.firstOrNull { currentMs in it.startMs..it.endMs }
-            ?: melodyNotes.firstOrNull { currentMs in (it.startMs - 80L)..(it.endMs + 80L) }
+        if (!isMelodySortedByStart || melodyNotes.size <= 24) {
+            return melodyNotes.firstOrNull { currentMs in it.startMs..it.endMs }
+                ?: melodyNotes.firstOrNull { currentMs in (it.startMs - 80L)..(it.endMs + 80L) }
+        }
+
+        // Binary search upper bound where startMs <= currentMs + 80L
+        var lo = 0
+        var hi = melodyNotes.size
+        val upperLimit = currentMs + 80L
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (melodyNotes[mid].startMs <= upperLimit) lo = mid + 1 else hi = mid
+        }
+        val minStartThreshold = currentMs - maxMelodyNoteDurationMs - 80L
+
+        var exactMatch: DesktopMelodyNote? = null
+        var toleranceMatch: DesktopMelodyNote? = null
+        var idx = lo - 1
+        while (idx >= 0) {
+            val note = melodyNotes[idx]
+            if (note.startMs < minStartThreshold) break
+            if (currentMs in note.startMs..note.endMs) {
+                exactMatch = note
+            } else if (currentMs in (note.startMs - 80L)..(note.endMs + 80L)) {
+                toleranceMatch = note
+            }
+            idx--
+        }
+        return exactMatch ?: toleranceMatch
+    }
+
+    /**
+     * Returns the active melody note, or the nearest melody note within [maxGapMs]
+     * for smooth visual centering and phrase continuity on the Live Pitch Ribbon.
+     */
+    fun getNearestMelodyNote(currentMs: Long, maxGapMs: Long = 500L): DesktopMelodyNote? {
+        getActiveMelodyNote(currentMs)?.let { return it }
+        if (melodyNotes.isEmpty() || maxGapMs <= 0L) return null
+
+        var bestNote: DesktopMelodyNote? = null
+        var bestDist = Long.MAX_VALUE
+        for (note in melodyNotes) {
+            val dist = when {
+                currentMs < note.startMs -> note.startMs - currentMs
+                currentMs > note.endMs -> currentMs - note.endMs
+                else -> 0L
+            }
+            if (dist <= maxGapMs && dist < bestDist) {
+                bestDist = dist
+                bestNote = note
+            }
+        }
+        return bestNote
     }
 
     fun getActiveAndNextLines(currentMs: Long): Pair<DesktopLyricLine?, DesktopLyricLine?> {
         if (lines.isEmpty()) return Pair(null, null)
 
-        var activeIndex = -1
-        for (i in lines.indices) {
+        fun effectiveEntryMs(i: Int): Long {
             val line = lines[i]
-            val effectiveEntryMs = if (i == 0) {
+            return if (i == 0) {
                 line.timestampMs - 1500L
             } else {
                 val prev = lines[i - 1]
@@ -153,13 +213,20 @@ data class DesktopLyricsData(
                     .coerceAtLeast(prevCompletedMs)
                     .coerceAtMost(line.timestampMs)
             }
+        }
 
-            if (currentMs >= effectiveEntryMs) {
-                activeIndex = i
+        // Binary search for the last line index whose effectiveEntryMs <= currentMs
+        var lo = 0
+        var hi = lines.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (effectiveEntryMs(mid) <= currentMs) {
+                lo = mid + 1
             } else {
-                break
+                hi = mid
             }
         }
+        val activeIndex = lo - 1
 
         if (activeIndex >= 0) {
             val active = lines[activeIndex]

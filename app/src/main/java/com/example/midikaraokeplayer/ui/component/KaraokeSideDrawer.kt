@@ -427,23 +427,32 @@ fun KaraokeSideDrawer(
                 1 -> {
                     // TAB 1: INSTANT SONGBOOK SEARCH (Matches SongLibraryDialog.kt Styling)
                     var searchQuery by remember { mutableStateOf("") }
+                    var debouncedSearchQuery by remember { mutableStateOf("") }
+                    androidx.compose.runtime.LaunchedEffect(searchQuery) {
+                        if (searchQuery.isBlank()) {
+                            debouncedSearchQuery = searchQuery
+                        } else {
+                            kotlinx.coroutines.delay(130L)
+                            debouncedSearchQuery = searchQuery
+                        }
+                    }
                     val filteredSongs by androidx.compose.runtime.produceState(
                         initialValue = emptyList<SongItem>(),
                         allSongs,
-                        searchQuery,
+                        debouncedSearchQuery,
                         onSearchSongs
                     ) {
                         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                             if (onSearchSongs != null) {
-                                onSearchSongs(searchQuery)
+                                onSearchSongs(debouncedSearchQuery)
                             } else {
-                                if (searchQuery.isBlank()) {
+                                if (debouncedSearchQuery.isBlank()) {
                                     allSongs.take(50)
                                 } else {
-                                    val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
+                                    val q = debouncedSearchQuery.trim().lowercase(java.util.Locale.ROOT)
                                     allSongs.filter { s ->
-                                        s.title.lowercase(java.util.Locale.ROOT).contains(q) ||
-                                        s.artist.lowercase(java.util.Locale.ROOT).contains(q) ||
+                                        s.title.contains(q, ignoreCase = true) ||
+                                        s.artist.contains(q, ignoreCase = true) ||
                                         (s.songNumber != null && s.songNumber.toString().contains(q))
                                     }.take(50)
                                 }
@@ -518,7 +527,11 @@ fun KaraokeSideDrawer(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                itemsIndexed(filteredSongs) { _, song ->
+                                itemsIndexed(
+                                    items = filteredSongs,
+                                    key = { _, song -> song.id },
+                                    contentType = { _, _ -> "search_song" }
+                                ) { _, song ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -623,7 +636,11 @@ fun KaraokeSideDrawer(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                itemsIndexed(reservedQueue) { idx, song ->
+                                itemsIndexed(
+                                    items = reservedQueue,
+                                    key = { idx, song -> "${song.id}_$idx" },
+                                    contentType = { _, _ -> "queue_song" }
+                                ) { idx, song ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1042,7 +1059,11 @@ fun KaraokeSideDrawer(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    itemsIndexed(fontOptions) { _, opt ->
+                                    itemsIndexed(
+                                        items = fontOptions,
+                                        key = { _, opt -> opt.id },
+                                        contentType = { _, opt -> if (opt.isCustom) "custom_font" else "builtin_font" }
+                                    ) { _, opt ->
                                         val isSelected = currentSettings.fontId == opt.id || currentSettings.fontDisplayName == opt.displayName
 
                                         Row(
@@ -1171,11 +1192,9 @@ fun KaraokeSideDrawer(
                         }
 
                         "SOUNDFONTS" -> {
-                            // IN-DECK COVER SUB-PANEL: DUAL SOUNDFONT BANKS MANAGER (2 SUB-TABS)
-                            val availableSFs = remember(soundFontManager) { soundFontManager?.getAvailableSoundFonts() ?: emptyList() }
+                            // IN-DECK COVER SUB-PANEL: SOUNDFONT BANKS MANAGER
+                            var availableSFs by remember(soundFontManager) { mutableStateOf(soundFontManager?.getAvailableSoundFonts() ?: emptyList()) }
                             var currentPrimarySF by remember(soundFontManager) { mutableStateOf(soundFontManager?.getActiveSoundFont()) }
-                            var currentSecondarySF by remember(soundFontManager) { mutableStateOf(soundFontManager?.getSecondarySoundFont()) }
-                            var sfSubTab by remember { mutableIntStateOf(0) }
 
                             Column(modifier = Modifier.fillMaxSize()) {
                                 Row(
@@ -1204,52 +1223,6 @@ fun KaraokeSideDrawer(
                                 Spacer(modifier = Modifier.height(6.dp))
 
                                 // 2 Compact Sub-Tabs: [ 🟢 Primary GM Bank ] | [ ⚡ HD Sound Layer ]
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MidnightNavyPanel)
-                                        .border(1.dp, Color(0xFF283750), RoundedCornerShape(8.dp))
-                                        .padding(2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (sfSubTab == 0) NeonCyan.copy(alpha = 0.25f) else Color.Transparent)
-                                            .border(1.dp, if (sfSubTab == 0) NeonCyan else Color.Transparent, RoundedCornerShape(6.dp))
-                                            .clickable { sfSubTab = 0 }
-                                            .padding(vertical = 5.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "🟢 Primary GM Bank",
-                                            color = if (sfSubTab == 0) NeonCyan else SoftWhite.copy(alpha = 0.7f),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (sfSubTab == 1) NeonGold.copy(alpha = 0.25f) else Color.Transparent)
-                                            .border(1.dp, if (sfSubTab == 1) NeonGold else Color.Transparent, RoundedCornerShape(6.dp))
-                                            .clickable { sfSubTab = 1 }
-                                            .padding(vertical = 5.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "⚡ HD Sound Layer",
-                                            color = if (sfSubTab == 1) NeonGold else SoftWhite.copy(alpha = 0.7f),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-
                                 Spacer(modifier = Modifier.height(6.dp))
 
                                 if (rustTelemetry.isSoundFontLoading) {
@@ -1286,45 +1259,14 @@ fun KaraokeSideDrawer(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    if (sfSubTab == 1) {
-                                        item {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(Color(0xFF161E2E))
-                                                    .border(1.dp, if (currentSecondarySF == null) NeonPink else Color(0xFF222D42), RoundedCornerShape(8.dp))
-                                                    .clickable {
-                                                        soundFontManager?.setSecondarySoundFont(null)
-                                                        currentSecondarySF = null
-                                                    }
-                                                    .padding(8.dp),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column {
-                                                    Text("🚫 Disable Secondary HD Layer", color = SoftWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                                    Text("Plays single Primary GM Soundbank", color = TextMuted, fontSize = 9.5.sp)
-                                                }
-                                                Text(
-                                                    text = if (currentSecondarySF == null) "OFF" else "DISABLE",
-                                                    color = NeonPink,
-                                                    fontSize = 9.5.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    itemsIndexed(availableSFs) { _, sf ->
+                                    itemsIndexed(
+                                        items = availableSFs,
+                                        key = { _, sf -> sf.id },
+                                        contentType = { _, _ -> "soundfont" }
+                                    ) { _, sf ->
                                         val isPrimary = currentPrimarySF?.id == sf.id
-                                        val isSecondary = currentSecondarySF?.id == sf.id
 
-                                        val cardBorder = when {
-                                            isPrimary -> NeonCyan
-                                            isSecondary -> NeonGold
-                                            else -> Color(0xFF222D42)
-                                        }
+                                        val cardBorder = if (isPrimary) NeonCyan else Color(0xFF222D42)
 
                                         Row(
                                             modifier = Modifier
@@ -1338,11 +1280,7 @@ fun KaraokeSideDrawer(
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = sf.name,
-                                                    color = when {
-                                                        isPrimary -> NeonCyan
-                                                        isSecondary -> NeonGold
-                                                        else -> SoftWhite
-                                                    },
+                                                    color = if (isPrimary) NeonCyan else SoftWhite,
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 11.sp
                                                 )
@@ -1353,46 +1291,21 @@ fun KaraokeSideDrawer(
                                                 )
                                             }
 
-                                            if (sfSubTab == 0) {
-                                                Text(
-                                                    text = if (isPrimary) "🟢 ACTIVE GM" else "SELECT PRIMARY",
-                                                    color = if (isPrimary) NeonGold else NeonCyan,
-                                                    fontSize = 9.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(4.dp))
-                                                        .background(if (isPrimary) NeonCyan.copy(alpha = 0.25f) else Color(0xFF1E283C))
-                                                        .border(1.dp, if (isPrimary) NeonCyan else Color(0xFF334563), RoundedCornerShape(4.dp))
-                                                        .clickable {
-                                                            soundFontManager?.setActiveSoundFont(sf)
-                                                            currentPrimarySF = soundFontManager?.getActiveSoundFont()
-                                                        }
-                                                        .padding(horizontal = 6.dp, vertical = 3.dp)
-                                                )
-                                            } else {
-                                                if (sf.id != "system_default") {
-                                                    Text(
-                                                        text = if (isSecondary) "⚡ ACTIVE HD" else "SET HD LAYER",
-                                                        color = if (isSecondary) VividNeonGreen else NeonGold,
-                                                        fontSize = 9.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(4.dp))
-                                                            .background(if (isSecondary) NeonGold.copy(alpha = 0.25f) else Color(0xFF1E283C))
-                                                            .border(1.dp, if (isSecondary) NeonGold else Color(0xFF334563), RoundedCornerShape(4.dp))
-                                                            .clickable {
-                                                                if (isSecondary) {
-                                                                    soundFontManager?.setSecondarySoundFont(null)
-                                                                    currentSecondarySF = null
-                                                                } else {
-                                                                    soundFontManager?.setSecondarySoundFont(sf)
-                                                                    currentSecondarySF = soundFontManager?.getSecondarySoundFont()
-                                                                }
-                                                            }
-                                                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                            }
+                                            Text(
+                                                text = if (isPrimary) "🟢 ACTIVE" else "SELECT",
+                                                color = if (isPrimary) NeonGold else NeonCyan,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(if (isPrimary) NeonCyan.copy(alpha = 0.25f) else Color(0xFF1E283C))
+                                                    .border(1.dp, if (isPrimary) NeonCyan else Color(0xFF334563), RoundedCornerShape(4.dp))
+                                                    .clickable {
+                                                        soundFontManager?.setActiveSoundFont(sf)
+                                                        currentPrimarySF = soundFontManager?.getActiveSoundFont()
+                                                    }
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                            )
                                         }
                                     }
 
@@ -1403,7 +1316,10 @@ fun KaraokeSideDrawer(
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .background(MidnightNavyPanel)
                                                 .border(1.dp, Color(0xFF283750), RoundedCornerShape(8.dp))
-                                                .clickable { soundFontManager?.scanBosSingSoundFonts() }
+                                                .clickable {
+                                                    availableSFs = soundFontManager?.getAvailableSoundFonts() ?: emptyList()
+                                                    currentPrimarySF = soundFontManager?.getActiveSoundFont()
+                                                }
                                                 .padding(10.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1988,49 +1904,29 @@ fun KaraokeSideDrawer(
                                                 onNext = { onToggleVocalDucking(!isVocalDuckingEnabled) }
                                             )
 
-                                            // 7. Audio Engine Selector (BASSMIDI Default vs RustySynth Beta vs Native Sonivox)
+                                            // 7. Audio Engine Indicator
                                             CompactSettingRow(
                                                 title = "Audio Engine",
-                                                valueText = when (synthEngineType) {
-                                                    SynthesizerEngineType.BASSMIDI_HD -> "BASSMIDI"
-                                                    SynthesizerEngineType.RUSTYSYNTH_BETA -> "RUSTY SYNTH (BETA)"
-                                                    SynthesizerEngineType.SONIVOX_NATIVE -> "NATIVE (Sonivox)"
-                                                },
-                                                valueColor = when (synthEngineType) {
-                                                    SynthesizerEngineType.BASSMIDI_HD -> NeonGold
-                                                    SynthesizerEngineType.RUSTYSYNTH_BETA -> VividNeonGreen
-                                                    SynthesizerEngineType.SONIVOX_NATIVE -> Color(0xFF29B6F6)
-                                                },
-                                                onPrevious = {
-                                                    val all = SynthesizerEngineType.entries
-                                                    val idx = all.indexOf(synthEngineType).coerceAtLeast(0)
-                                                    val next = all[(idx - 1 + all.size) % all.size]
-                                                    onSynthEngineChange(next)
-                                                },
-                                                onNext = {
-                                                    val all = SynthesizerEngineType.entries
-                                                    val idx = all.indexOf(synthEngineType).coerceAtLeast(0)
-                                                    val next = all[(idx + 1) % all.size]
-                                                    onSynthEngineChange(next)
-                                                }
+                                                valueText = "BASSMIDI HD",
+                                                valueColor = NeonGold,
+                                                onPrevious = { onSynthEngineChange(SynthesizerEngineType.BASSMIDI_HD) },
+                                                onNext = { onSynthEngineChange(SynthesizerEngineType.BASSMIDI_HD) }
                                             )
 
-                                            // 8. Output Volume Booster (When BASSMIDI or RustySynth is active)
-                                            if (synthEngineType == SynthesizerEngineType.BASSMIDI_HD || synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {
-                                                CompactSettingRow(
-                                                    title = "BASS Output Boost",
-                                                    valueText = "${(bassMidiGain * 100).toInt()}%${if (bassMidiGain >= 2.0f) " (MAX)" else ""}",
-                                                    valueColor = if (bassMidiGain >= 2.0f) NeonCyan else NeonGold,
-                                                    onPrevious = {
-                                                        val next = (bassMidiGain - 0.15f).coerceIn(0.80f, 2.50f)
-                                                        onBassMidiGainChange(next)
-                                                    },
-                                                    onNext = {
-                                                        val next = (bassMidiGain + 0.15f).coerceIn(0.80f, 2.50f)
-                                                        onBassMidiGainChange(next)
-                                                    }
-                                                )
-                                            }
+                                            // 8. Output Volume Booster
+                                            CompactSettingRow(
+                                                title = "BASS Output Boost",
+                                                valueText = "${(bassMidiGain * 100).toInt()}%${if (bassMidiGain >= 2.0f) " (MAX)" else ""}",
+                                                valueColor = if (bassMidiGain >= 2.0f) NeonCyan else NeonGold,
+                                                onPrevious = {
+                                                    val next = (bassMidiGain - 0.15f).coerceIn(0.80f, 2.50f)
+                                                    onBassMidiGainChange(next)
+                                                },
+                                                onNext = {
+                                                    val next = (bassMidiGain + 0.15f).coerceIn(0.80f, 2.50f)
+                                                    onBassMidiGainChange(next)
+                                                }
+                                            )
 
                                             // 9. RustySynth (Beta) Telemetry, Polyphony, Buffer Profile & Audio Panic
                                             if (synthEngineType == SynthesizerEngineType.RUSTYSYNTH_BETA) {

@@ -127,5 +127,24 @@ class Phase19UsbAndSongbookTest {
             tempUsb.deleteRecursively()
         }
     }
+
+    @Test
+    fun testStreamingWriteTextSongbookMatchesContent() {
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "bossing_stream_songbook_${System.currentTimeMillis()}")
+        tempDir.mkdirs()
+        try {
+            val textFile = File(tempDir, "Streamed_Songbook.txt")
+            SongbookExporter.writeTextSongbookToFile(sampleSongs, textFile)
+            assertTrue("Streamed text file should exist", textFile.exists())
+            val content = textFile.readText(Charsets.UTF_8)
+            assertTrue(content.contains("BOSSING KARAOKE OFFICIAL SONGBOOK"))
+            assertTrue(content.contains("100001"))
+            assertTrue(content.contains("Anak"))
+            assertTrue(content.contains("000079"))
+            assertTrue(content.contains("My Way"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
 

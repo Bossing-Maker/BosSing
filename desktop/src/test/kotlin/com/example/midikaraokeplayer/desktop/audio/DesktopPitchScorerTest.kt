@@ -278,6 +278,77 @@ class DesktopPitchScorerTest {
         assertEquals("Single frame must score immediately when 2-frame flag is OFF", "PERFECT", scorer.scoreState.value.rating)
     }
 
+    @Test
+    fun testYinNoteRoundingDcRejectionAndHighFreqImmunity() {
+        assertEquals("68.98 (2 cents below A4) must round to A4, not G#4", "A4", YinPitchDetector.midiNoteToName(68.98f))
+        assertEquals("60.49 must round to C4", "C4", YinPitchDetector.midiNoteToName(60.49f))
+        assertEquals("60.51 must round to C#4", "C#4", YinPitchDetector.midiNoteToName(60.51f))
+        assertEquals("--", YinPitchDetector.midiNoteToName(0f))
+
+        // Constant DC-offset silence must NOT trigger voiced detection
+        val dcSilence = FloatArray(bufferSize) { 0.05f }
+        val dcResult = scorer.pitchDetector.process(dcSilence, scorer.micCapture.silenceThreshold)
+        assertFalse("DC offset silence must remain unvoiced", dcResult.isVoiced)
+
+        // 440 Hz vocal tone + DC offset + ultrasonic/high-frequency sibilance (2600 Hz)
+        val contaminated = FloatArray(bufferSize) { i ->
+            val vocal = sin(2.0 * Math.PI * 440.0 * i / sampleRate) * 0.45
+            val sibilance = sin(2.0 * Math.PI * 2600.0 * i / sampleRate) * 0.08
+            (vocal + sibilance + 0.04).toFloat()
+        }
+        val cleanResult = scorer.pitchDetector.process(contaminated, scorer.micCapture.silenceThreshold)
+        assertTrue("440 Hz with DC offset & high-frequency component must be voiced", cleanResult.isVoiced)
+        assertEquals("A4", cleanResult.noteName)
+        assertEquals(69.0f, cleanResult.midiNote, 0.25f)
+    }
+
+    @Test
+    fun testOctaveAlignmentAndSignedCentsTelemetry() {
+        assertEquals(0.0f, DesktopPitchScorer.computeSignedOctaveDiffSemitones(57.0f, 69.0f), 0.001f)
+        assertEquals(69.25f, DesktopPitchScorer.alignPitchOctaveToReference(57.25f, 69.0f), 0.001f)
+        assertEquals(68.80f, DesktopPitchScorer.alignPitchOctaveToReference(80.80f, 69.0f), 0.001f)
+
+        // Sing ~25 cents sharp above A3 (~223.21 Hz) against A4 (69) target
+        val targetNote = DesktopMelodyNote(noteNumber = 69, startMs = 1000L, durationMs = 3000L)
+        val lyricsData = DesktopLyricsData(melodyNotes = listOf(targetNote))
+        scorer.updatePlaybackContext(positionMs = 1500L, lyrics = lyricsData, keyTranspose = 0)
+
+        val sharpA3Hz = 440.0f * Math.pow(2.0, (57.25 - 69.0) / 12.0).toFloat()
+        val (buf, rms) = generateSineWaveBuffer(sharpA3Hz)
+        scorer.pitchScorerProcessBuffer(buf, rms)
+
+        val state = scorer.scoreState.value
+        assertEquals("PERFECT", state.rating)
+        assertTrue("Signed diff must be positive (+sharp): ${state.signedDiffSemitones}", state.signedDiffSemitones in 0.15f..0.35f)
+        assertTrue("Cents offset must be positive (+25c +/-10c): ${state.pitchCentsOffset}", state.pitchCentsOffset in 15..35)
+    }
+
+    @Test
+    fun testFreeSingingTrailDoesNotPolluteFinalScoreAndRibbonBounds() {
+        val note = DesktopMelodyNote(noteNumber = 64, startMs = 5000L, durationMs = 1000L)
+        val lyrics = DesktopLyricsData(melodyNotes = listOf(note))
+        assertNotNull("Nearest melody note helper must bridge 400ms gap", lyrics.getNearestMelodyNote(4600L, maxGapMs = 500L))
+        assertNull("Nearest melody note helper must return null beyond maxGapMs", lyrics.getNearestMelodyNote(1000L, maxGapMs = 500L))
+
+        // Sing during instrumental gap (no active target note)
+        scorer.updatePlaybackContext(positionMs = 1500L, lyrics = lyrics, keyTranspose = 0)
+        val (buf, rms) = generateSineWaveBuffer(440.0f)
+        repeat(20) { idx ->
+            scorer.updatePlaybackContext(positionMs = 1500L + (idx * 20L), lyrics = lyrics, keyTranspose = 0)
+            scorer.pitchScorerProcessBuffer(buf, rms)
+        }
+
+        assertTrue("Free singing during gap must record pitch trail points", scorer.getPitchHistorySnapshot().isNotEmpty())
+        assertNull("Free singing trail point rating must remain null", scorer.getPitchHistorySnapshot().last().rating)
+        assertNull("Final score must remain null when no target note frames were evaluated", scorer.computeFinalPerformanceScore())
+
+        val cleanBounds = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computePitchRibbonBounds(1280, 720, false)
+        val bannerBounds = com.example.midikaraokeplayer.desktop.ui.DesktopStageWindow.computePitchRibbonBounds(1280, 720, true)
+        assertTrue("Clean stage ribbon must sit below top HUD pills (>= 66px)", cleanBounds.y >= 66f)
+        assertTrue("Top-banner stage ribbon must shift below banners (>= 140px)", bannerBounds.y >= 140f)
+        assertTrue("Ribbon must stay above default bottom lyric zone (< 280px)", bannerBounds.y + bannerBounds.height < 280f)
+    }
+
     private fun DesktopPitchScorer.pitchScorerProcessBuffer(buffer: FloatArray, rms: Float) {
         val method = DesktopPitchScorer::class.java.getDeclaredMethod("processAudioBuffer", FloatArray::class.java, Float::class.javaPrimitiveType)
         method.isAccessible = true

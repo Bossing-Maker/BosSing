@@ -87,7 +87,10 @@ class DesktopKaraokeHttpServer(
         private val VIRTUAL_ADAPTER_KEYWORDS = listOf(
             "vethernet", "hyper-v", "wsl", "docker", "vmware", "virtualbox", "vbox",
             "virbr", "tap", "tun", "wg", "wireguard", "tailscale", "zerotier",
-            "hamachi", "openvpn", "teredo", "isatap", "bluetooth", "npcap",
+            "hamachi", "openvpn", "radmin", "clash", "mihomo", "sing-box",
+            "surfshark", "nordlynx", "expressvpn", "proton", "mullvad",
+            "cisco", "anyconnect", "fortinet", "rndis", "wi-fi direct",
+            "teredo", "isatap", "bluetooth", "npcap",
             "loopback", "virtual", "km-test", "pseudo"
         )
 
@@ -97,7 +100,7 @@ class DesktopKaraokeHttpServer(
             return VIRTUAL_ADAPTER_KEYWORDS.any { kw -> combined.contains(kw) }
         }
 
-        fun selectPreferredLanIpv4(candidates: List<NetworkInterfaceCandidate>): String {
+        fun rankLanCandidates(candidates: List<NetworkInterfaceCandidate>): List<NetworkInterfaceCandidate> {
             val validNonLoopback = candidates.filter { c ->
                 c.isUp &&
                     !c.isLoopback &&
@@ -108,7 +111,7 @@ class DesktopKaraokeHttpServer(
                     c.ipAddress != "0.0.0.0" &&
                     c.ipAddress.isNotBlank()
             }
-            if (validNonLoopback.isEmpty()) return "127.0.0.1"
+            if (validNonLoopback.isEmpty()) return emptyList()
 
             val physical = validNonLoopback.filterNot { isVirtualOrIgnoredInterface(it.name, it.displayName) }
             val pool = if (physical.isNotEmpty()) physical else validNonLoopback
@@ -126,7 +129,11 @@ class DesktopKaraokeHttpServer(
                 return score
             }
 
-            return pool.maxByOrNull { scoreCandidate(it) }?.ipAddress ?: "127.0.0.1"
+            return pool.distinctBy { it.ipAddress }.sortedByDescending { scoreCandidate(it) }
+        }
+
+        fun selectPreferredLanIpv4(candidates: List<NetworkInterfaceCandidate>): String {
+            return rankLanCandidates(candidates).firstOrNull()?.ipAddress ?: "127.0.0.1"
         }
 
         private fun isRfc1918ClassB(ip: String): Boolean {
@@ -180,6 +187,9 @@ class DesktopKaraokeHttpServer(
     @Volatile
     private var cachedLocalIp: String? = null
 
+    @Volatile
+    private var preferredIpOverride: String? = null
+
     var onCycleBgvRequested: (() -> String)? = null
     var onGetCurrentBgvName: (() -> String)? = null
     var onPlaySongDirect: ((DesktopSongItem) -> Boolean)? = null
@@ -207,8 +217,40 @@ class DesktopKaraokeHttpServer(
     val serverUrl: String
         get() = "http://$localIpAddress:$activePort"
 
+    fun getAvailableLanCandidates(): List<NetworkInterfaceCandidate> {
+        return rankLanCandidates(enumerateLanCandidates())
+    }
+
+    fun getActiveAdapterLabel(): String {
+        val ip = localIpAddress
+        val match = getAvailableLanCandidates().firstOrNull { it.ipAddress == ip }
+        return match?.displayName?.takeIf { it.isNotBlank() } ?: match?.name ?: "Local Network"
+    }
+
+    fun cyclePreferredLanIp(): String {
+        val candidates = getAvailableLanCandidates()
+        if (candidates.isEmpty()) {
+            preferredIpOverride = null
+            return refreshNetworkIp()
+        }
+        val curIp = localIpAddress
+        val curIdx = candidates.indexOfFirst { it.ipAddress == curIp }
+        val next = candidates[(curIdx + 1) % candidates.size]
+        preferredIpOverride = next.ipAddress
+        cachedLocalIp = next.ipAddress
+        return next.ipAddress
+    }
+
     fun refreshNetworkIp(): String {
-        val detected = detectLocalIpAddress()
+        val candidates = enumerateLanCandidates()
+        val ranked = rankLanCandidates(candidates)
+        val overrideIp = preferredIpOverride
+        val detected = if (overrideIp != null && ranked.any { it.ipAddress == overrideIp }) {
+            overrideIp
+        } else {
+            preferredIpOverride = null
+            ranked.firstOrNull()?.ipAddress ?: "127.0.0.1"
+        }
         cachedLocalIp = detected
         return detected
     }
@@ -444,6 +486,9 @@ class DesktopKaraokeHttpServer(
         json.put("melodyGuideMode", midiPlayer.melodyGuideMode)
         json.put("softGuideVolume", midiPlayer.softGuideVolume)
         json.put("guideMelodyVolume", midiPlayer.guideMelodyVolume)
+        json.put("synthEngine", midiPlayer.synthEngine)
+        json.put("isBassMidiAvailable", midiPlayer.isBassMidiAvailable)
+        json.put("isUsingBassMidi", midiPlayer.isUsingBassMidi)
         json.put("midiReverbLevel", midiPlayer.midiReverbLevel)
         json.put("bassBoostDb", midiPlayer.bassBoostDb)
         json.put("isVocalDuckingEnabled", midiPlayer.isVocalDuckingEnabled)
@@ -458,12 +503,16 @@ class DesktopKaraokeHttpServer(
             json.put("is10FootStageModeEnabled", settings.is10FootStageModeEnabled)
             json.put("isBgvEnabled", settings.isBgvEnabled)
             json.put("bgvDimmerLevel", settings.bgvDimmerLevel)
-            json.put("isLyricScrimEnabled", settings.isLyricScrimEnabled)
+            json.put("isLyricScrimEnabled", settings.effectiveLyricScrimLevel > 0.01f)
+            json.put("lyricScrimLevel", settings.effectiveLyricScrimLevel)
             json.put("isDuetBattleEnabled", settings.isDuetBattleEnabled)
             json.put("duetPlayer1Name", settings.duetPlayer1Name)
             json.put("duetPlayer2Name", settings.duetPlayer2Name)
             json.put("lyricStylePreset", settings.lyricStylePreset)
             json.put("lyricOutlineGlowIntensity", settings.lyricOutlineGlowIntensity)
+            json.put("lyricFontScale", settings.lyricFontScale)
+            json.put("lyricVerticalPos", settings.lyricVerticalPos)
+            json.put("lyricSyncOffsetMs", settings.lyricSyncOffsetMs)
         }
 
         val scoreState = midiPlayer.pitchScorer.scoreState.value
@@ -481,6 +530,10 @@ class DesktopKaraokeHttpServer(
         json.put("isNoiseGateEnabled", midiPlayer.micFxEngine.isNoiseGateEnabled)
         json.put("noiseGateThreshold", midiPlayer.micFxEngine.noiseGateThreshold.toDouble())
         json.put("isTonePresenceEnabled", midiPlayer.micFxEngine.isTonePresenceEnabled)
+        json.put("vocalEqPreset", midiPlayer.micFxEngine.vocalEqPreset.name)
+        json.put("vocalEqLowDb", midiPlayer.micFxEngine.vocalEqLowDb.toDouble())
+        json.put("vocalEqMidDb", midiPlayer.micFxEngine.vocalEqMidDb.toDouble())
+        json.put("vocalEqHighDb", midiPlayer.micFxEngine.vocalEqHighDb.toDouble())
         json.put("isKeypadVoiceEnabled", midiPlayer.buttonVoiceManager.isEnabled)
         json.put("isRecording", midiPlayer.performanceRecorder.isRecording.get())
 
@@ -926,13 +979,13 @@ class DesktopKaraokeHttpServer(
     private fun serveSoundboardList(output: OutputStream) {
         val pads = listOf(
             "horn" to "AIRHORN",
-            "applause" to "APPLAUSE",
             "laugh" to "LAUGH",
-            "cheer" to "CHEER",
             "buzzer" to "BUZZER",
             "fahhh" to "FAHHH",
             "buseng" to "BUSENG",
-            "2beses" to "2 BESES"
+            "2beses" to "2 BESES",
+            "kupal" to "KUPAL",
+            "iyot" to "IYOT"
         )
         val arr = JSONArray()
         for ((id, label) in pads) {
@@ -1552,7 +1605,10 @@ class DesktopKaraokeHttpServer(
     }
 
     private fun handleSoundFx(output: OutputStream, body: String) {
-        val sound = try { JSONObject(body).optString("sound", "horn") } catch (_: Exception) { "horn" }
+        val rawSound = try { JSONObject(body).optString("sound", "horn") } catch (_: Exception) { "horn" }
+        val sound = rawSound.trim().lowercase(Locale.ROOT)
+            .substringAfterLast('/').substringAfterLast('\\')
+            .removeSuffix(".mp3").ifBlank { "horn" }
         val ok = midiPlayer.scoreEngine.playSoundFx(sound)
         writeResponse(output, "200 OK", "application/json", JSONObject().put("success", ok).put("sound", sound).toString().toByteArray(StandardCharsets.UTF_8))
     }
@@ -1681,7 +1737,7 @@ class DesktopKaraokeHttpServer(
             writeForbidden(output, "Host Admin permission required to remove singer")
             return
         }
-        if (action in listOf("stop", "next", "skip", "next_song") && !isAdmin) {
+        if (action in listOf("stop", "cancel", "cancel_song", "next", "skip", "next_song") && !isAdmin) {
             writeForbidden(output, "Only Host Admin can skip or stop the song")
             return
         }
@@ -1692,6 +1748,11 @@ class DesktopKaraokeHttpServer(
         if (action in listOf(
                 "echo_level",
                 "vocal_preset",
+                "vocal_eq_low",
+                "vocal_eq_mid",
+                "vocal_eq_high",
+                "vocal_eq_preset",
+                "vocal_eq_reset",
                 "mic_monitor",
                 "toggle_mic_monitor",
                 "noise_gate",
@@ -1708,6 +1769,10 @@ class DesktopKaraokeHttpServer(
             writeForbidden(output, "Host Admin permission required to adjust vocal FX or recorder settings")
             return
         }
+        if (action in listOf("toggle_synth_engine", "synth_engine") && !isAdmin) {
+            writeForbidden(output, "Host Admin permission required to switch synthesizer engine")
+            return
+        }
 
         var extraBgv: String? = null
         when (action) {
@@ -1718,6 +1783,7 @@ class DesktopKaraokeHttpServer(
             "play" -> midiPlayer.resume()
             "pause" -> midiPlayer.pause()
             "stop" -> midiPlayer.stop()
+            "cancel", "cancel_song" -> midiPlayer.cancelSong()
             "next", "skip", "next_song" -> playQueuedNextSong()
             "prev", "previous", "prev_song" -> {
                 midiPlayer.seek(0L)
@@ -1923,7 +1989,56 @@ class DesktopKaraokeHttpServer(
                     !midiPlayer.micFxEngine.isTonePresenceEnabled
                 }
                 midiPlayer.setTonePresenceEnabled(next)
+                onUpdateStageSettings?.invoke { it.copy(isTonePresenceEnabled = next) }
                 midiPlayer.showHudMessage("VOCAL PRESENCE: ${if (next) "ON" else "OFF"}")
+            }
+            "vocal_eq_low", "vocal_eq_mid", "vocal_eq_high" -> {
+                val colonVal = if (actionLower.contains(":")) actionLower.substringAfter(":").toDoubleOrNull() else null
+                val rawDb = colonVal ?: json.optDouble("db", json.optDouble("value", 0.0))
+                val db = (if (rawDb.isNaN()) 0.0 else rawDb).toFloat().coerceIn(-12.0f, 12.0f)
+                when (action) {
+                    "vocal_eq_low" -> midiPlayer.setVocalEqLowDb(db)
+                    "vocal_eq_mid" -> midiPlayer.setVocalEqMidDb(db)
+                    "vocal_eq_high" -> midiPlayer.setVocalEqHighDb(db)
+                }
+                val fx = midiPlayer.micFxEngine
+                onUpdateStageSettings?.invoke {
+                    it.copy(
+                        vocalEqPreset = fx.vocalEqPreset.name,
+                        vocalEqLowDb = fx.vocalEqLowDb,
+                        vocalEqMidDb = fx.vocalEqMidDb,
+                        vocalEqHighDb = fx.vocalEqHighDb
+                    )
+                }
+                midiPlayer.showHudMessage("VOCAL EQ: ${fx.vocalEqLowDb}/${fx.vocalEqMidDb}/${fx.vocalEqHighDb} dB")
+            }
+            "vocal_eq_preset" -> {
+                val rawActionVal = json.optString("action", "")
+                val colonPreset = if (rawActionVal.contains(":")) rawActionVal.substringAfter(":").trim() else ""
+                val rawPreset = colonPreset.ifBlank {
+                    json.optString("preset", json.optString("vocalEqPreset", json.optString("value", ""))).trim()
+                }
+                val resolved = midiPlayer.setVocalEqPreset(rawPreset.ifBlank { null })
+                val fx = midiPlayer.micFxEngine
+                onUpdateStageSettings?.invoke {
+                    it.copy(
+                        vocalEqPreset = resolved.name,
+                        vocalEqLowDb = fx.vocalEqLowDb,
+                        vocalEqMidDb = fx.vocalEqMidDb,
+                        vocalEqHighDb = fx.vocalEqHighDb
+                    )
+                }
+            }
+            "vocal_eq_reset" -> {
+                midiPlayer.resetVocalEq()
+                onUpdateStageSettings?.invoke {
+                    it.copy(
+                        vocalEqPreset = "FLAT",
+                        vocalEqLowDb = 0.0f,
+                        vocalEqMidDb = 0.0f,
+                        vocalEqHighDb = 0.0f
+                    )
+                }
             }
             "keypad_voice", "toggle_keypad_voice" -> {
                 val next = if (json.has("enabled")) {
@@ -1951,7 +2066,7 @@ class DesktopKaraokeHttpServer(
                     midiPlayer.showHudMessage("BGV: $extraBgv")
                 }
             }
-            "cheer", "applause", "horn", "airhorn", "laugh", "buzzer", "fahhh", "buseng", "2beses" -> {
+            "cheer", "applause", "horn", "airhorn", "laugh", "buzzer", "fahhh", "buseng", "2beses", "kupal", "iyot" -> {
                 val fxKey = if (action == "airhorn") "horn" else action
                 midiPlayer.scoreEngine.playSoundFx(fxKey)
             }
@@ -1960,6 +2075,38 @@ class DesktopKaraokeHttpServer(
                 val next = !midiPlayer.playbackState.value.isCoinMode
                 midiPlayer.setCoinMode(next)
                 onUpdateStageSettings?.invoke { it.copy(isCoinMode = next) }
+            }
+            "toggle_synth_engine" -> {
+                val nextEngine = midiPlayer.toggleSynthEngine()
+                onUpdateStageSettings?.invoke { it.copy(synthEngine = nextEngine) }
+            }
+            "synth_engine" -> {
+                val rawEngine = (if (actionLower.contains(":")) actionLower.substringAfter(":").trim() else "")
+                    .ifBlank {
+                        json.optString("engine", json.optString("value", json.optString("mode", ""))).trim()
+                    }
+                val normalized = when (rawEngine.uppercase(Locale.US)) {
+                    "BASSMIDI", "BASS", "BASSMIDI_HD", "BASSMIDI HD" -> "BASSMIDI"
+                    "RUSTYSYNTH", "RUST", "RUSTYSYNTH + WASAPI", "GERVILL", "FLUIDSYNTH", "FLUID" -> "RUSTYSYNTH"
+                    else -> null
+                }
+                val targetEngine = normalized ?: if (midiPlayer.synthEngine == "BASSMIDI") "RUSTYSYNTH" else "BASSMIDI"
+                if (targetEngine != midiPlayer.synthEngine) {
+                    midiPlayer.toggleSynthEngine()
+                } else {
+                    midiPlayer.setSynthEngine(targetEngine)
+                    if (midiPlayer.synthEngine == "BASSMIDI") {
+                        if (midiPlayer.isBassMidiAvailable) {
+                            val instCount = midiPlayer.activeInstrumentCount
+                            midiPlayer.showHudMessage("SYNTH ENGINE: BASSMIDI HD ($instCount INST)")
+                        } else {
+                            midiPlayer.showHudMessage("BASSMIDI DLLS MISSING (libs/x64) — RUSTYSYNTH FALLBACK")
+                        }
+                    } else {
+                        midiPlayer.showHudMessage("SYNTH ENGINE: RUSTYSYNTH + WASAPI")
+                    }
+                }
+                onUpdateStageSettings?.invoke { it.copy(synthEngine = midiPlayer.synthEngine) }
             }
             "remove_queue" -> {
                 val idx = json.optInt("index", actionLower.substringAfter(":", "").toIntOrNull() ?: -1)
@@ -2031,7 +2178,8 @@ class DesktopKaraokeHttpServer(
             resp.put("battleVotes2", midiPlayer.battleVoteManager.votes2)
         }
         if (action in listOf(
-                "mic_volume", "echo_level", "vocal_preset", "mic_monitor", "toggle_mic_monitor",
+                "mic_volume", "echo_level", "vocal_preset", "vocal_eq_low", "vocal_eq_mid",
+                "vocal_eq_high", "vocal_eq_preset", "vocal_eq_reset", "mic_monitor", "toggle_mic_monitor",
                 "noise_gate", "noise_gate_toggle", "tone_presence", "tone_presence_toggle",
                 "keypad_voice", "toggle_keypad_voice"
             )
@@ -2039,6 +2187,10 @@ class DesktopKaraokeHttpServer(
             resp.put("micVolume", midiPlayer.micFxEngine.micVolume.toDouble())
             resp.put("echoLevel", midiPlayer.micFxEngine.echoLevel.toDouble())
             resp.put("vocalPreset", midiPlayer.micFxEngine.vocalPreset.name)
+            resp.put("vocalEqPreset", midiPlayer.micFxEngine.vocalEqPreset.name)
+            resp.put("vocalEqLowDb", midiPlayer.micFxEngine.vocalEqLowDb.toDouble())
+            resp.put("vocalEqMidDb", midiPlayer.micFxEngine.vocalEqMidDb.toDouble())
+            resp.put("vocalEqHighDb", midiPlayer.micFxEngine.vocalEqHighDb.toDouble())
             resp.put("isMicMonitorEnabled", midiPlayer.micFxEngine.isMonitorEnabled)
             resp.put("isNoiseGateEnabled", midiPlayer.micFxEngine.isNoiseGateEnabled)
             resp.put("isTonePresenceEnabled", midiPlayer.micFxEngine.isTonePresenceEnabled)
@@ -2046,6 +2198,11 @@ class DesktopKaraokeHttpServer(
         }
         if (action in listOf("toggle_recording", "start_recording", "stop_recording")) {
             resp.put("isRecording", midiPlayer.performanceRecorder.isRecording.get())
+        }
+        if (action in listOf("toggle_synth_engine", "synth_engine")) {
+            resp.put("synthEngine", midiPlayer.synthEngine)
+            resp.put("isBassMidiAvailable", midiPlayer.isBassMidiAvailable)
+            resp.put("isUsingBassMidi", midiPlayer.isUsingBassMidi)
         }
         writeResponse(output, "200 OK", "application/json", resp.toString().toByteArray(StandardCharsets.UTF_8))
     }
@@ -2081,7 +2238,7 @@ class DesktopKaraokeHttpServer(
         }
     }
 
-    private fun detectLocalIpAddress(): String {
+    private fun enumerateLanCandidates(): List<NetworkInterfaceCandidate> {
         return try {
             val candidates = mutableListOf<NetworkInterfaceCandidate>()
             val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
@@ -2106,10 +2263,14 @@ class DesktopKaraokeHttpServer(
                     }
                 }
             }
-            selectPreferredLanIpv4(candidates)
+            candidates
         } catch (_: Exception) {
-            "127.0.0.1"
+            emptyList()
         }
+    }
+
+    private fun detectLocalIpAddress(): String {
+        return selectPreferredLanIpv4(enumerateLanCandidates())
     }
 
     private fun writeResponse(output: OutputStream, status: String, contentType: String, body: ByteArray) {

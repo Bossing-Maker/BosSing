@@ -1,6 +1,8 @@
 package com.example.midikaraokeplayer.desktop.ui
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopAudioEngine
+import com.example.midikaraokeplayer.desktop.audio.DesktopPitchScorer
+import com.example.midikaraokeplayer.desktop.audio.YinPitchDetector
 import com.example.midikaraokeplayer.desktop.library.DesktopBlobSongLibraryRepository
 import com.example.midikaraokeplayer.desktop.library.SongbookExporter
 import com.example.midikaraokeplayer.desktop.library.SongbookGrouping
@@ -30,6 +32,7 @@ import com.example.midikaraokeplayer.desktop.score.DuetTurnResolver
 import com.example.midikaraokeplayer.desktop.server.DesktopKaraokeHttpServer
 import javafx.animation.AnimationTimer
 import javafx.animation.FadeTransition
+import javafx.animation.PauseTransition
 import javafx.animation.ScaleTransition
 import javafx.application.Platform
 import javafx.beans.property.SimpleDoubleProperty
@@ -37,13 +40,21 @@ import javafx.embed.swing.JFXPanel
 import javafx.embed.swing.SwingFXUtils
 import javafx.geometry.Insets
 import javafx.geometry.Pos
+import javafx.geometry.Rectangle2D
+import javafx.scene.CacheHint
+import javafx.scene.Group
 import javafx.scene.Scene
 import javafx.scene.canvas.Canvas as FxCanvas
 import javafx.scene.control.Label as FxLabel
 import javafx.scene.effect.BlurType
 import javafx.scene.effect.DropShadow
+import javafx.scene.image.Image as FxImage
 import javafx.scene.image.ImageView
+import javafx.scene.image.PixelFormat
 import javafx.scene.image.WritableImage
+import javafx.scene.input.KeyCode as FxKeyCode
+import javafx.scene.input.KeyCombination as FxKeyCombination
+import javafx.scene.input.KeyEvent as FxKeyEvent
 import javafx.scene.layout.HBox
 import javafx.scene.layout.Pane
 import javafx.scene.layout.Priority
@@ -60,18 +71,25 @@ import javafx.scene.paint.Stop
 import javafx.scene.shape.Circle as FxCircle
 import javafx.scene.shape.Rectangle as FxRectangle
 import javafx.scene.shape.StrokeLineJoin
+import javafx.scene.shape.StrokeType
 import javafx.scene.text.Font as FxFont
 import javafx.scene.text.FontWeight as FxFontWeight
 import javafx.scene.text.Text as FxText
 import javafx.scene.text.TextAlignment
+import javafx.stage.Screen as FxScreen
+import javafx.stage.Stage as FxStage
 import javafx.util.Duration
 import kotlin.math.PI
 import kotlin.math.sin
 import java.awt.*
 import java.awt.event.*
+import java.awt.font.TextLayout
+import java.awt.geom.AffineTransform
 import java.awt.geom.Ellipse2D
+import java.awt.geom.Line2D
 import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
+import java.awt.image.DataBufferInt
 import java.io.File
 import java.util.EnumMap
 import javax.swing.*
@@ -103,7 +121,13 @@ class DesktopStageWindow(
 ) : JFrame("BosSingKaraokePC - Master Videoke Console (F11 Fullscreen)") {
 
     private var isFullScreen = false
-    private var jfxPanel: JFXPanel? = null
+    private var fxToolkitReady = false
+    private var isFxStageVisible = false
+    private var fxStage: FxStage? = null
+    private var fxScene: Scene? = null
+    private var resolvedIconFile: File? = null
+    @Volatile private var fxViewportW: Int = 0
+    @Volatile private var fxViewportH: Int = 0
     private var fxRoot: StackPane? = null
     private var fxBgCanvas: FxCanvas? = null
     private var fxMediaView: MediaView? = null
@@ -115,9 +139,30 @@ class DesktopStageWindow(
     private var fxBgHue: Float = 0.6f
     private var uiBuffer: BufferedImage? = null
     private var fxImage: WritableImage? = null
-    private var isFxFrameRendering = false
+    private var fxUploadScratch: IntArray? = null
+    private var lastOverlayDirtyBottom: Int = 0
+    private var lastFxUploadedBottom: Int = 0
+    private var lastFxDimmerAlpha: Double = -1.0
+    @Volatile private var isFxFrameRendering = false
     private val stageCanvas = StageCanvas()
     private var syncTimer: Timer? = null
+    @Volatile private var lastSyncRenderMs = 0L
+    private var lastSyncStateKey = ""
+    private var lastMicSampleBucket = -1L
+    private var cachedMicBars = -1
+    private var lastBgvWatchdogCheckMs = 0L
+    @Volatile private var lastFxBackdropDrawMs = 0L
+    private var lastFxBackdropW = 0.0
+    private var lastFxBackdropH = 0.0
+
+    private val stageViewportWidth: Int
+        get() = fxViewportW.takeIf { it > 0 } ?: contentPane.width.coerceAtLeast(320)
+
+    private val stageViewportHeight: Int
+        get() = fxViewportH.takeIf { it > 0 } ?: contentPane.height.coerceAtLeast(240)
+
+    private val swingDialogOwner: Component?
+        get() = if (super.isVisible()) this else null
 
     // Real-time Dial & Search State
     var dialBuffer = ""
@@ -211,6 +256,9 @@ class DesktopStageWindow(
     var isQrModalOpen = false
     var qrCloseBounds: Rectangle? = null
     var qrDoneBounds: Rectangle? = null
+    var qrSwitchIpBounds: Rectangle? = null
+    var qrCopyBounds: Rectangle? = null
+    var qrOpenBrowserBounds: Rectangle? = null
     var qrModalBounds: Rectangle? = null
     private var qrCodeImage: BufferedImage? = null
     private var lastQrUrl: String = ""
@@ -338,6 +386,17 @@ class DesktopStageWindow(
 
     // BGV Video Management
     private var currentBgvPlayer: MediaPlayer? = null
+    private var currentBgvFilePath: String? = null
+    private var pendingBgvPlayer: MediaPlayer? = null
+    private var prewarmedBgvPlayer: MediaPlayer? = null
+    private var prewarmedBgvFilePath: String? = null
+    private var prewarmedBgvReady: Boolean = false
+    private var consecutiveBgvErrors: Int = 0
+    private var prewarmTimer: PauseTransition? = null
+    private val bgvLoadGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val bgvDisposeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BosSing-BgvDispose").apply { isDaemon = true }
+    }
     var bgvVideos: List<File> = emptyList()
         private set
     var activeBgvIndex = 0
@@ -345,9 +404,9 @@ class DesktopStageWindow(
     var hasActiveVideo = false
         private set
     private var lastObservedSongNumber = -1
-    private var lastBgvLoadTime = 0L
-    private var lastBgvObservedMillis = 0.0
-    private var lastBgvTimeProgressMs = 0L
+    @Volatile private var lastBgvLoadTime = 0L
+    @Volatile private var lastBgvObservedMillis = 0.0
+    @Volatile private var lastBgvTimeProgressMs = 0L
 
     // Queue Advancement, Background Playback Executor & Lifecycle Guards
     private val isWindowDisposed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -355,6 +414,12 @@ class DesktopStageWindow(
     private val queueScanGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val playbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BosSing-StagePlayback").apply { isDaemon = true }
+    }
+    private val lyricBakerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BosSing-LyricBaker").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
     }
 
     @Volatile
@@ -430,7 +495,9 @@ class DesktopStageWindow(
             while (!isWindowDisposed.get() && queueScanGeneration.get() == scanGen) {
                 batchCount++
                 val entry = synchronized(queue) {
-                    if (queue.isEmpty()) null else queue.removeAt(0)
+                    if (queue.isEmpty()) null else queue.removeAt(0).also {
+                        queue.forEachIndexed { idx, qSong -> qSong.index = idx }
+                    }
                 }
 
                 if (entry == null) {
@@ -503,7 +570,9 @@ class DesktopStageWindow(
                 while (!isWindowDisposed.get() && queueScanGeneration.get() == scanGen) {
                     batchCount++
                     val entry = synchronized(queue) {
-                        if (queue.isEmpty()) null else queue.removeAt(0)
+                        if (queue.isEmpty()) null else queue.removeAt(0).also {
+                            queue.forEachIndexed { idx, qSong -> qSong.index = idx }
+                        }
                     }
 
                     if (entry == null) {
@@ -718,11 +787,19 @@ class DesktopStageWindow(
         queueScanGeneration.incrementAndGet()
         syncTimer?.stop()
         syncTimer = null
+        isFxStageVisible = false
         try {
             Platform.runLater {
                 try {
                     fxLyricAnimationTimer?.stop()
                     fxLyricAnimationTimer = null
+                } catch (_: Throwable) {}
+                try {
+                    fxMediaView?.mediaPlayer = null
+                } catch (_: Throwable) {}
+                try {
+                    fxStage?.close()
+                    fxStage = null
                 } catch (_: Throwable) {}
             }
         } catch (_: Throwable) {}
@@ -737,19 +814,30 @@ class DesktopStageWindow(
         }
         prevRecorderStateCallback = null
         playbackExecutor.shutdownNow()
+        bgvLoadGeneration.incrementAndGet()
         val bgv = currentBgvPlayer
+        val pendingBgv = pendingBgvPlayer
+        val prewarmBgv = prewarmedBgvPlayer
         currentBgvPlayer = null
+        currentBgvFilePath = null
+        pendingBgvPlayer = null
+        prewarmedBgvPlayer = null
+        prewarmedBgvFilePath = null
+        prewarmedBgvReady = false
         hasActiveVideo = false
-        if (bgv != null) {
+        if (bgv != null || pendingBgv != null || prewarmBgv != null) {
             try {
                 Platform.runLater {
-                    try {
-                        bgv.stop()
-                        bgv.dispose()
-                    } catch (_: Throwable) {}
+                    prewarmTimer?.stop()
+                    prewarmTimer = null
+                    disposeBgvPlayerAsync(bgv)
+                    disposeBgvPlayerAsync(pendingBgv)
+                    disposeBgvPlayerAsync(prewarmBgv)
                 }
             } catch (_: Throwable) {}
         }
+        bgvDisposeExecutor.shutdownNow()
+        lyricBakerExecutor.shutdownNow()
         super.dispose()
     }
 
@@ -770,18 +858,9 @@ class DesktopStageWindow(
             val sfFile = File(savedSfPath)
             if (sfFile.exists() && sfFile.isFile) {
                 midiPlayer.loadSoundFontAsync(sfFile, showHud = false) {
-                    if (jfxPanel != null) {
-                        Platform.runLater {
-                            javax.swing.SwingUtilities.invokeLater {
-                                renderStageFrame()
-                                repaint()
-                            }
-                        }
-                    } else {
-                        javax.swing.SwingUtilities.invokeLater {
-                            renderStageFrame()
-                            repaint()
-                        }
+                    javax.swing.SwingUtilities.invokeLater {
+                        renderStageFrame()
+                        if (!fxToolkitReady) repaint()
                     }
                 }
             }
@@ -927,23 +1006,28 @@ class DesktopStageWindow(
             if (ico.exists()) {
                 try {
                     iconImage = ImageIcon(ico.absolutePath).image
+                    resolvedIconFile = ico
                     break
                 } catch (_: Exception) {}
             }
         }
 
         try {
-            val panel = JFXPanel()
-            jfxPanel = panel
-            contentPane.add(panel, BorderLayout.CENTER)
+            // Idempotent JavaFX toolkit bootstrap (keeps JFXPanel unattached to avoid GPU->CPU pixel readback)
+            JFXPanel()
+            Platform.setImplicitExit(false)
+            fxToolkitReady = true
 
             Platform.runLater {
-                val root = StackPane()
+                val root = StackPane().apply {
+                    style = "-fx-background-color: #000000;"
+                }
                 val bgCanvas = FxCanvas().apply {
                     isMouseTransparent = true
                 }
                 val mediaView = MediaView().apply {
                     isPreserveRatio = false
+                    isSmooth = false
                 }
                 val dimmerRect = FxRectangle().apply {
                     fill = FxColor.rgb(0, 0, 0, 0.35)
@@ -956,7 +1040,11 @@ class DesktopStageWindow(
                 }
                 val overlayView = ImageView().apply {
                     isMouseTransparent = true
+                    isPreserveRatio = false
+                    isSmooth = false
+                    isVisible = false
                 }
+                StackPane.setAlignment(overlayView, Pos.TOP_LEFT)
 
                 bgCanvas.widthProperty().bind(root.widthProperty())
                 bgCanvas.heightProperty().bind(root.heightProperty())
@@ -966,8 +1054,6 @@ class DesktopStageWindow(
                 dimmerRect.heightProperty().bind(root.heightProperty())
                 teleprompterLayer.prefWidthProperty().bind(root.widthProperty())
                 teleprompterLayer.prefHeightProperty().bind(root.heightProperty())
-                overlayView.fitWidthProperty().bind(root.widthProperty())
-                overlayView.fitHeightProperty().bind(root.heightProperty())
 
                 root.children.addAll(bgCanvas, mediaView, dimmerRect, teleprompterLayer, overlayView)
                 fxRoot = root
@@ -978,19 +1064,44 @@ class DesktopStageWindow(
                 fxStageOverlayController = overlayController
                 fxOverlayImageView = overlayView
 
-                val scene = Scene(root, FxColor.BLACK)
-                panel.scene = scene
+                val scene = Scene(root, 1280.0, 720.0, FxColor.BLACK)
+                fxScene = scene
+                installFxSceneInputHandlers(scene)
 
+                val updateViewportSize = {
+                    val sw = scene.width.toInt()
+                    val sh = scene.height.toInt()
+                    if (sw > 0 && sh > 0 && (sw != fxViewportW || sh != fxViewportH)) {
+                        fxViewportW = sw
+                        fxViewportH = sh
+                        SwingUtilities.invokeLater {
+                            if (!isWindowDisposed.get()) renderStageFrame()
+                        }
+                    }
+                }
+                scene.widthProperty().addListener { _, _, _ -> updateViewportSize() }
+                scene.heightProperty().addListener { _, _, _ -> updateViewportSize() }
+
+                var lastFxUpdateNs = 0L
+                val activeMinIntervalNs = 24_000_000L // ~41 FPS cap so 60-165 Hz displays don't starve MediaView
+                val idleMinIntervalNs = 100_000_000L
                 val lyricTimer = object : AnimationTimer() {
                     override fun handle(now: Long) {
                         if (isWindowDisposed.get()) {
                             stop()
                             return
                         }
+                        if (fxStage?.isShowing != true) return
                         val controller = fxStageOverlayController ?: return
-                        val w = panel.width.takeIf { it > 0 } ?: contentPane.width.coerceAtLeast(320)
-                        val h = panel.height.takeIf { it > 0 } ?: contentPane.height.coerceAtLeast(240)
                         val stateSnap = midiPlayer.playbackState.value
+                        val hasActiveActivity = stateSnap.isPlaying || controller.hasActiveVisualActivity()
+                        val minIntervalNs = if (hasActiveActivity) activeMinIntervalNs else idleMinIntervalNs
+                        if ((now - lastFxUpdateNs) < minIntervalNs) {
+                            return
+                        }
+                        lastFxUpdateNs = now
+                        val w = fxViewportW.takeIf { it > 0 } ?: scene.width.toInt().coerceAtLeast(320)
+                        val h = fxViewportH.takeIf { it > 0 } ?: scene.height.toInt().coerceAtLeast(240)
                         val settingsSnap = stageSettings
                         val duetSnap = midiPlayer.scoreEngine.duetBattleState.value
                         val livePosMs = if (stateSnap.isPlaying) {
@@ -1006,7 +1117,8 @@ class DesktopStageWindow(
                 lyricTimer.start()
             }
         } catch (t: Throwable) {
-            println("JavaFX Media panel unavailable, fallback to procedural canvas: ${t.message}")
+            println("JavaFX Media stage unavailable, fallback to procedural canvas: ${t.message}")
+            fxToolkitReady = false
             contentPane.add(stageCanvas, BorderLayout.CENTER)
         }
 
@@ -1027,8 +1139,235 @@ class DesktopStageWindow(
         } catch (_: Exception) {}
     }
 
+    override fun setVisible(b: Boolean) {
+        if (!fxToolkitReady) {
+            super.setVisible(b)
+            return
+        }
+        isFxStageVisible = b
+        super.setVisible(false)
+        Platform.runLater {
+            if (isWindowDisposed.get()) return@runLater
+            val stage = ensureFxStageOnFxThread() ?: return@runLater
+            if (b) {
+                applyFxDisplayRouteOnFxThread(stage, currentScreenIndex, isFullScreen)
+                if (!stage.isShowing) {
+                    stage.show()
+                }
+                stage.toFront()
+                stage.requestFocus()
+                val sc = fxScene
+                if (sc != null && sc.width > 0 && sc.height > 0) {
+                    fxViewportW = sc.width.toInt().coerceAtLeast(320)
+                    fxViewportH = sc.height.toInt().coerceAtLeast(240)
+                }
+                SwingUtilities.invokeLater {
+                    if (!isWindowDisposed.get()) renderStageFrame()
+                }
+            } else if (stage.isShowing) {
+                stage.hide()
+            }
+        }
+    }
+
+    private fun ensureFxStageOnFxThread(): FxStage? {
+        fxStage?.let { return it }
+        val scene = fxScene ?: return null
+        val stage = FxStage().apply {
+            title = this@DesktopStageWindow.title
+            minWidth = 960.0
+            minHeight = 540.0
+            fullScreenExitHint = ""
+            fullScreenExitKeyCombination = FxKeyCombination.NO_MATCH
+            this.scene = scene
+            isMaximized = true
+            setOnCloseRequest { ev ->
+                ev.consume()
+                SwingUtilities.invokeLater {
+                    dispose()
+                    System.exit(0)
+                }
+            }
+        }
+        val ico = resolvedIconFile
+        if (ico != null && ico.name.endsWith(".png", ignoreCase = true)) {
+            runCatching { stage.icons.add(FxImage(ico.toURI().toString())) }
+        } else {
+            val img = iconImage
+            if (img != null) {
+                runCatching {
+                    val bw = img.getWidth(null).coerceAtLeast(32)
+                    val bh = img.getHeight(null).coerceAtLeast(32)
+                    val bimg = BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB)
+                    val g2 = bimg.createGraphics()
+                    g2.drawImage(img, 0, 0, bw, bh, null)
+                    g2.dispose()
+                    stage.icons.add(SwingFXUtils.toFXImage(bimg, null))
+                }
+            }
+        }
+        fxStage = stage
+        return stage
+    }
+
+    private fun applyFxDisplayRouteOnFxThread(stage: FxStage, screenIndex: Int, fullScreen: Boolean) {
+        val screens = FxScreen.getScreens()
+        val targetScreen = if (screens.isNotEmpty()) {
+            screens.getOrElse(screenIndex.coerceIn(0, screens.lastIndex)) { FxScreen.getPrimary() }
+        } else {
+            FxScreen.getPrimary()
+        }
+        val bounds = targetScreen.visualBounds
+        if (fullScreen) {
+            stage.x = bounds.minX
+            stage.y = bounds.minY
+            stage.isFullScreen = true
+        } else {
+            stage.isFullScreen = false
+            stage.x = bounds.minX
+            stage.y = bounds.minY
+            stage.isMaximized = true
+        }
+    }
+
+    private fun handleWheelScroll(rot: Int) {
+        lastUserInteractionTime = System.currentTimeMillis()
+        if (isLyricsPreviewModalOpen) {
+            scrollLyricsPreview(rot * 2)
+        } else if (isDrawerOpen) {
+            when (drawerTab) {
+                1 -> scrollSearch(rot * 2)
+                2 -> scrollQueue(rot)
+                3 -> scrollSettings(rot * 28)
+            }
+        }
+    }
+
+    private fun installFxSceneInputHandlers(scene: Scene) {
+        scene.setOnMouseMoved {
+            lastUserInteractionTime = System.currentTimeMillis()
+        }
+        scene.setOnMouseDragged { ev ->
+            val mx = ev.x.toInt()
+            SwingUtilities.invokeLater {
+                lastUserInteractionTime = System.currentTimeMillis()
+                if (isDrawerOpen && drawerTab == 3 && activeSettingsSlider != null) {
+                    handleSettingsSliderDrag(mx)
+                }
+            }
+        }
+        scene.setOnMousePressed { ev ->
+            val mx = ev.x.toInt()
+            val my = ev.y.toInt()
+            SwingUtilities.invokeLater {
+                lastUserInteractionTime = System.currentTimeMillis()
+                handleCanvasClick(mx, my)
+            }
+        }
+        scene.setOnMouseReleased {
+            SwingUtilities.invokeLater {
+                activeSettingsSlider = null
+            }
+        }
+        scene.setOnScroll { ev ->
+            val rot = when {
+                ev.deltaY < 0.0 -> 1
+                ev.deltaY > 0.0 -> -1
+                else -> 0
+            }
+            if (rot != 0) {
+                SwingUtilities.invokeLater { handleWheelScroll(rot) }
+            }
+        }
+        scene.setOnKeyPressed { ev ->
+            val code = ev.code
+            if (code == FxKeyCode.TAB || code == FxKeyCode.SPACE || code == FxKeyCode.UP ||
+                code == FxKeyCode.DOWN || code == FxKeyCode.PAGE_UP || code == FxKeyCode.PAGE_DOWN ||
+                code == FxKeyCode.F11
+            ) {
+                ev.consume()
+            }
+            val mappedKeyCode = when (code) {
+                FxKeyCode.F11 -> KeyEvent.VK_F11
+                FxKeyCode.TAB -> KeyEvent.VK_TAB
+                FxKeyCode.ESCAPE -> KeyEvent.VK_ESCAPE
+                FxKeyCode.BACK_SPACE -> KeyEvent.VK_BACK_SPACE
+                FxKeyCode.DELETE -> KeyEvent.VK_DELETE
+                FxKeyCode.UP -> KeyEvent.VK_UP
+                FxKeyCode.DOWN -> KeyEvent.VK_DOWN
+                FxKeyCode.PAGE_UP -> KeyEvent.VK_PAGE_UP
+                FxKeyCode.PAGE_DOWN -> KeyEvent.VK_PAGE_DOWN
+                FxKeyCode.ENTER -> KeyEvent.VK_ENTER
+                FxKeyCode.SPACE -> KeyEvent.VK_SPACE
+                FxKeyCode.R -> KeyEvent.VK_R
+                FxKeyCode.N -> KeyEvent.VK_N
+                FxKeyCode.C -> KeyEvent.VK_C
+                FxKeyCode.M -> KeyEvent.VK_M
+                FxKeyCode.OPEN_BRACKET -> KeyEvent.VK_OPEN_BRACKET
+                FxKeyCode.CLOSE_BRACKET -> KeyEvent.VK_CLOSE_BRACKET
+                FxKeyCode.EQUALS -> KeyEvent.VK_EQUALS
+                FxKeyCode.PLUS -> KeyEvent.VK_PLUS
+                FxKeyCode.ADD -> KeyEvent.VK_ADD
+                FxKeyCode.MINUS -> KeyEvent.VK_MINUS
+                FxKeyCode.SUBTRACT -> KeyEvent.VK_SUBTRACT
+                FxKeyCode.DIGIT0, FxKeyCode.NUMPAD0 -> KeyEvent.VK_0
+                FxKeyCode.DIGIT1, FxKeyCode.NUMPAD1 -> KeyEvent.VK_1
+                FxKeyCode.DIGIT2, FxKeyCode.NUMPAD2 -> KeyEvent.VK_2
+                FxKeyCode.DIGIT3, FxKeyCode.NUMPAD3 -> KeyEvent.VK_3
+                FxKeyCode.DIGIT4, FxKeyCode.NUMPAD4 -> KeyEvent.VK_4
+                FxKeyCode.DIGIT5, FxKeyCode.NUMPAD5 -> KeyEvent.VK_5
+                FxKeyCode.DIGIT6, FxKeyCode.NUMPAD6 -> KeyEvent.VK_6
+                FxKeyCode.DIGIT7, FxKeyCode.NUMPAD7 -> KeyEvent.VK_7
+                FxKeyCode.DIGIT8, FxKeyCode.NUMPAD8 -> KeyEvent.VK_8
+                FxKeyCode.DIGIT9, FxKeyCode.NUMPAD9 -> KeyEvent.VK_9
+                else -> KeyEvent.VK_UNDEFINED
+            }
+            val mappedChar: Char = when (code) {
+                FxKeyCode.DIGIT0, FxKeyCode.NUMPAD0 -> '0'
+                FxKeyCode.DIGIT1, FxKeyCode.NUMPAD1 -> '1'
+                FxKeyCode.DIGIT2, FxKeyCode.NUMPAD2 -> '2'
+                FxKeyCode.DIGIT3, FxKeyCode.NUMPAD3 -> '3'
+                FxKeyCode.DIGIT4, FxKeyCode.NUMPAD4 -> '4'
+                FxKeyCode.DIGIT5, FxKeyCode.NUMPAD5 -> '5'
+                FxKeyCode.DIGIT6, FxKeyCode.NUMPAD6 -> '6'
+                FxKeyCode.DIGIT7, FxKeyCode.NUMPAD7 -> '7'
+                FxKeyCode.DIGIT8, FxKeyCode.NUMPAD8 -> '8'
+                FxKeyCode.DIGIT9, FxKeyCode.NUMPAD9 -> '9'
+                FxKeyCode.N -> 'n'
+                else -> KeyEvent.CHAR_UNDEFINED
+            }
+            if (isDrawerOpen && drawerTab == 1) {
+                if (mappedKeyCode in setOf(
+                        KeyEvent.VK_ESCAPE,
+                        KeyEvent.VK_BACK_SPACE,
+                        KeyEvent.VK_UP,
+                        KeyEvent.VK_DOWN,
+                        KeyEvent.VK_PAGE_UP,
+                        KeyEvent.VK_PAGE_DOWN,
+                        KeyEvent.VK_ENTER,
+                        KeyEvent.VK_F11
+                    )
+                ) {
+                    SwingUtilities.invokeLater { handleKeyPressed(mappedKeyCode, mappedChar) }
+                }
+            } else if (mappedKeyCode != KeyEvent.VK_UNDEFINED) {
+                SwingUtilities.invokeLater { handleKeyPressed(mappedKeyCode, mappedChar) }
+            }
+        }
+        scene.setOnKeyTyped { ev ->
+            val ch = ev.character?.firstOrNull() ?: KeyEvent.CHAR_UNDEFINED
+            if (ch != KeyEvent.CHAR_UNDEFINED && ch.code in 32..126) {
+                SwingUtilities.invokeLater {
+                    if (isDrawerOpen && drawerTab == 1) {
+                        handleSearchTypedChar(ch)
+                    }
+                }
+            }
+        }
+    }
+
     private fun initMouseListeners() {
-        val targets = listOfNotNull(jfxPanel, stageCanvas)
+        val targets = listOf(stageCanvas)
         for (target in targets) {
             target.addMouseMotionListener(object : MouseMotionAdapter() {
                 override fun mouseMoved(e: MouseEvent) {
@@ -1056,17 +1395,7 @@ class DesktopStageWindow(
             })
 
             target.addMouseWheelListener { e ->
-                lastUserInteractionTime = System.currentTimeMillis()
-                val rot = e.wheelRotation
-                if (isLyricsPreviewModalOpen) {
-                    scrollLyricsPreview(rot * 2)
-                } else if (isDrawerOpen) {
-                    when (drawerTab) {
-                        1 -> scrollSearch(rot * 2)
-                        2 -> scrollQueue(rot)
-                        3 -> scrollSettings(rot * 28)
-                    }
-                }
+                handleWheelScroll(e.wheelRotation)
             }
         }
     }
@@ -1089,177 +1418,204 @@ class DesktopStageWindow(
         renderStageFrame()
     }
 
+    private fun handleSearchTypedChar(ch: Char) {
+        lastUserInteractionTime = System.currentTimeMillis()
+        if (isDrawerOpen && drawerTab == 1 && ch != KeyEvent.CHAR_UNDEFINED && ch.code in 32..126) {
+            searchQuery += ch
+            searchScrollOffset = 0
+            updateSearch()
+        }
+    }
+
+    internal fun handleKeyPressed(keyCode: Int, keyChar: Char = KeyEvent.CHAR_UNDEFINED) {
+        lastUserInteractionTime = System.currentTimeMillis()
+
+        // Route to Search Query if Search tab is active
+        if (isDrawerOpen && drawerTab == 1) {
+            when (keyCode) {
+                KeyEvent.VK_ESCAPE -> {
+                    isDrawerOpen = false
+                    renderStageFrame()
+                    return
+                }
+                KeyEvent.VK_BACK_SPACE -> {
+                    if (searchQuery.isNotEmpty()) {
+                        searchQuery = searchQuery.substring(0, searchQuery.length - 1)
+                        searchScrollOffset = 0
+                        updateSearch()
+                    }
+                    return
+                }
+                KeyEvent.VK_UP -> {
+                    scrollSearch(-1)
+                    return
+                }
+                KeyEvent.VK_DOWN -> {
+                    scrollSearch(1)
+                    return
+                }
+                KeyEvent.VK_PAGE_UP -> {
+                    scrollSearch(-8)
+                    return
+                }
+                KeyEvent.VK_PAGE_DOWN -> {
+                    scrollSearch(8)
+                    return
+                }
+                KeyEvent.VK_ENTER -> {
+                    val first = searchResults.drop(searchScrollOffset).firstOrNull()
+                    if (first != null) {
+                        playSongDirect(first)
+                        isDrawerOpen = false
+                    }
+                    return
+                }
+                else -> {
+                    if (keyChar != KeyEvent.CHAR_UNDEFINED && keyChar.code in 32..126 && keyCode != KeyEvent.VK_TAB && keyCode != KeyEvent.VK_F11) {
+                        searchQuery += keyChar
+                        searchScrollOffset = 0
+                        updateSearch()
+                        return
+                    }
+                }
+            }
+        }
+
+        when {
+            keyCode == KeyEvent.VK_F11 -> toggleFullScreen()
+            keyCode == KeyEvent.VK_TAB -> {
+                isDrawerOpen = !isDrawerOpen
+                renderStageFrame()
+            }
+            keyCode == KeyEvent.VK_ESCAPE -> {
+                if (isLyricsPreviewModalOpen) {
+                    closeLyricsPreviewModal()
+                } else if (rouletteController.isOpen) {
+                    rouletteController.close()
+                    renderStageFrame()
+                } else if (isQrModalOpen) {
+                    isQrModalOpen = false
+                    renderStageFrame()
+                } else if (isDrawerOpen) {
+                    isDrawerOpen = false
+                    renderStageFrame()
+                } else if (isFullScreen) {
+                    toggleFullScreen()
+                }
+            }
+            keyCode == KeyEvent.VK_R -> {
+                if (rouletteController.isOpen) rouletteController.close() else rouletteController.open()
+                renderStageFrame()
+            }
+            keyChar in '0'..'9' -> {
+                isDrawerOpen = true
+                if (dialBuffer.length < 6) {
+                    dialBuffer += keyChar
+                    midiPlayer.playDigitVoice(keyChar)
+                    renderStageFrame()
+                }
+            }
+            keyCode == KeyEvent.VK_BACK_SPACE || keyCode == KeyEvent.VK_DELETE -> {
+                if (dialBuffer.isNotEmpty()) {
+                    dialBuffer = dialBuffer.substring(0, dialBuffer.length - 1)
+                    renderStageFrame()
+                }
+            }
+            keyCode == KeyEvent.VK_N || keyChar == 'n' || keyChar == 'N' -> {
+                playNextInQueue(stopIfEmpty = true)
+            }
+            keyCode == KeyEvent.VK_ENTER -> {
+                val num = dialBuffer.toIntOrNull()
+                if (num != null && num > 0) {
+                    dialBuffer = ""
+                    renderStageFrame()
+                    val song = repository.findSongByNumber(num)
+                    if (song != null) {
+                        submitPlaybackTask {
+                            lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
+                            lastPlaybackWorkThreadName = Thread.currentThread().name
+                            playOrReserveSong(song, playNow = true)
+                        }
+                    }
+                } else {
+                    val st = midiPlayer.playbackState.value
+                    if (!st.isPlaying) {
+                        if (st.currentSong != null) {
+                            midiPlayer.resume()
+                        } else {
+                            playNextInQueue(stopIfEmpty = false)
+                        }
+                    }
+                }
+            }
+            keyCode == KeyEvent.VK_C -> {
+                midiPlayer.insertCoin(1)
+            }
+            keyCode == KeyEvent.VK_M -> {
+                midiPlayer.toggleMelodyMute()
+            }
+            keyCode == KeyEvent.VK_OPEN_BRACKET -> {
+                midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo - 1)
+            }
+            keyCode == KeyEvent.VK_CLOSE_BRACKET -> {
+                midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo + 1)
+            }
+            keyCode == KeyEvent.VK_SPACE -> {
+                val state = midiPlayer.playbackState.value
+                if (state.isPlaying) {
+                    if (!midiPlayer.isFadingOut) {
+                        submitPlaybackTask {
+                            midiPlayer.pause()
+                            runOnEdtAndRequestRender()
+                        }
+                    }
+                } else {
+                    val num = dialBuffer.toIntOrNull()
+                    if (num != null && num > 0) {
+                        val song = repository.findSongByNumber(num)
+                        if (song != null) {
+                            playSongDirect(song)
+                            dialBuffer = ""
+                            isDrawerOpen = false
+                        } else {
+                            submitPlaybackTask {
+                                midiPlayer.resume()
+                                runOnEdtAndRequestRender()
+                            }
+                        }
+                    } else if (state.currentSong != null) {
+                        submitPlaybackTask {
+                            midiPlayer.resume()
+                            runOnEdtAndRequestRender()
+                        }
+                    } else {
+                        val hasQueued = server?.reservationQueue?.let {
+                            synchronized(it) { it.isNotEmpty() }
+                        } == true
+                        if (hasQueued) {
+                            playNextInQueue(stopIfEmpty = false)
+                        } else {
+                            submitPlaybackTask {
+                                midiPlayer.resume()
+                                runOnEdtAndRequestRender()
+                            }
+                        }
+                    }
+                }
+            }
+            keyCode == KeyEvent.VK_EQUALS || keyCode == KeyEvent.VK_PLUS || keyCode == KeyEvent.VK_ADD -> {
+                midiPlayer.setKey(midiPlayer.playbackState.value.currentKey + 1)
+            }
+            keyCode == KeyEvent.VK_MINUS || keyCode == KeyEvent.VK_SUBTRACT -> {
+                midiPlayer.setKey(midiPlayer.playbackState.value.currentKey - 1)
+            }
+        }
+    }
+
     private fun initKeyListeners() {
         addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
-                lastUserInteractionTime = System.currentTimeMillis()
-
-                // Route to Search Query if Search tab is active
-                if (isDrawerOpen && drawerTab == 1) {
-                    when (e.keyCode) {
-                        KeyEvent.VK_ESCAPE -> {
-                            isDrawerOpen = false
-                            renderStageFrame()
-                            return
-                        }
-                        KeyEvent.VK_BACK_SPACE -> {
-                            if (searchQuery.isNotEmpty()) {
-                                searchQuery = searchQuery.substring(0, searchQuery.length - 1)
-                                searchScrollOffset = 0
-                                updateSearch()
-                            }
-                            return
-                        }
-                        KeyEvent.VK_UP -> {
-                            scrollSearch(-1)
-                            return
-                        }
-                        KeyEvent.VK_DOWN -> {
-                            scrollSearch(1)
-                            return
-                        }
-                        KeyEvent.VK_PAGE_UP -> {
-                            scrollSearch(-8)
-                            return
-                        }
-                        KeyEvent.VK_PAGE_DOWN -> {
-                            scrollSearch(8)
-                            return
-                        }
-                        KeyEvent.VK_ENTER -> {
-                            val first = searchResults.drop(searchScrollOffset).firstOrNull()
-                            if (first != null) {
-                                playSongDirect(first)
-                                isDrawerOpen = false
-                            }
-                            return
-                        }
-                        else -> {
-                            if (e.keyChar != KeyEvent.CHAR_UNDEFINED && e.keyChar.code in 32..126 && e.keyCode != KeyEvent.VK_TAB && e.keyCode != KeyEvent.VK_F11) {
-                                searchQuery += e.keyChar
-                                searchScrollOffset = 0
-                                updateSearch()
-                                return
-                            }
-                        }
-                    }
-                }
-
-                when {
-                    e.keyCode == KeyEvent.VK_F11 -> toggleFullScreen()
-                    e.keyCode == KeyEvent.VK_TAB -> {
-                        isDrawerOpen = !isDrawerOpen
-                        stageCanvas.repaint()
-                    }
-                    e.keyCode == KeyEvent.VK_ESCAPE -> {
-                        if (isLyricsPreviewModalOpen) {
-                            closeLyricsPreviewModal()
-                        } else if (rouletteController.isOpen) {
-                            rouletteController.close()
-                            renderStageFrame()
-                        } else if (isQrModalOpen) {
-                            isQrModalOpen = false
-                            renderStageFrame()
-                        } else if (isDrawerOpen) {
-                            isDrawerOpen = false
-                            renderStageFrame()
-                        } else if (isFullScreen) {
-                            toggleFullScreen()
-                        }
-                    }
-                    e.keyCode == KeyEvent.VK_R -> {
-                        if (rouletteController.isOpen) rouletteController.close() else rouletteController.open()
-                        renderStageFrame()
-                    }
-                    e.keyChar in '0'..'9' -> {
-                        isDrawerOpen = true
-                        if (dialBuffer.length < 6) {
-                            dialBuffer += e.keyChar
-                            midiPlayer.playDigitVoice(e.keyChar)
-                            stageCanvas.repaint()
-                        }
-                    }
-                    e.keyCode == KeyEvent.VK_BACK_SPACE || e.keyCode == KeyEvent.VK_DELETE -> {
-                        if (dialBuffer.isNotEmpty()) {
-                            dialBuffer = dialBuffer.substring(0, dialBuffer.length - 1)
-                            stageCanvas.repaint()
-                        }
-                    }
-                    e.keyCode == KeyEvent.VK_N || e.keyChar == 'n' || e.keyChar == 'N' -> {
-                        playNextInQueue(stopIfEmpty = true)
-                    }
-                    e.keyCode == KeyEvent.VK_ENTER -> {
-                        val num = dialBuffer.toIntOrNull()
-                        if (num != null && num > 0) {
-                            dialBuffer = ""
-                            renderStageFrame()
-                            val song = repository.findSongByNumber(num)
-                            if (song != null) {
-                                submitPlaybackTask {
-                                    lastPlaybackWorkOnEdt = SwingUtilities.isEventDispatchThread()
-                                    lastPlaybackWorkThreadName = Thread.currentThread().name
-                                    playOrReserveSong(song, playNow = true)
-                                }
-                            }
-                        } else {
-                            val st = midiPlayer.playbackState.value
-                            if (!st.isPlaying) {
-                                if (st.currentSong != null) {
-                                    midiPlayer.resume()
-                                } else {
-                                    playNextInQueue(stopIfEmpty = false)
-                                }
-                            }
-                        }
-                    }
-                    e.keyCode == KeyEvent.VK_C -> {
-                        midiPlayer.insertCoin(1)
-                    }
-                    e.keyCode == KeyEvent.VK_M -> {
-                        midiPlayer.toggleMelodyMute()
-                    }
-                    e.keyCode == KeyEvent.VK_OPEN_BRACKET -> {
-                        midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo - 1)
-                    }
-                    e.keyCode == KeyEvent.VK_CLOSE_BRACKET -> {
-                        midiPlayer.setTempo(midiPlayer.playbackState.value.currentTempo + 1)
-                    }
-                    e.keyCode == KeyEvent.VK_SPACE -> {
-                        val state = midiPlayer.playbackState.value
-                        if (state.isPlaying) {
-                            midiPlayer.pause()
-                        } else {
-                            val num = dialBuffer.toIntOrNull()
-                            if (num != null && num > 0) {
-                                val song = repository.findSongByNumber(num)
-                                if (song != null) {
-                                    playSongDirect(song)
-                                    dialBuffer = ""
-                                    isDrawerOpen = false
-                                } else {
-                                    midiPlayer.resume()
-                                }
-                            } else if (state.currentSong != null) {
-                                midiPlayer.resume()
-                            } else {
-                                val next = server?.reservationQueue?.firstOrNull()
-                                if (next != null) {
-                                    server.reservationQueue.removeAt(0)
-                                    val s = repository.findSongByNumber(next.number)
-                                    if (s != null) playSongDirect(s) else midiPlayer.resume()
-                                } else {
-                                    midiPlayer.resume()
-                                }
-                            }
-                        }
-                    }
-                    e.keyCode == KeyEvent.VK_EQUALS || e.keyCode == KeyEvent.VK_PLUS || e.keyCode == KeyEvent.VK_ADD -> {
-                        midiPlayer.setKey(midiPlayer.playbackState.value.currentKey + 1)
-                    }
-                    e.keyCode == KeyEvent.VK_MINUS || e.keyCode == KeyEvent.VK_SUBTRACT -> {
-                        midiPlayer.setKey(midiPlayer.playbackState.value.currentKey - 1)
-                    }
-                }
+                handleKeyPressed(e.keyCode, e.keyChar)
             }
         })
     }
@@ -1286,6 +1642,15 @@ class DesktopStageWindow(
         battleP2: String? = null,
         dare: DesktopRouletteDare? = null
     ) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            submitPlaybackTask {
+                lastPlaybackWorkOnEdt = false
+                lastPlaybackWorkThreadName = Thread.currentThread().name
+                playSongDirect(song, singerName, battleP1, battleP2, dare)
+                runOnEdtAndRequestRender()
+            }
+            return
+        }
         if (midiPlayer.consumeCreditIfRequired()) {
             val bytes = repository.extractMidiBytes(song)
             if (bytes != null) {
@@ -1375,6 +1740,43 @@ class DesktopStageWindow(
                 renderStageFrame()
                 return
             }
+            if (qrSwitchIpBounds?.contains(x, y) == true) {
+                val srv = server
+                if (srv != null) {
+                    val nextIp = if (srv.getAvailableLanCandidates().size > 1) {
+                        srv.cyclePreferredLanIp()
+                    } else {
+                        srv.refreshNetworkIp()
+                    }
+                    midiPlayer.showHudMessage("WEB REMOTE IP: $nextIp:${srv.activePort}")
+                }
+                renderStageFrame()
+                return
+            }
+            if (qrCopyBounds?.contains(x, y) == true) {
+                val url = server?.serverUrl ?: "http://127.0.0.1:8080"
+                try {
+                    val sel = java.awt.datatransfer.StringSelection(url)
+                    Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, sel)
+                    midiPlayer.showHudMessage("COPIED: $url")
+                } catch (_: Exception) {
+                    midiPlayer.showHudMessage("COPY FAILED: $url")
+                }
+                renderStageFrame()
+                return
+            }
+            if (qrOpenBrowserBounds?.contains(x, y) == true) {
+                val url = server?.serverUrl ?: "http://127.0.0.1:8080"
+                try {
+                    if (java.awt.Desktop.isDesktopSupported()) {
+                        java.awt.Desktop.getDesktop().browse(java.net.URI(url))
+                    }
+                } catch (_: Exception) {
+                    midiPlayer.showHudMessage("OPEN IN BROWSER: $url")
+                }
+                renderStageFrame()
+                return
+            }
             val mb = qrModalBounds
             if (mb != null && !mb.contains(x, y)) {
                 // Clicked outside modal -> dismiss
@@ -1446,6 +1848,7 @@ class DesktopStageWindow(
 
         if (qrCircleBounds.contains(x, y)) {
             isQrModalOpen = !isQrModalOpen
+            if (isQrModalOpen) server?.refreshNetworkIp()
             renderStageFrame()
             return
         }
@@ -1503,7 +1906,8 @@ class DesktopStageWindow(
         }
 
         // 4. Drawer is closed: Click on center stage when idle to expand deck
-        if (!midiPlayer.playbackState.value.isPlaying && y in 180..380 && x in (width / 3)..(2 * width / 3)) {
+        val vpW = stageViewportWidth
+        if (!midiPlayer.playbackState.value.isPlaying && y in 180..380 && x in (vpW / 3)..(2 * vpW / 3)) {
             isDrawerOpen = true
             drawerTab = 0
             renderStageFrame()
@@ -1555,7 +1959,12 @@ class DesktopStageWindow(
                 x in 166..232 -> {
                     val st = midiPlayer.playbackState.value
                     if (st.isPlaying) {
-                        midiPlayer.pause()
+                        if (!midiPlayer.isFadingOut) {
+                            submitPlaybackTask {
+                                midiPlayer.pause()
+                                runOnEdtAndRequestRender()
+                            }
+                        }
                     } else {
                         val num = dialBuffer.toIntOrNull()
                         if (num != null && num > 0) {
@@ -1565,10 +1974,16 @@ class DesktopStageWindow(
                                 dialBuffer = ""
                                 isDrawerOpen = false
                             } else {
-                                midiPlayer.resume()
+                                submitPlaybackTask {
+                                    midiPlayer.resume()
+                                    runOnEdtAndRequestRender()
+                                }
                             }
                         } else if (st.currentSong != null) {
-                            midiPlayer.resume()
+                            submitPlaybackTask {
+                                midiPlayer.resume()
+                                runOnEdtAndRequestRender()
+                            }
                         } else {
                             val next = server?.reservationQueue?.firstOrNull()
                             if (next != null) {
@@ -1578,10 +1993,16 @@ class DesktopStageWindow(
                                     playSongDirect(s)
                                     isDrawerOpen = false
                                 } else {
-                                    midiPlayer.resume()
+                                    submitPlaybackTask {
+                                        midiPlayer.resume()
+                                        runOnEdtAndRequestRender()
+                                    }
                                 }
                             } else {
-                                midiPlayer.resume()
+                                submitPlaybackTask {
+                                    midiPlayer.resume()
+                                    runOnEdtAndRequestRender()
+                                }
                             }
                         }
                     }
@@ -1593,10 +2014,16 @@ class DesktopStageWindow(
                         val s = repository.findSongByNumber(next.number)
                         if (s != null) playSongDirect(s)
                     } else {
-                        midiPlayer.stop()
+                        submitPlaybackTask {
+                            midiPlayer.stop()
+                            runOnEdtAndRequestRender()
+                        }
                     }
                 }
-                x in 314..382 -> midiPlayer.stop()
+                x in 314..382 -> submitPlaybackTask {
+                    midiPlayer.stop()
+                    runOnEdtAndRequestRender()
+                }
             }
             renderStageFrame()
             return
@@ -1656,7 +2083,14 @@ class DesktopStageWindow(
                                 }
                             }
                             "CANCEL" -> {
-                                if (dialBuffer.isNotEmpty()) dialBuffer = dialBuffer.substring(0, dialBuffer.length - 1)
+                                if (dialBuffer.isNotEmpty()) {
+                                    dialBuffer = dialBuffer.substring(0, dialBuffer.length - 1)
+                                } else if (midiPlayer.playbackState.value.isPlaying || midiPlayer.playbackState.value.currentSong != null) {
+                                    submitPlaybackTask {
+                                        midiPlayer.cancelSong()
+                                        runOnEdtAndRequestRender()
+                                    }
+                                }
                             }
                             "PRIORITY" -> {
                                 val num = dialBuffer.toIntOrNull()
@@ -1919,8 +2353,32 @@ class DesktopStageWindow(
         persist: Boolean = true,
         transform: (DesktopStageSettings) -> DesktopStageSettings
     ): DesktopStageSettings {
+        val prevBgvEnabled = stageSettings.isBgvEnabled
+        val prevSelectedBgv = stageSettings.selectedBgvName
         val updated = transform(stageSettings)
         stageSettings = updated
+        if (fxToolkitReady && updated.isBgvEnabled != prevBgvEnabled) {
+            syncBgvPlayerPlayState(updated.isBgvEnabled)
+        }
+        if (fxToolkitReady && updated.selectedBgvName != prevSelectedBgv && updated.isBgvEnabled) {
+            Platform.runLater {
+                val cur = currentBgvPlayer
+                val curFile = currentBgvFilePath?.let { File(it) }
+                if (cur != null && curFile != null) {
+                    val singleLoop = shouldLoopSingleBgv()
+                    attachActiveBgvCallbacks(cur, curFile, singleLoop, bgvLoadGeneration.get())
+                    if (!singleLoop) {
+                        schedulePrewarmNextBgvOnFxThread(4000.0)
+                    } else {
+                        prewarmTimer?.stop()
+                        disposeBgvPlayerAsync(prewarmedBgvPlayer)
+                        prewarmedBgvPlayer = null
+                        prewarmedBgvFilePath = null
+                        prewarmedBgvReady = false
+                    }
+                }
+            }
+        }
         if (persist) {
             DesktopStageSettingsManager.saveSettings(updated)
         }
@@ -1951,7 +2409,7 @@ class DesktopStageWindow(
         panel.add(msgLabel, BorderLayout.NORTH)
         panel.add(field, BorderLayout.CENTER)
         val result = JOptionPane.showConfirmDialog(
-            this,
+            swingDialogOwner,
             panel,
             title,
             JOptionPane.OK_CANCEL_OPTION,
@@ -1968,6 +2426,34 @@ class DesktopStageWindow(
         val sliderId = activeSettingsSlider ?: return
         val frac = ((x - 32f) / (366f - 32f)).coerceIn(0f, 1f)
         when (sliderId) {
+            "LYRIC_SIZE" -> {
+                val rawPct = (60 + kotlin.math.round(frac * 140f).toInt()).coerceIn(60, 200)
+                val snappedScale = if (rawPct in 98..102) 1.0f else (rawPct / 100f)
+                updateStageSettings { it.copy(lyricFontScale = snappedScale) }
+                return
+            }
+            "LYRIC_POS" -> {
+                val rawPct = kotlin.math.round(frac * 100f).toInt().coerceIn(0, 100)
+                val snappedPos = if (rawPct in 23..27) 0.25f else (rawPct / 100f)
+                updateStageSettings { it.copy(lyricVerticalPos = snappedPos) }
+                return
+            }
+            "LYRIC_SYNC" -> {
+                val rawMs = kotlin.math.round(((frac - 0.5f) * 500f) / 5f).toInt() * 5
+                val snappedMs = if (kotlin.math.abs(rawMs) <= 8) 0 else rawMs.coerceIn(-250, 250)
+                updateStageSettings { it.copy(lyricSyncOffsetMs = snappedMs) }
+                return
+            }
+            "LYRIC_SCRIM" -> {
+                val level = if (frac <= 0.015f) 0.0f else frac.coerceIn(0f, 1f)
+                updateStageSettings {
+                    it.copy(
+                        lyricScrimLevel = level,
+                        isLyricScrimEnabled = level > 0.01f
+                    )
+                }
+                return
+            }
             "OUTLINE_GLOW" -> {
                 val intensity = (frac * 2.0f).coerceIn(0f, 2.0f)
                 updateStageSettings {
@@ -2014,8 +2500,31 @@ class DesktopStageWindow(
                 updateStageSettings { it.copy(echoLevel = echo) }
                 return
             }
+            "VOCAL_EQ_LOW", "VOCAL_EQ_MID", "VOCAL_EQ_HIGH" -> {
+                val rawDb = ((frac - 0.5f) * 24.0f).coerceIn(-12.0f, 12.0f)
+                val rounded = kotlin.math.round(rawDb * 2.0f) / 2.0f
+                val snappedDb = if (kotlin.math.abs(rounded) <= 0.4f) 0.0f else rounded
+                when (sliderId) {
+                    "VOCAL_EQ_LOW" -> midiPlayer.setVocalEqLowDb(snappedDb)
+                    "VOCAL_EQ_MID" -> midiPlayer.setVocalEqMidDb(snappedDb)
+                    "VOCAL_EQ_HIGH" -> midiPlayer.setVocalEqHighDb(snappedDb)
+                }
+                val fx = midiPlayer.micFxEngine
+                updateStageSettings {
+                    it.copy(
+                        vocalEqPreset = fx.vocalEqPreset.name,
+                        vocalEqLowDb = fx.vocalEqLowDb,
+                        vocalEqMidDb = fx.vocalEqMidDb,
+                        vocalEqHighDb = fx.vocalEqHighDb
+                    )
+                }
+                return
+            }
         }
     }
+
+    internal fun isMicInputActive(): Boolean =
+        midiPlayer.pitchScorer.micCapture.isActive || midiPlayer.pitchScorer.scoreState.value.isMicEnabled
 
     internal data class Tab0SettingsLayout(
         val bgvCardY: Float,
@@ -2034,7 +2543,7 @@ class DesktopStageWindow(
     )
 
     internal fun computeTab0Layout(): Tab0SettingsLayout {
-        val bgvCardY = 646f
+        val bgvCardY = 750f
         val bgvAutoRowY = bgvCardY + 34f
         val bgvListStartY = bgvAutoRowY + 38f
         val bgvCount = bgvVideos.size.coerceAtLeast(1)
@@ -2091,8 +2600,8 @@ class DesktopStageWindow(
         val isAction = x in 240..384
 
         when (catTab) {
-            0 -> { // DISPLAY & VIDEO (BGV) + STAGE & LYRICS
-                // Card 1: DISPLAY & STAGE VIDEO (98..398)
+            0 -> { // DISPLAY & VIDEO (BGV) + LYRICS ADJUSTER & STYLE
+                // Card 1: DISPLAY & STAGE VIDEO (98..310)
                 // Row 0: Video BGV Toggle (Y ~ 132..170)
                 if (cy in 132..170 && (isLeft || isRight || isAction)) {
                     updateStageSettings { it.copy(isBgvEnabled = !it.isBgvEnabled) }
@@ -2111,30 +2620,57 @@ class DesktopStageWindow(
                     updateStageSettings { it.copy(is10FootStageModeEnabled = !it.is10FootStageModeEnabled) }
                     return
                 }
-                // Row 3: Stage Display Scale (Y ~ 264..302)
-                if (cy in 264..302 && (isLeft || isRight)) {
-                    val scales = listOf(0.85f, 1.0f, 1.20f, 1.35f, 1.50f)
-                    val curIdx = scales.indexOfFirst { kotlin.math.abs(it - stageSettings.lyricFontScale) < 0.08f }.coerceAtLeast(1)
-                    val newIdx = if (isLeft) (curIdx - 1 + scales.size) % scales.size else (curIdx + 1) % scales.size
-                    updateStageSettings { it.copy(lyricFontScale = scales[newIdx]) }
-                    return
-                }
-                // Row 4: Lyric Contrast Scrim (Y ~ 308..346)
-                if (cy in 308..346 && (isLeft || isRight || isAction)) {
-                    updateStageSettings { it.copy(isLyricScrimEnabled = !it.isLyricScrimEnabled) }
-                    return
-                }
-                // Row 5: Background Video Selector (Y ~ 352..390)
-                if (cy in 352..390 && isAction) {
+                // Row 3: Background Video Selector (Y ~ 264..302)
+                if (cy in 264..302 && isAction) {
                     nextBgvVideo()
                     onStageSettingsChanged?.invoke(stageSettings)
                     renderStageFrame()
                     return
                 }
 
-                // Card 2: STAGE & LYRICS (408..636)
-                // Row 6: Lyric Style Preset (Y ~ 442..480)
-                if (cy in 442..480 && (isLeft || isRight)) {
+                // Card 2: LYRICS ADJUSTER & STYLE (320..740)
+                // Header Reset button (Y ~ 320..350, X ~ 300..384)
+                if (cy in 320..350 && x in 300..384) {
+                    updateStageSettings {
+                        it.copy(
+                            lyricFontScale = 1.0f,
+                            lyricVerticalPos = 0.25f,
+                            lyricSyncOffsetMs = 0,
+                            isLyricScrimEnabled = false,
+                            lyricScrimLevel = 0.0f,
+                            lyricOutlineGlowIntensity = 1.0f,
+                            lyricOutlineThickness = 6.0f
+                        )
+                    }
+                    midiPlayer.showHudMessage("LYRICS ADJUSTER RESET TO DEFAULT")
+                    return
+                }
+                // Row 4: Lyric Size % Slider (Y ~ 354..398)
+                if (cy in 354..398 && x in 24..376) {
+                    activeSettingsSlider = "LYRIC_SIZE"
+                    handleSettingsSliderDrag(x)
+                    return
+                }
+                // Row 5: Lyric Vertical Position Slider (Y ~ 404..448)
+                if (cy in 404..448 && x in 24..376) {
+                    activeSettingsSlider = "LYRIC_POS"
+                    handleSettingsSliderDrag(x)
+                    return
+                }
+                // Row 6: Lyric Sync Offset ms Slider (Y ~ 454..498)
+                if (cy in 454..498 && x in 24..376) {
+                    activeSettingsSlider = "LYRIC_SYNC"
+                    handleSettingsSliderDrag(x)
+                    return
+                }
+                // Row 7: Lyric Contrast Scrim % Slider (Y ~ 504..548)
+                if (cy in 504..548 && x in 24..376) {
+                    activeSettingsSlider = "LYRIC_SCRIM"
+                    handleSettingsSliderDrag(x)
+                    return
+                }
+                // Row 8: Lyric Style Preset (Y ~ 554..592)
+                if (cy in 554..592 && (isLeft || isRight)) {
                     val presets = LyricStylePreset.entries
                     val curIdx = presets.indexOf(stageSettings.resolvedStylePreset).coerceAtLeast(0)
                     val newIdx = if (isLeft) (curIdx - 1 + presets.size) % presets.size else (curIdx + 1) % presets.size
@@ -2147,8 +2683,8 @@ class DesktopStageWindow(
                     }
                     return
                 }
-                // Row 7: Lyric Palette Swatches (Y ~ 486..524)
-                if (cy in 486..524) {
+                // Row 9: Lyric Palette Swatches (Y ~ 598..636)
+                if (cy in 598..636) {
                     for (i in DesktopStageSettingsManager.PALETTE.indices) {
                         val cx = 200 + (i * 36)
                         if (x in (cx - 15)..(cx + 15)) {
@@ -2158,14 +2694,14 @@ class DesktopStageWindow(
                         }
                     }
                 }
-                // Row 8: Outline / Glow Slider (Y ~ 530..574)
-                if (cy in 530..574 && x in 24..376) {
+                // Row 10: Outline / Glow Slider (Y ~ 642..686)
+                if (cy in 642..686 && x in 24..376) {
                     activeSettingsSlider = "OUTLINE_GLOW"
                     handleSettingsSliderDrag(x)
                     return
                 }
-                // Row 9: Pre-Lyric Countdown (Y ~ 582..620)
-                if (cy in 582..620 && (isLeft || isRight || isAction)) {
+                // Row 11: Pre-Lyric Countdown (Y ~ 692..730)
+                if (cy in 692..730 && (isLeft || isRight || isAction)) {
                     val nextEnabled = !stageSettings.isCountdownEnabled
                     midiPlayer.setCountdownEnabled(nextEnabled)
                     updateStageSettings { it.copy(isCountdownEnabled = nextEnabled) }
@@ -2177,7 +2713,7 @@ class DesktopStageWindow(
                 val bgvHeaderY1 = t0.bgvCardY.toInt()
                 val bgvHeaderY2 = (t0.bgvCardY + 30f).toInt()
                 if (cy in bgvHeaderY1..bgvHeaderY2 && x in 300..384) {
-                    refreshBgvVideos(autoLoad = jfxPanel != null)
+                    refreshBgvVideos(autoLoad = fxToolkitReady)
                     midiPlayer.showHudMessage("BGV LIST REFRESHED (${bgvVideos.size})")
                     return
                 }
@@ -2259,9 +2795,9 @@ class DesktopStageWindow(
                     updateStageSettings { it.copy(isVocalDuckingEnabled = newEnabled) }
                     return
                 }
-                // Toggle 5: Mic Live Monitor (LIVE / OFF) at Y ~ 376..414
+                // Toggle 5: Mic Input (Scoring & FX) (LIVE / OFF) at Y ~ 376..414
                 if (cy in 376..414 && (isLeft || isRight || isAction)) {
-                    val wantOn = !stageSettings.isMicEnabled
+                    val wantOn = !isMicInputActive()
                     val actualOn = if (wantOn) {
                         midiPlayer.pitchScorer.start()
                     } else {
@@ -2297,14 +2833,10 @@ class DesktopStageWindow(
                     updateStageSettings { it.copy(softGuideVolume = volumes[newIdx]) }
                     return
                 }
-                // Row 8: Synthesizer Engine (Y ~ 554..592)
-                if (cy in 554..592 && (isLeft || isRight)) {
-                    val engines = listOf("GERVILL", "BASSMIDI", "FLUIDSYNTH")
-                    val curIdx = engines.indexOf(stageSettings.synthEngine).coerceAtLeast(0)
-                    val newIdx = if (isLeft) (curIdx - 1 + engines.size) % engines.size else (curIdx + 1) % engines.size
-                    val newEngine = engines[newIdx]
-                    midiPlayer.setSynthEngine(newEngine)
-                    updateStageSettings { it.copy(synthEngine = newEngine) }
+                // Row 8: Synthesizer Engine Toggle (Y ~ 554..592) — RUSTYSYNTH <-> BASSMIDI (click anywhere on row)
+                if (cy in 554..592 && x in 16..384) {
+                    val nextEngine = midiPlayer.toggleSynthEngine()
+                    updateStageSettings { it.copy(synthEngine = nextEngine) }
                     return
                 }
                 // Row 9: SoundFont (.sf2) Bank Picker & Actions (Y ~ 598..636)
@@ -2455,6 +2987,7 @@ class DesktopStageWindow(
                 }
                 // Row 9: Wireless Phone Remote (Y ~ 574..612)
                 if (cy in 574..612 && isAction) {
+                    server?.refreshNetworkIp()
                     isQrModalOpen = true
                     renderStageFrame()
                     return
@@ -2478,11 +3011,6 @@ class DesktopStageWindow(
                     promptQueueBattleTrack()
                     return
                 }
-                // Row 13: Export Printable Songbook (Y ~ 750..788)
-                if (cy in 750..788 && isAction) {
-                    exportSongbookFromSettings(SongbookGrouping.ALPHABETICAL)
-                    return
-                }
             }
         }
     }
@@ -2499,7 +3027,7 @@ class DesktopStageWindow(
         chooser.dialogTitle = "Select SoundFont (.sf2, .sf3) Bank for BosSingKaraokePC"
         chooser.fileFilter = javax.swing.filechooser.FileNameExtensionFilter("SoundFont Files (*.sf2, *.sf3)", "sf2", "sf3")
 
-        val res = chooser.showOpenDialog(this)
+        val res = chooser.showOpenDialog(swingDialogOwner)
         if (res == JFileChooser.APPROVE_OPTION) {
             val selected = chooser.selectedFile
             if (selected != null && selected.exists()) {
@@ -2519,7 +3047,7 @@ class DesktopStageWindow(
                             DesktopStageSettingsManager.saveSettings(stageSettings)
                             renderStageFrame()
                             JOptionPane.showMessageDialog(
-                                this,
+                                swingDialogOwner,
                                 "SoundFont Loaded Successfully!\nBank: ${selected.name}\nInstruments: ${midiPlayer.activeSoundFontInstrumentCount}\nLocation: ${selected.absolutePath}",
                                 "SoundFont Active - BosSingKaraokePC",
                                 JOptionPane.INFORMATION_MESSAGE
@@ -2527,20 +3055,14 @@ class DesktopStageWindow(
                         } else {
                             renderStageFrame()
                             JOptionPane.showMessageDialog(
-                                this,
+                                swingDialogOwner,
                                 "Could not load SoundFont bank: ${selected.name}",
                                 "SoundFont Error",
                                 JOptionPane.ERROR_MESSAGE
                             )
                         }
                     }
-                    if (jfxPanel != null) {
-                        Platform.runLater {
-                            javax.swing.SwingUtilities.invokeLater { applyUiUpdate() }
-                        }
-                    } else {
-                        javax.swing.SwingUtilities.invokeLater { applyUiUpdate() }
-                    }
+                    javax.swing.SwingUtilities.invokeLater { applyUiUpdate() }
                 }
             }
         }
@@ -2554,10 +3076,10 @@ class DesktopStageWindow(
             if (Desktop.isDesktopSupported()) {
                 Desktop.getDesktop().open(sfFolder)
             } else {
-                JOptionPane.showMessageDialog(this, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
+                JOptionPane.showMessageDialog(swingDialogOwner, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
             }
         } catch (e: Exception) {
-            JOptionPane.showMessageDialog(this, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
+            JOptionPane.showMessageDialog(swingDialogOwner, "SoundFonts Directory: ${sfFolder.absolutePath}", "SoundFonts Location", JOptionPane.INFORMATION_MESSAGE)
         }
     }
 
@@ -2568,12 +3090,12 @@ class DesktopStageWindow(
         if (DesktopDisplayManager.hasMultipleScreens) {
             currentScreenIndex = 1
             isFullScreen = true
-            DesktopDisplayManager.routeWindowToScreen(this, screenIndex = 1, fullScreen = true)
+            routeToCurrentDisplay()
             val desc = DesktopDisplayManager.getScreenDescription(1)
             println("📺 Dual-Display Auto-Routed: Stage Screen sent to $desc")
         } else {
             currentScreenIndex = 0
-            DesktopDisplayManager.routeWindowToScreen(this, screenIndex = 0, fullScreen = false)
+            routeToCurrentDisplay()
         }
         renderStageFrame()
     }
@@ -2583,7 +3105,7 @@ class DesktopStageWindow(
         if (count > 1) {
             currentScreenIndex = if (currentScreenIndex == 0) 1 else 0
             isFullScreen = (currentScreenIndex == 1)
-            DesktopDisplayManager.routeWindowToScreen(this, currentScreenIndex, fullScreen = isFullScreen)
+            routeToCurrentDisplay()
         } else {
             toggleFullScreen()
         }
@@ -2592,8 +3114,22 @@ class DesktopStageWindow(
 
     fun toggleFullScreen() {
         isFullScreen = !isFullScreen
-        DesktopDisplayManager.routeWindowToScreen(this, currentScreenIndex, fullScreen = isFullScreen)
+        routeToCurrentDisplay()
         renderStageFrame()
+    }
+
+    private fun routeToCurrentDisplay() {
+        if (fxToolkitReady) {
+            val targetScreen = currentScreenIndex
+            val fs = isFullScreen
+            Platform.runLater {
+                fxStage?.let { st ->
+                    applyFxDisplayRouteOnFxThread(st, targetScreen, fs)
+                }
+            }
+        } else {
+            DesktopDisplayManager.routeWindowToScreen(this, currentScreenIndex, fullScreen = isFullScreen)
+        }
     }
 
     fun refreshBgvVideos(autoLoad: Boolean = false): List<File> {
@@ -2606,7 +3142,7 @@ class DesktopStageWindow(
             } else -1
             activeBgvIndex = if (matchedIdx >= 0) matchedIdx else activeBgvIndex.coerceIn(0, found.lastIndex)
             repository.activeBgvIndex = activeBgvIndex
-            if (autoLoad && jfxPanel != null) {
+            if (autoLoad && fxToolkitReady) {
                 val playable = found[activeBgvIndex]
                 if (playable.length() > 1000) {
                     Platform.runLater { loadVideoAtIndex(activeBgvIndex) }
@@ -2629,7 +3165,7 @@ class DesktopStageWindow(
         activeBgvIndex = safeIdx
         repository.activeBgvIndex = safeIdx
         updateStageSettings { it.copy(selectedBgvName = file.name) }
-        if (jfxPanel != null && file.length() > 1000) {
+        if (fxToolkitReady && file.length() > 1000) {
             Platform.runLater {
                 loadVideoAtIndex(safeIdx)
             }
@@ -2640,11 +3176,208 @@ class DesktopStageWindow(
     }
 
     fun initBgvPlayer() {
-        refreshBgvVideos(autoLoad = jfxPanel != null)
+        refreshBgvVideos(autoLoad = fxToolkitReady)
+    }
+
+    private fun syncBgvPlayerPlayState(enabled: Boolean) {
+        Platform.runLater {
+            val player = currentBgvPlayer
+            if (!enabled) {
+                try {
+                    player?.pause()
+                } catch (_: Throwable) {}
+                fxMediaView?.isVisible = false
+            } else {
+                lastBgvTimeProgressMs = System.currentTimeMillis()
+                if (player != null) {
+                    try {
+                        player.play()
+                        fxMediaView?.isVisible = hasActiveVideo
+                    } catch (_: Throwable) {}
+                } else if (bgvVideos.isNotEmpty()) {
+                    loadVideoAtIndex(activeBgvIndex)
+                }
+            }
+        }
+    }
+
+    private fun shouldLoopSingleBgv(): Boolean {
+        return bgvVideos.size <= 1 || stageSettings.selectedBgvName.isNotBlank()
+    }
+
+    private fun disposeBgvPlayerAsync(player: MediaPlayer?) {
+        if (player == null) return
+        runCatching {
+            player.onReady = null
+            player.onEndOfMedia = null
+            player.onHalted = null
+            player.onError = null
+            player.onStalled = null
+            player.pause()
+        }
+        if (!bgvDisposeExecutor.isShutdown) {
+            runCatching {
+                bgvDisposeExecutor.execute {
+                    runCatching { player.stop() }
+                    runCatching { player.dispose() }
+                }
+            }.onFailure {
+                runCatching { player.stop() }
+                runCatching { player.dispose() }
+            }
+        } else {
+            runCatching { player.stop() }
+            runCatching { player.dispose() }
+        }
+    }
+
+    private fun schedulePrewarmNextBgvOnFxThread(delayMs: Double = 4000.0) {
+        prewarmTimer?.stop()
+        if (isWindowDisposed.get() || !stageSettings.isBgvEnabled || shouldLoopSingleBgv() || bgvVideos.size <= 1) {
+            return
+        }
+        prewarmTimer = PauseTransition(Duration.millis(delayMs)).apply {
+            setOnFinished { prewarmNextBgvOnFxThread() }
+            play()
+        }
+    }
+
+    private fun prewarmNextBgvOnFxThread() {
+        if (isWindowDisposed.get() || !stageSettings.isBgvEnabled || shouldLoopSingleBgv() || bgvVideos.size <= 1) {
+            return
+        }
+        val nextIdx = (activeBgvIndex + 1) % bgvVideos.size
+        val nextFile = bgvVideos[nextIdx]
+        if (!nextFile.exists() || nextFile.length() <= 1000) return
+        if (nextFile.absolutePath == currentBgvFilePath) return
+
+        val existing = prewarmedBgvPlayer
+        if (existing != null && prewarmedBgvFilePath == nextFile.absolutePath) {
+            val st = existing.status
+            if (st != MediaPlayer.Status.HALTED && st != MediaPlayer.Status.STOPPED && st != MediaPlayer.Status.DISPOSED) {
+                return
+            }
+        }
+
+        disposeBgvPlayerAsync(existing)
+        prewarmedBgvPlayer = null
+        prewarmedBgvFilePath = null
+        prewarmedBgvReady = false
+
+        try {
+            val preMedia = Media(nextFile.toURI().toString())
+            val prePlayer = MediaPlayer(preMedia).apply {
+                cycleCount = 1
+                isMute = true
+                isAutoPlay = false
+            }
+            prewarmedBgvPlayer = prePlayer
+            prewarmedBgvFilePath = nextFile.absolutePath
+            prewarmedBgvReady = false
+
+            prePlayer.setOnReady {
+                if (isWindowDisposed.get() || prewarmedBgvPlayer !== prePlayer) {
+                    if (prewarmedBgvPlayer !== prePlayer && currentBgvPlayer !== prePlayer && pendingBgvPlayer !== prePlayer) {
+                        disposeBgvPlayerAsync(prePlayer)
+                    }
+                    return@setOnReady
+                }
+                prewarmedBgvReady = true
+            }
+            prePlayer.setOnError {
+                if (prewarmedBgvPlayer === prePlayer) {
+                    prewarmedBgvPlayer = null
+                    prewarmedBgvFilePath = null
+                    prewarmedBgvReady = false
+                    disposeBgvPlayerAsync(prePlayer)
+                }
+            }
+        } catch (_: Exception) {
+            prewarmedBgvPlayer = null
+            prewarmedBgvFilePath = null
+            prewarmedBgvReady = false
+        }
+    }
+
+    private fun attachActiveBgvCallbacks(
+        player: MediaPlayer,
+        file: File,
+        singleVideoLoop: Boolean,
+        expectedGen: Long
+    ) {
+        player.cycleCount = if (singleVideoLoop) MediaPlayer.INDEFINITE else 1
+        if (!singleVideoLoop) {
+            // Continuous seamless playback: rotate through BGV collection dynamically
+            player.setOnEndOfMedia {
+                Platform.runLater {
+                    try {
+                        if (!isWindowDisposed.get() && stageSettings.isBgvEnabled && bgvLoadGeneration.get() == expectedGen) {
+                            loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+        } else {
+            player.onEndOfMedia = null
+        }
+
+        player.setOnHalted {
+            Platform.runLater {
+                println("⚠️ BGV Video halted on ${file.name}. Transitioning to next...")
+                try {
+                    if (!isWindowDisposed.get() && bgvLoadGeneration.get() == expectedGen) {
+                        consecutiveBgvErrors++
+                        if (consecutiveBgvErrors <= bgvVideos.size) {
+                            loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        player.setOnError {
+            println("Notice: BGV error on ${file.name}: ${player.error?.message}.")
+            Platform.runLater {
+                try {
+                    if (!isWindowDisposed.get() && bgvLoadGeneration.get() == expectedGen) {
+                        consecutiveBgvErrors++
+                        if (consecutiveBgvErrors <= bgvVideos.size) {
+                            loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun activateReadyBgvPlayer(player: MediaPlayer, file: File) {
+        val oldPlayer = currentBgvPlayer
+        currentBgvPlayer = player
+        currentBgvFilePath = file.absolutePath
+        hasActiveVideo = true
+        consecutiveBgvErrors = 0
+        val now = System.currentTimeMillis()
+        lastBgvLoadTime = now
+        lastBgvTimeProgressMs = now
+        lastBgvObservedMillis = -1.0
+
+        val bgvActive = stageSettings.isBgvEnabled
+        if (bgvActive) {
+            player.play()
+            println("🎬 Stage Screen BGV Active: ${file.name} (${player.totalDuration.toSeconds().toInt()}s)")
+        } else {
+            player.pause()
+        }
+        fxMediaView?.mediaPlayer = player
+        fxMediaView?.isVisible = bgvActive
+        if (oldPlayer != null && oldPlayer !== player) {
+            disposeBgvPlayerAsync(oldPlayer)
+        }
+        schedulePrewarmNextBgvOnFxThread(4000.0)
     }
 
     private fun loadVideoAtIndex(index: Int) {
-        if (bgvVideos.isEmpty()) {
+        if (isWindowDisposed.get() || bgvVideos.isEmpty()) {
             hasActiveVideo = false
             return
         }
@@ -2656,61 +3389,121 @@ class DesktopStageWindow(
         }
         repository.activeBgvIndex = activeBgvIndex
 
+        val singleVideoLoop = shouldLoopSingleBgv()
+        val existingCurrent = currentBgvPlayer
+        if (singleVideoLoop &&
+            existingCurrent != null &&
+            currentBgvFilePath == file.absolutePath &&
+            existingCurrent.status != MediaPlayer.Status.HALTED &&
+            existingCurrent.status != MediaPlayer.Status.STOPPED &&
+            existingCurrent.status != MediaPlayer.Status.DISPOSED
+        ) {
+            existingCurrent.cycleCount = MediaPlayer.INDEFINITE
+            existingCurrent.onEndOfMedia = null
+            if (stageSettings.isBgvEnabled) {
+                existingCurrent.play()
+                fxMediaView?.mediaPlayer = existingCurrent
+                fxMediaView?.isVisible = true
+            }
+            return
+        }
+
+        val loadGen = bgvLoadGeneration.incrementAndGet()
         lastBgvLoadTime = System.currentTimeMillis()
-        lastBgvTimeProgressMs = System.currentTimeMillis()
+        lastBgvTimeProgressMs = lastBgvLoadTime
         lastBgvObservedMillis = -1.0
 
         try {
-            currentBgvPlayer?.stop()
-            currentBgvPlayer?.dispose()
+            // 1. Check if pre-warmed player already matches the requested video
+            val prePlayer = prewarmedBgvPlayer
+            if (prePlayer != null && prewarmedBgvFilePath == file.absolutePath) {
+                val isPreReady = prewarmedBgvReady ||
+                    prePlayer.status == MediaPlayer.Status.READY ||
+                    prePlayer.status == MediaPlayer.Status.PAUSED
+                prewarmedBgvPlayer = null
+                prewarmedBgvFilePath = null
+                prewarmedBgvReady = false
+                disposeBgvPlayerAsync(pendingBgvPlayer)
+                pendingBgvPlayer = null
+
+                attachActiveBgvCallbacks(prePlayer, file, singleVideoLoop, loadGen)
+                if (isPreReady) {
+                    activateReadyBgvPlayer(prePlayer, file)
+                    return
+                }
+                pendingBgvPlayer = prePlayer
+                prePlayer.setOnReady {
+                    if (isWindowDisposed.get() || bgvLoadGeneration.get() != loadGen) {
+                        if (pendingBgvPlayer === prePlayer) pendingBgvPlayer = null
+                        disposeBgvPlayerAsync(prePlayer)
+                        return@setOnReady
+                    }
+                    pendingBgvPlayer = null
+                    activateReadyBgvPlayer(prePlayer, file)
+                }
+                return
+            }
+
+            // 2. Cold preparation while keeping the previous video frame visible until READY
+            disposeBgvPlayerAsync(pendingBgvPlayer)
+            pendingBgvPlayer = null
 
             val media = Media(file.toURI().toString())
             val player = MediaPlayer(media).apply {
-                cycleCount = 1
                 isMute = true
-                isAutoPlay = true
+                isAutoPlay = false
             }
-
-            // Continuous seamless playback: loop through BGV collection dynamically
-            player.setOnEndOfMedia {
-                Platform.runLater {
-                    try {
-                        loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
-                    } catch (_: Exception) {}
-                }
-            }
-
-            player.setOnHalted {
-                Platform.runLater {
-                    println("⚠️ BGV Video halted on ${file.name}. Transitioning to next...")
-                    try {
-                        loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
-                    } catch (_: Exception) {}
-                }
-            }
-
-            player.setOnError {
-                println("Notice: BGV error on ${file.name}: ${player.error?.message}.")
-                Platform.runLater {
-                    try {
-                        loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
-                    } catch (_: Exception) {}
-                }
-            }
+            attachActiveBgvCallbacks(player, file, singleVideoLoop, loadGen)
+            pendingBgvPlayer = player
 
             player.setOnReady {
-                player.play()
-                hasActiveVideo = true
-                println("🎬 Stage Screen BGV Active: ${file.name} (${player.totalDuration.toSeconds().toInt()}s)")
-            }
-
-            currentBgvPlayer = player
-            Platform.runLater {
-                fxMediaView?.mediaPlayer = player
+                if (isWindowDisposed.get() || bgvLoadGeneration.get() != loadGen) {
+                    if (pendingBgvPlayer === player) pendingBgvPlayer = null
+                    disposeBgvPlayerAsync(player)
+                    return@setOnReady
+                }
+                pendingBgvPlayer = null
+                activateReadyBgvPlayer(player, file)
             }
         } catch (e: Exception) {
             println("Notice: Could not play BGV video ${file.name}: ${e.message}")
-            hasActiveVideo = false
+            hasActiveVideo = currentBgvPlayer != null
+        }
+    }
+
+    private fun checkBgvWatchdogOnFxThread() {
+        if (isWindowDisposed.get() || !hasActiveVideo || !stageSettings.isBgvEnabled) return
+        val now = System.currentTimeMillis()
+        if (pendingBgvPlayer != null && (now - lastBgvLoadTime) < 5000L) {
+            return
+        }
+        val p = currentBgvPlayer ?: return
+        val status = p.status
+        val isSingleVideoLoop = shouldLoopSingleBgv()
+        if ((status == MediaPlayer.Status.UNKNOWN || status == MediaPlayer.Status.READY) &&
+            (now - lastBgvLoadTime) < 5000L
+        ) {
+            return
+        }
+        val curMs = try { p.currentTime.toMillis() } catch (_: Exception) { 0.0 }
+        val totMs = try { p.totalDuration.toMillis() } catch (_: Exception) { 0.0 }
+
+        if (curMs != lastBgvObservedMillis) {
+            lastBgvObservedMillis = curMs
+            lastBgvTimeProgressMs = now
+        }
+        val isAtEndStalled = !isSingleVideoLoop && totMs > 500.0 && curMs >= (totMs - 80.0) && (now - lastBgvTimeProgressMs > 1200L)
+        val isStoppedOrHalted = status == MediaPlayer.Status.STOPPED ||
+            status == MediaPlayer.Status.HALTED ||
+            (!isSingleVideoLoop && status == MediaPlayer.Status.PAUSED)
+
+        val frozenThresholdMs = 5000L
+        val isFrozen = (now - lastBgvTimeProgressMs > frozenThresholdMs)
+
+        if ((isStoppedOrHalted || isAtEndStalled || isFrozen) && (now - lastBgvLoadTime > 4000L)) {
+            lastBgvLoadTime = now
+            lastBgvTimeProgressMs = now
+            loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
         }
     }
 
@@ -2719,7 +3512,7 @@ class DesktopStageWindow(
         val nextIdx = (activeBgvIndex + 1) % bgvVideos.size
         activeBgvIndex = nextIdx
         repository.activeBgvIndex = nextIdx
-        if (jfxPanel != null) {
+        if (fxToolkitReady) {
             Platform.runLater {
                 loadVideoAtIndex(nextIdx)
             }
@@ -2743,39 +3536,19 @@ class DesktopStageWindow(
                 }
             }
 
-            // Continuous BGV Watchdog: Prevents idle video freeze / halt on Windows Media Foundation
-            val p = currentBgvPlayer
-            if (p != null && hasActiveVideo) {
-                val status = p.status
-                val curMs = try { p.currentTime.toMillis() } catch (_: Exception) { 0.0 }
-                val totMs = try { p.totalDuration.toMillis() } catch (_: Exception) { 0.0 }
-                val now = System.currentTimeMillis()
-
-                val isNearEnd = totMs > 500.0 && curMs >= (totMs - 300.0)
-                val isStoppedOrHalted = status == MediaPlayer.Status.STOPPED || 
-                                        status == MediaPlayer.Status.HALTED || 
-                                        status == MediaPlayer.Status.PAUSED
-
-                if (curMs != lastBgvObservedMillis) {
-                    lastBgvObservedMillis = curMs
-                    lastBgvTimeProgressMs = now
-                }
-                val isFrozen = (now - lastBgvTimeProgressMs > 3500L)
-
-                if (isStoppedOrHalted || isNearEnd || isFrozen) {
-                    if (now - lastBgvLoadTime > 4000L) {
-                        lastBgvLoadTime = now
-                        lastBgvTimeProgressMs = now
-                        Platform.runLater {
-                            loadVideoAtIndex((activeBgvIndex + 1) % bgvVideos.size)
-                        }
-                    }
-                }
+            // Continuous BGV Watchdog on JavaFX Application Thread at 1 Hz (avoids 30 Hz Swing-EDT MediaPlayer lock contention)
+            val now = System.currentTimeMillis()
+            if (fxToolkitReady && hasActiveVideo && stageSettings.isBgvEnabled && (now - lastBgvWatchdogCheckMs >= 1000L)) {
+                lastBgvWatchdogCheckMs = now
+                Platform.runLater { checkBgvWatchdogOnFxThread() }
             }
+
+            val prevHudAlpha = hudAlpha
+            val prevDrawerAnim = drawerAnimProgress
 
             // 10-Foot Stage Mode Inactivity Auto-Fade (4 seconds)
             if (stageSettings.is10FootStageModeEnabled && state.isPlaying && dialBuffer.isEmpty() && !isDrawerOpen) {
-                if (System.currentTimeMillis() - lastUserInteractionTime > 4000L) {
+                if (now - lastUserInteractionTime > 4000L) {
                     hudAlpha = (hudAlpha - 0.08f).coerceAtLeast(0f)
                 } else {
                     hudAlpha = (hudAlpha + 0.15f).coerceAtMost(1f)
@@ -2793,70 +3566,262 @@ class DesktopStageWindow(
             }
             rouletteController.tickAnimation()
 
-            renderStageFrame()
+            val scoreState = midiPlayer.pitchScorer.scoreState.value
+            val isRecording = midiPlayer.performanceRecorder.isRecording.get()
+            val hudVisible = hudAlpha > 0.02f
+            val micBucket = if (hudVisible) (now / 125L) else -1L
+            if (!hudVisible) {
+                cachedMicBars = -1
+                lastMicSampleBucket = -1L
+            } else if (micBucket != lastMicSampleBucket) {
+                lastMicSampleBucket = micBucket
+                cachedMicBars = if (scoreState.isMicEnabled && scoreState.micLevel > 0.05f) {
+                    (scoreState.micLevel.coerceIn(0f, 1f) * 4f).toInt()
+                } else {
+                    -1
+                }
+            }
+            val micBars = cachedMicBars
+            val needsAnimRepaint =
+                (drawerAnimProgress in 0.005f..0.995f || prevDrawerAnim != drawerAnimProgress) ||
+                (hudAlpha in 0.005f..0.995f || prevHudAlpha != hudAlpha) ||
+                (rouletteController.isOpen && rouletteController.isSpinning) ||
+                (!fxToolkitReady && state.isPlaying && !state.isScoreVisible) ||
+                (stageSettings.isPitchGuideEnabled && state.isPlaying && !state.isScoreVisible) ||
+                activePitchParticles.isNotEmpty()
+
+            val blinkBucket = if (state.isCoinMode && state.coinCredits <= 0 && hudVisible) (now / 500L) else 0L
+            val recBucket = if (isRecording && hudVisible) (now / 1000L) else 0L
+            val syncStateKey = buildString {
+                append(state.isPlaying).append('|')
+                append(state.isScoreVisible).append('|')
+                append(state.scoreResult?.score ?: -1).append('|')
+                append(midiPlayer.crowdRatingManager.voteCount).append('|')
+                append(state.isSoundFontLoading).append('|')
+                append(state.currentSong?.songNumber ?: -1).append('|')
+                append(state.currentKey).append('|')
+                append(state.currentTempo).append('|')
+                append(state.volume).append('|')
+                append(state.isMuted).append('|')
+                append(state.isMelodyMuted).append('|')
+                append(state.isCoinMode).append('|')
+                append(state.coinCredits).append('|')
+                append(state.currentSinger ?: "").append('|')
+                append(state.activePartyDare?.title ?: "").append('|')
+                append(midiPlayer.hudMessage.value ?: "").append('|')
+                append(dialBuffer).append('|')
+                append(hudVisible).append('|').append(micBars).append('|')
+                append(isDrawerOpen).append('|').append(drawerTab).append('|')
+                append(searchScrollOffset).append('|').append(queueScrollOffset).append('|').append(settingsScrollOffset).append('|')
+                append(isQrModalOpen).append('|').append(isHallOfFameModalOpen).append('|')
+                append(isLyricsPreviewModalOpen).append('|').append(rouletteController.isOpen).append('|')
+                append(server?.reservationQueue?.size ?: 0).append('|')
+                append(server?.serverUrl ?: "").append('|')
+                append(hasActiveVideo).append('|').append(stageSettings.isBgvEnabled).append('|')
+                append(stageSettings.bgvDimmerLevel).append('|').append(stageSettings.scoringDifficulty).append('|')
+                append(stageSettings.is10FootStageModeEnabled).append('|').append(stageSettings.isPitchGuideEnabled).append('|')
+                append(stageSettings.lyricFontScale).append('|').append(stageSettings.lyricVerticalPos).append('|')
+                append(stageSettings.lyricSyncOffsetMs).append('|').append(stageSettings.effectiveLyricScrimLevel).append('|')
+                append(stageSettings.lyricOutlineGlowIntensity).append('|').append(stageSettings.lyricStylePreset).append('|')
+                append(stageSettings.lyricHighlightColorHex).append('|').append(stageSettings.isCountdownEnabled).append('|')
+                append(scoreState.isMicEnabled).append('|').append(scoreState.runningScore).append('|')
+                append(isRecording).append('|').append(blinkBucket).append('|').append(recBucket)
+            }
+
+            if (needsAnimRepaint || syncStateKey != lastSyncStateKey || lastSyncRenderMs == 0L) {
+                lastSyncStateKey = syncStateKey
+                lastSyncRenderMs = now
+                renderStageFrame()
+            } else if (fxToolkitReady && isFxStageVisible && !(hasActiveVideo && stageSettings.isBgvEnabled) && (now - lastFxBackdropDrawMs >= 350L)) {
+                lastFxBackdropDrawMs = now
+                Platform.runLater {
+                    fxBgCanvas?.let { canvas ->
+                        if (canvas.isVisible) {
+                            drawFxStageBackdrop(canvas)
+                        }
+                    }
+                }
+            }
         }
         syncTimer?.start()
     }
 
+    private fun computeOverlayDirtyBottom(
+        w: Int,
+        h: Int,
+        state: DesktopMidiPlayer.State,
+        hudMessage: String?
+    ): Int {
+        if (!fxToolkitReady ||
+            (!state.isPlaying && state.activeLine == null) ||
+            state.isScoreVisible ||
+            (stageSettings.isPitchGuideEnabled && state.isPlaying) ||
+            activePitchParticles.isNotEmpty() ||
+            (state.isPlaying && dialBuffer.isNotEmpty()) ||
+            drawerAnimProgress > 0.01f ||
+            isQrModalOpen ||
+            isHallOfFameModalOpen ||
+            rouletteController.isOpen ||
+            isLyricsPreviewModalOpen
+        ) {
+            return h
+        }
+        if (!hudMessage.isNullOrBlank()) {
+            return 140.coerceAtMost(h)
+        }
+        if (hudAlpha > 0.02f) {
+            return 72.coerceAtMost(h)
+        }
+        if (stageSettings.is10FootStageModeEnabled && state.isPlaying) {
+            return 58.coerceAtMost(h)
+        }
+        return 0
+    }
+
     fun renderStageFrame() {
         val sc = try { stageCanvas } catch (_: Throwable) { null } ?: return
-        val w = contentPane.width.coerceAtLeast(320)
-        val h = contentPane.height.coerceAtLeast(240)
+        val w = stageViewportWidth
+        val h = stageViewportHeight
+        val stateSnap = midiPlayer.playbackState.value
+        val hudMsgSnap = midiPlayer.hudMessage.value
 
         val currentBuf = uiBuffer
-        val buf = if (currentBuf == null || currentBuf.width != w || currentBuf.height != h) {
-            val newBuf = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
-            uiBuffer = newBuf
-            newBuf
+        val resized = (currentBuf == null || currentBuf.width != w || currentBuf.height != h)
+        val buf = if (resized) {
+            lastOverlayDirtyBottom = 0
+            lastFxUploadedBottom = 0
+            BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE).also { uiBuffer = it }
         } else {
-            currentBuf
+            currentBuf!!
         }
 
-        val g2 = buf.createGraphics()
-        try {
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+        val neededOverlayH = if (fxToolkitReady) computeOverlayDirtyBottom(w, h, stateSnap, hudMsgSnap) else h
+        val clearH = if (fxToolkitReady) maxOf(neededOverlayH, lastOverlayDirtyBottom).coerceIn(0, h) else h
 
-            if (jfxPanel != null || hasActiveVideo) {
-                // Keep Swing overlay transparent so JavaFX backdrop/BGV + Teleprompter + Duet bar show cleanly beneath HUD/drawer
-                g2.composite = AlphaComposite.Clear
-                g2.fillRect(0, 0, w, h)
-                g2.composite = AlphaComposite.SrcOver
-            } else {
-                sc.drawBackground(g2, w, h)
+        if (clearH > 0) {
+            val g2 = buf.createGraphics()
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+
+                if (fxToolkitReady || hasActiveVideo) {
+                    // Clear only the previously occupied overlay region so JavaFX BGV/lyrics stay unobstructed
+                    g2.composite = AlphaComposite.Clear
+                    g2.fillRect(0, 0, w, clearH)
+                    g2.composite = AlphaComposite.SrcOver
+                } else {
+                    sc.drawBackground(g2, w, h)
+                }
+
+                if (neededOverlayH > 0) {
+                    sc.paintStage(g2, w, h)
+                }
+            } finally {
+                g2.dispose()
             }
-
-            sc.paintStage(g2, w, h)
-        } finally {
-            g2.dispose()
         }
+        lastOverlayDirtyBottom = neededOverlayH
 
-        if (jfxPanel != null) {
+        if (fxToolkitReady) {
             if (!isFxFrameRendering) {
                 isFxFrameRendering = true
-                val converted = SwingFXUtils.toFXImage(buf, fxImage)
-                fxImage = converted
-                val stateSnap = midiPlayer.playbackState.value
+                val uploadH = maxOf(neededOverlayH, lastFxUploadedBottom).coerceIn(0, h)
+                lastFxUploadedBottom = neededOverlayH
+                val rasterData = (buf.raster.dataBuffer as? DataBufferInt)?.data
+                val pixelCopy: IntArray? = if (rasterData != null && uploadH > 0) {
+                    val count = (w * uploadH).coerceAtMost(rasterData.size)
+                    val scratch = fxUploadScratch?.takeIf { it.size >= count }
+                        ?: IntArray(count).also { fxUploadScratch = it }
+                    System.arraycopy(rasterData, 0, scratch, 0, count)
+                    scratch
+                } else {
+                    null
+                }
+                val fallbackConverted: WritableImage? = if (pixelCopy == null && uploadH > 0) {
+                    val reusableFxImg = fxImage?.takeIf { it.width.toInt() == w && it.height.toInt() == h }
+                    SwingFXUtils.toFXImage(buf, reusableFxImg).also { fxImage = it }
+                } else {
+                    null
+                }
+
                 val settingsSnap = stageSettings
                 val duetSnap = midiPlayer.scoreEngine.duetBattleState.value
                 val videoActiveSnap = hasActiveVideo && settingsSnap.isBgvEnabled
+                val nowMs = System.currentTimeMillis()
                 Platform.runLater {
                     try {
-                        fxOverlayImageView?.image = converted
-                        fxMediaView?.isVisible = videoActiveSnap
+                        if (pixelCopy != null && uploadH > 0) {
+                            val targetImg = fxImage?.takeIf { it.width.toInt() == w && it.height.toInt() == h }
+                                ?: WritableImage(w, h).also { fxImage = it }
+                            targetImg.pixelWriter.setPixels(
+                                0, 0, w, uploadH,
+                                PixelFormat.getIntArgbPreInstance(),
+                                pixelCopy, 0, w
+                            )
+                            fxOverlayImageView?.let { iv ->
+                                if (iv.image !== targetImg) iv.image = targetImg
+                                if (neededOverlayH > 0) {
+                                    val vp = iv.viewport
+                                    val wD = w.toDouble()
+                                    val hD = neededOverlayH.toDouble()
+                                    if (vp == null || vp.width != wD || vp.height != hD) {
+                                        iv.viewport = Rectangle2D(0.0, 0.0, wD, hD)
+                                    }
+                                    if (iv.fitWidth != wD) iv.fitWidth = wD
+                                    if (iv.fitHeight != hD) iv.fitHeight = hD
+                                    if (!iv.isVisible) iv.isVisible = true
+                                } else if (iv.isVisible) {
+                                    iv.isVisible = false
+                                }
+                            }
+                        } else if (fallbackConverted != null) {
+                            fxOverlayImageView?.let { iv ->
+                                if (iv.image !== fallbackConverted) iv.image = fallbackConverted
+                                if (neededOverlayH > 0) {
+                                    val wD = w.toDouble()
+                                    val hD = neededOverlayH.toDouble()
+                                    iv.viewport = Rectangle2D(0.0, 0.0, wD, hD)
+                                    iv.fitWidth = wD
+                                    iv.fitHeight = hD
+                                    if (!iv.isVisible) iv.isVisible = true
+                                } else if (iv.isVisible) {
+                                    iv.isVisible = false
+                                }
+                            }
+                        } else {
+                            fxOverlayImageView?.let { iv ->
+                                if (iv.isVisible) iv.isVisible = false
+                            }
+                        }
+
+                        fxMediaView?.let { mv ->
+                            if (mv.isVisible != videoActiveSnap) mv.isVisible = videoActiveSnap
+                        }
                         fxBgCanvas?.let { canvas ->
-                            canvas.isVisible = !videoActiveSnap
-                            if (!videoActiveSnap) {
+                            val becameVisible = !canvas.isVisible
+                            if (canvas.isVisible != !videoActiveSnap) {
+                                canvas.isVisible = !videoActiveSnap
+                            }
+                            if (!videoActiveSnap && (becameVisible ||
+                                    canvas.width != lastFxBackdropW ||
+                                    canvas.height != lastFxBackdropH ||
+                                    (nowMs - lastFxBackdropDrawMs >= 250L))
+                            ) {
+                                lastFxBackdropDrawMs = nowMs
                                 drawFxStageBackdrop(canvas)
                             }
                         }
                         fxDimmerRect?.let { rect ->
                             if (videoActiveSnap) {
                                 val dimmer = settingsSnap.bgvDimmerLevel.coerceIn(0.0f, 0.85f).toDouble()
-                                rect.fill = FxColor.rgb(0, 0, 0, dimmer)
-                                rect.isVisible = dimmer > 0.005
+                                if (kotlin.math.abs(dimmer - lastFxDimmerAlpha) > 0.002) {
+                                    lastFxDimmerAlpha = dimmer
+                                    rect.fill = FxColor.rgb(0, 0, 0, dimmer)
+                                }
+                                val showDimmer = dimmer > 0.005
+                                if (rect.isVisible != showDimmer) rect.isVisible = showDimmer
                             } else {
-                                rect.isVisible = false
+                                if (rect.isVisible) rect.isVisible = false
                             }
                         }
                         if (fxLyricAnimationTimer == null) {
@@ -2872,6 +3837,8 @@ class DesktopStageWindow(
                     }
                 }
             }
+        } else {
+            sc.repaint()
         }
     }
 
@@ -2879,8 +3846,10 @@ class DesktopStageWindow(
         val cw = canvas.width
         val ch = canvas.height
         if (cw <= 1.0 || ch <= 1.0) return
+        lastFxBackdropW = cw
+        lastFxBackdropH = ch
         val gc = canvas.graphicsContext2D
-        fxBgHue = (fxBgHue + 0.0005f) % 1.0f
+        fxBgHue = (fxBgHue + 0.002f) % 1.0f
         val awtC1 = Color.getHSBColor(fxBgHue, 0.85f, 0.12f)
         val awtC2 = Color.getHSBColor((fxBgHue + 0.2f) % 1.0f, 0.9f, 0.05f)
         val c1 = FxColor.rgb(awtC1.red, awtC1.green, awtC1.blue)
@@ -2901,15 +3870,29 @@ class DesktopStageWindow(
         }
     }
 
-    private data class LyricSlotNodes(
-        val container: StackPane,
-        val outerStrokeText: FxText,
-        val innerContourText: FxText,
-        val foregroundText: FxText,
-        var lastLineKey: String = ""
+    private data class BakedLyricPair(
+        val unsungImage: WritableImage,
+        val activeImage: WritableImage,
+        val logicalWidth: Double,
+        val logicalHeight: Double,
+        val padX: Double,
+        val textSpanW: Double,
+        val cumulativeWidths: DoubleArray,
+        val dpiScale: Double
     )
 
-    private fun computeCharProgress(
+    private data class LyricSlotNodes(
+        val container: Pane,
+        val unsungView: ImageView,
+        val activeSweepView: ImageView,
+        var lastLineKey: String = "",
+        var lastContainerKey: String = "",
+        var lastStaticRenderKey: String = "",
+        var lastFillState: Int = -1,
+        var lastAppliedClipW: Double = -1.0
+    )
+
+    internal fun computeCharProgress(
         line: DesktopLyricLine,
         text: String,
         effectivePositionMs: Long
@@ -2935,8 +3918,25 @@ class DesktopStageWindow(
                 val syl = line.syllables[i]
                 val sylEndMs = line.resolveSyllableEndMs(i)
                 val sylDurMs = (sylEndMs - syl.startMs).coerceAtLeast(1L)
-                val sStartChar = text.indexOf(syl.text, prevEndChar).takeIf { it >= 0 } ?: prevEndChar
-                val sEndChar = (sStartChar + syl.text.length).coerceAtMost(charCount)
+
+                val directIdx = text.indexOf(syl.text, prevEndChar, ignoreCase = true)
+                val trimmedSyl = syl.text.trim()
+                val trimmedIdx = if (directIdx < 0 && trimmedSyl.isNotEmpty()) {
+                    text.indexOf(trimmedSyl, prevEndChar, ignoreCase = true)
+                } else {
+                    -1
+                }
+                val sStartChar = when {
+                    directIdx >= 0 -> directIdx
+                    trimmedIdx >= 0 -> trimmedIdx
+                    else -> prevEndChar
+                }
+                val matchLen = when {
+                    directIdx >= 0 -> syl.text.length
+                    trimmedIdx >= 0 -> trimmedSyl.length
+                    else -> syl.text.length
+                }
+                val sEndChar = (sStartChar + matchLen).coerceAtMost(charCount)
 
                 if (sStartChar > prevEndChar && effectivePositionMs < syl.startMs) {
                     if (effectivePositionMs >= prevEndMs) {
@@ -3030,6 +4030,8 @@ class DesktopStageWindow(
         private val greetingMarqueeText = FxText("")
         private var lastGreetingId: String = ""
 
+        private val teleprompterContainer = VBox(10.0)
+        private val countdownBar = HBox()
         private val countdownRow = HBox(10.0)
         private val countdownCircle = StackPane()
         private val countdownNumText = FxText("3")
@@ -3039,6 +4041,44 @@ class DesktopStageWindow(
         private val lyricsVBox = VBox(14.0)
         private val slot1 = createLyricSlotNodes()
         private val slot2 = createLyricSlotNodes()
+
+        // Cached layout, CSS, and off-FX baked lyric image state (zero StrokeType.OUTSIDE/DropShadow on Prism thread)
+        private val bakedCacheLock = Any()
+        private val bakedLineCache = object : LinkedHashMap<String, BakedLyricPair>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BakedLyricPair>?): Boolean {
+                return size > 20
+            }
+        }
+        private val inFlightBakeKeys = HashSet<String>()
+        private var cachedLayoutW: Int = -1
+        private var cachedLayoutH: Int = -1
+        private var cachedFontScale: Float = -1f
+        private var cachedFontId: String = ""
+        private var cachedCustomFontPath: String = ""
+        private var cachedHasScrim: Boolean? = null
+        private var cachedIsCountingDown: Boolean? = null
+        private var cachedSlot1Scale: Double = -1.0
+        private var cachedSlot2Scale: Double = -1.0
+        private var cachedSlot1Text: String = ""
+        private var cachedSlot2Text: String = ""
+        private var cachedFontPx: Double = 40.0
+        private var cachedSlot1FontPx: Double = 40.0
+        private var cachedSlot2FontPx: Double = 34.0
+        private var cachedCountdownLeftOffset: Double = 0.0
+        private var cachedLyricsVBoxSpacing: Double = 14.0
+        private var lastLyricsVBoxStyle: String = ""
+        private var lastLyricsVBoxHasScrim: Boolean? = null
+        private var lastTeleprompterMarginW: Int = -1
+        private var lastTeleprompterMarginH: Int = -1
+        private var lastTeleprompterVerticalPos: Float = -1f
+        private var lastP1LabelStyle: String = ""
+        private var lastP1PillStyle: String = ""
+        private var lastP2LabelStyle: String = ""
+        private var lastP2PillStyle: String = ""
+        private var lastBattleOrbStyle: String = ""
+
+        fun hasActiveVisualActivity(): Boolean =
+            activeReactionNodes.isNotEmpty() || lastGreetingId.isNotEmpty() || wasIntroVisible || wasUpNextVisible
 
         init {
             // 1. Duet Battle Score Bar Overlay (Top Center below HUD pills)
@@ -3150,7 +4190,9 @@ class DesktopStageWindow(
                 maxHeight = Region.USE_PREF_SIZE
                 padding = Insets(5.0, 12.0, 5.0, 12.0)
                 style = "-fx-background-color: rgba(42, 12, 22, 0.92); -fx-background-radius: 999; -fx-border-color: #FF5252; -fx-border-radius: 999; -fx-border-width: 1.5;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 82, 82, 0.45), 12.0, 0.2, 0.0, 2.0)
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.rgb(255, 82, 82, 0.45), 10.0, 0.2, 0.0, 2.0)
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.addAll(DesktopIcons.createShieldIcon(13.0, FxColor.web("#FF5252")), dareBadgeLabel)
                 isVisible = false
                 isManaged = false
@@ -3158,42 +4200,51 @@ class DesktopStageWindow(
             StackPane.setAlignment(dareBadgeBox, Pos.TOP_RIGHT)
             StackPane.setMargin(dareBadgeBox, Insets(72.0, 24.0, 0.0, 24.0))
 
-            // 1b. Stage Intro Banner (Next On Stage / Song Intro Splash)
-            val introPill = HBox(6.0).apply {
+            // 1b. Stage Intro Banner (Compact Singer Panel — Next On Stage / Song Intro Splash)
+            val introPill = HBox(5.0).apply {
                 alignment = Pos.CENTER
-                padding = Insets(3.0, 11.0, 3.0, 11.0)
+                padding = Insets(2.0, 8.0, 2.0, 8.0)
                 style = "-fx-background-color: linear-gradient(to right, #FF9100, #FFD700); -fx-background-radius: 999;"
                 children.addAll(
-                    DesktopIcons.createMusicNoteIcon(12.0, FxColor.web("#080B12")),
+                    DesktopIcons.createMusicNoteIcon(10.0, FxColor.web("#080B12")),
                     FxLabel("NEXT ON STAGE").apply {
-                        style = "-fx-text-fill: #080B12; -fx-font-size: 11px; -fx-font-weight: bold;"
+                        style = "-fx-text-fill: #080B12; -fx-font-size: 10px; -fx-font-weight: bold;"
                     }
                 )
             }
-            introTagLabel.style = "-fx-text-fill: #00E5FF; -fx-font-size: 12px; -fx-font-weight: bold;"
-            val introTopRow = HBox(10.0).apply {
+            introTagLabel.style = "-fx-text-fill: #00E5FF; -fx-font-size: 10.5px; -fx-font-weight: bold;"
+            val introTopRow = HBox(8.0).apply {
                 alignment = Pos.CENTER
                 children.addAll(introPill, introTagLabel)
             }
-            introSingerLabel.style = "-fx-text-fill: #FFD700; -fx-font-size: 23px; -fx-font-weight: bold;"
-            val introSingerRow = HBox(8.0).apply {
-                alignment = Pos.CENTER
-                children.addAll(DesktopIcons.createMicIcon(18.0, FxColor.web("#FFD700")), introSingerLabel)
+            introSingerLabel.apply {
+                style = "-fx-text-fill: #FFD700; -fx-font-size: 17px; -fx-font-weight: bold;"
+                maxWidth = 376.0
             }
-            introSongLabel.style = "-fx-text-fill: #FFFFFF; -fx-font-size: 15px; -fx-font-weight: bold;"
+            val introSingerRow = HBox(6.0).apply {
+                alignment = Pos.CENTER
+                children.addAll(DesktopIcons.createMicIcon(14.0, FxColor.web("#FFD700")), introSingerLabel)
+            }
+            introSongLabel.apply {
+                style = "-fx-text-fill: #FFFFFF; -fx-font-size: 12.5px; -fx-font-weight: bold;"
+                maxWidth = 408.0
+            }
             introBannerBox.apply {
                 alignment = Pos.CENTER
-                maxWidth = 680.0
+                spacing = 2.5
+                maxWidth = 440.0
                 maxHeight = Region.USE_PREF_SIZE
-                padding = Insets(13.0, 26.0, 13.0, 26.0)
-                style = "-fx-background-color: rgba(12, 18, 34, 0.94); -fx-background-radius: 20; -fx-border-color: #FFD700; -fx-border-radius: 20; -fx-border-width: 2.0;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 215, 0, 0.45), 22.0, 0.2, 0.0, 4.0)
+                padding = Insets(7.0, 16.0, 8.0, 16.0)
+                style = "-fx-background-color: rgba(12, 18, 34, 0.94); -fx-background-radius: 14; -fx-border-color: #FFD700; -fx-border-radius: 14; -fx-border-width: 1.6;"
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.rgb(255, 215, 0, 0.40), 12.0, 0.2, 0.0, 3.0)
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.addAll(introTopRow, introSingerRow, introSongLabel)
                 isVisible = false
                 isManaged = false
             }
             StackPane.setAlignment(introBannerBox, Pos.TOP_CENTER)
-            StackPane.setMargin(introBannerBox, Insets(76.0, 24.0, 0.0, 24.0))
+            StackPane.setMargin(introBannerBox, Insets(68.0, 24.0, 0.0, 24.0))
 
             // 1c. Up Next Alert Banner (End of track teaser)
             val upNextPill = HBox(5.0).apply {
@@ -3225,7 +4276,9 @@ class DesktopStageWindow(
                 maxHeight = Region.USE_PREF_SIZE
                 padding = Insets(8.0, 18.0, 8.0, 18.0)
                 style = "-fx-background-color: rgba(11, 19, 38, 0.94); -fx-background-radius: 22; -fx-border-color: #00E5FF; -fx-border-radius: 22; -fx-border-width: 1.6;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(0, 229, 255, 0.4), 16.0, 0.2, 0.0, 2.0)
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.rgb(0, 229, 255, 0.4), 12.0, 0.2, 0.0, 2.0)
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.addAll(upNextPill, upNextDetailLabel, upNextCtaPill)
                 isVisible = false
                 isManaged = false
@@ -3243,7 +4296,9 @@ class DesktopStageWindow(
                 maxHeight = Region.USE_PREF_SIZE
                 padding = Insets(7.0, 14.0, 7.0, 14.0)
                 style = "-fx-background-color: linear-gradient(to right, #D50000, #FF6D00, #FFB300); -fx-background-radius: 16; -fx-border-color: #FFFFFF; -fx-border-radius: 16; -fx-border-width: 1.5;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 145, 0, 0.7), 16.0, 0.25, 0.0, 2.0)
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.rgb(255, 145, 0, 0.7), 12.0, 0.25, 0.0, 2.0)
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.addAll(comboIconHolder, comboTextLabel)
                 isVisible = false
                 isManaged = false
@@ -3283,7 +4338,7 @@ class DesktopStageWindow(
                 maxWidth = 1080.0
                 padding = Insets(0.0, 16.0, 0.0, 14.0)
                 style = "-fx-background-color: rgba(15, 23, 42, 0.94); -fx-background-radius: 23; -fx-border-color: #FFD700; -fx-border-radius: 23; -fx-border-width: 1.8;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 215, 0, 0.45), 16.0, 0.2, 0.0, 2.0)
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.rgb(255, 215, 0, 0.45), 12.0, 0.2, 0.0, 2.0)
                 children.addAll(greetingBadgeBox, greetingClipPane)
                 isVisible = false
                 isManaged = false
@@ -3291,87 +4346,284 @@ class DesktopStageWindow(
             StackPane.setAlignment(greetingBannerBox, Pos.BOTTOM_CENTER)
             StackPane.setMargin(greetingBannerBox, Insets(0.0, 32.0, 16.0, 32.0))
 
-            // 2. Pre-Lyric 3 - 2 - 1 Countdown Indicator
+            // 2. Pre-Lyric 3 - 2 - 1 Countdown Indicator (Floats cleanly above the upper-start of the first lyric line)
             countdownNumText.apply {
-                font = FxFont.font("Segoe UI", FxFontWeight.EXTRA_BOLD, 24.0)
+                font = FxFont.font("Segoe UI", FxFontWeight.EXTRA_BOLD, 26.0)
                 fill = FxColor.web("#FFD700")
                 stroke = FxColor.BLACK
-                strokeWidth = 1.5
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(255, 215, 0, 0.75), 12.0, 0.3, 0.0, 0.0)
+                strokeWidth = 1.4
             }
             countdownCircle.apply {
-                prefSize(46.0, 46.0)
-                minSize(46.0, 46.0)
-                maxSize(46.0, 46.0)
-                style = "-fx-background-color: rgba(15, 23, 42, 0.92); -fx-background-radius: 999; -fx-border-color: #00F5FF; -fx-border-radius: 999; -fx-border-width: 2.5;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.rgb(0, 245, 255, 0.65), 14.0, 0.2, 0.0, 0.0)
+                prefSize(52.0, 52.0)
+                minSize(52.0, 52.0)
+                maxSize(52.0, 52.0)
+                style = "-fx-background-color: rgba(15, 23, 42, 0.94); -fx-background-radius: 999; -fx-border-color: #00F5FF; -fx-border-radius: 999; -fx-border-width: 2.8;"
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.add(countdownNumText)
             }
             countdownHintLabel.apply {
-                padding = Insets(4.0, 12.0, 4.0, 12.0)
-                style = "-fx-background-color: rgba(13, 25, 42, 0.88); -fx-text-fill: #00F5FF; -fx-font-size: 12px; -fx-font-weight: bold; -fx-background-radius: 999; -fx-border-color: #00F5FF; -fx-border-radius: 999; -fx-border-width: 1.2;"
+                padding = Insets(5.0, 14.0, 5.0, 14.0)
+                style = "-fx-background-color: rgba(13, 25, 42, 0.92); -fx-text-fill: #00F5FF; -fx-font-size: 13px; -fx-font-weight: bold; -fx-background-radius: 999; -fx-border-color: #00F5FF; -fx-border-radius: 999; -fx-border-width: 1.4;"
             }
             countdownRow.apply {
-                alignment = Pos.CENTER
+                alignment = Pos.CENTER_LEFT
                 children.addAll(countdownCircle, countdownHintLabel)
+            }
+            countdownBar.apply {
+                alignment = Pos.CENTER_LEFT
+                maxWidth = Double.MAX_VALUE
+                maxHeight = Region.USE_PREF_SIZE
+                viewOrder = -2.0
+                children.add(countdownRow)
                 isVisible = false
                 isManaged = false
             }
 
-            // 3. Rolling Teleprompter VBox
+            // 3. Rolling Teleprompter VBox (lyric lines only — countdown sits above inside teleprompterContainer)
             lyricsVBox.apply {
                 alignment = Pos.CENTER
+                maxWidth = Region.USE_PREF_SIZE
                 maxHeight = Region.USE_PREF_SIZE
-                children.addAll(countdownRow, slot1.container, slot2.container)
+                viewOrder = 0.0
+                children.addAll(slot1.container, slot2.container)
+            }
+
+            teleprompterContainer.apply {
+                alignment = Pos.BOTTOM_CENTER
+                maxHeight = Region.USE_PREF_SIZE
+                children.addAll(countdownBar, lyricsVBox)
                 isVisible = false
             }
-            StackPane.setAlignment(lyricsVBox, Pos.BOTTOM_CENTER)
-            StackPane.setMargin(lyricsVBox, Insets(0.0, 44.0, 170.0, 44.0))
+            StackPane.setAlignment(teleprompterContainer, Pos.BOTTOM_CENTER)
+            StackPane.setMargin(teleprompterContainer, Insets(0.0, 28.0, 120.0, 28.0))
 
             root.children.addAll(
                 duetBox,
                 dareBadgeBox,
                 introBannerBox,
                 upNextBannerBox,
-                lyricsVBox,
+                teleprompterContainer,
                 reactionPane,
                 comboBadgeBox,
                 greetingBannerBox
             )
         }
 
-        private fun StackPane.prefSize(w: Double, h: Double) {
+        private fun Region.prefSize(w: Double, h: Double) {
             prefWidth = w; prefHeight = h
         }
 
-        private fun StackPane.minSize(w: Double, h: Double) {
+        private fun Region.minSize(w: Double, h: Double) {
             minWidth = w; minHeight = h
         }
 
-        private fun StackPane.maxSize(w: Double, h: Double) {
+        private fun Region.maxSize(w: Double, h: Double) {
             maxWidth = w; maxHeight = h
         }
 
+        private val awtMeasureG2: Graphics2D by lazy {
+            BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB).createGraphics().apply {
+                setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON)
+                setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            }
+        }
+
+        private val bakerMeasureG2: Graphics2D by lazy {
+            BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB).createGraphics().apply {
+                setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON)
+                setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            }
+        }
+
+        private fun parseAwtColor(hex: String, fallback: Color = Color.WHITE): Color {
+            return try {
+                val clean = hex.removePrefix("#").trim()
+                Color(clean.toLong(16).toInt(), clean.length == 8)
+            } catch (_: Exception) {
+                fallback
+            }
+        }
+
+        private fun bakeLyricPairOffFx(
+            displayText: String,
+            settings: DesktopStageSettings,
+            fontPx: Double,
+            preset: LyricStylePreset,
+            glowIntensity: Double,
+            activeHex: String,
+            dpiScale: Double
+        ): BakedLyricPair {
+            val awtFont = DesktopLyricFontManager.resolveAwtFont(settings, Font.BOLD, fontPx.toFloat().coerceAtLeast(10f))
+            val fm = bakerMeasureG2.getFontMetrics(awtFont)
+            val frc = bakerMeasureG2.fontRenderContext
+            val tl = TextLayout(displayText, awtFont, frc)
+            val chars = displayText.toCharArray()
+            val cumulativeWidths = DoubleArray(chars.size + 1)
+            for (idx in 1..chars.size) {
+                cumulativeWidths[idx] = fm.charsWidth(chars, 0, idx).toDouble()
+            }
+
+            val outerStrokeW = ((fontPx * 0.085).coerceIn(2.5, 8.5) * glowIntensity).toFloat().coerceAtLeast(0f)
+            val innerStrokeW = if (glowIntensity > 0.15) (fontPx * 0.022 * glowIntensity).toFloat().coerceIn(0.6f, 1.8f) else 0f
+            val padX = kotlin.math.ceil(outerStrokeW.toDouble() + 10.0).toInt().coerceAtLeast(10)
+            val padTop = kotlin.math.ceil(outerStrokeW.toDouble() + 8.0).toInt().coerceAtLeast(8)
+            val padBottom = kotlin.math.ceil(outerStrokeW.toDouble() + 14.0).toInt().coerceAtLeast(14)
+
+            val textSpanW = maxOf(cumulativeWidths.lastOrNull() ?: 0.0, tl.advance.toDouble()).coerceAtLeast(1.0)
+            val logicalW = kotlin.math.ceil(textSpanW + (padX * 2.0)).toDouble().coerceAtLeast(16.0)
+            val logicalH = kotlin.math.ceil(fm.ascent.toDouble() + fm.descent.toDouble() + padTop + padBottom).toDouble().coerceAtLeast(24.0)
+
+            val pxW = kotlin.math.ceil(logicalW * dpiScale).toInt().coerceAtLeast(16)
+            val pxH = kotlin.math.ceil(logicalH * dpiScale).toInt().coerceAtLeast(24)
+
+            val shape = tl.getOutline(AffineTransform.getTranslateInstance(padX.toDouble(), (padTop + fm.ascent).toDouble()))
+            val outlineColor = parseAwtColor(preset.outlineHex, Color.BLACK)
+            val unsungColor = parseAwtColor(preset.unsungHex, Color.WHITE)
+            val activeColor = parseAwtColor(activeHex, Color.YELLOW)
+
+            fun renderBuffered(drawShadow: Boolean, fillColor: Color): WritableImage {
+                val img = BufferedImage(pxW, pxH, BufferedImage.TYPE_INT_ARGB_PRE)
+                val g2 = img.createGraphics()
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                    g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+                    if (dpiScale > 1.01) {
+                        g2.scale(dpiScale, dpiScale)
+                    }
+
+                    if (drawShadow && glowIntensity > 0.1) {
+                        val shadowAlpha = (0.65 * glowIntensity.coerceIn(0.35, 1.0)).coerceIn(0.0, 0.90)
+                        val oldTx = g2.transform
+                        g2.translate(0.0, 2.2)
+                        g2.color = Color(0, 0, 0, (shadowAlpha * 255.0).toInt().coerceIn(0, 255))
+                        if (outerStrokeW > 0.2f) {
+                            g2.stroke = BasicStroke((outerStrokeW * 2.35f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                            g2.draw(shape)
+                        }
+                        g2.fill(shape)
+                        g2.transform = oldTx
+                    }
+
+                    if (outerStrokeW > 0.2f) {
+                        g2.color = outlineColor
+                        g2.stroke = BasicStroke(outerStrokeW * 2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                        g2.draw(shape)
+                    }
+                    if (innerStrokeW > 0.2f) {
+                        g2.color = Color.WHITE
+                        g2.stroke = BasicStroke(innerStrokeW * 2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                        g2.draw(shape)
+                    }
+                    g2.color = fillColor
+                    g2.fill(shape)
+                } finally {
+                    g2.dispose()
+                }
+                val fxImg = WritableImage(pxW, pxH)
+                val data = (img.raster.dataBuffer as DataBufferInt).data
+                fxImg.pixelWriter.setPixels(0, 0, pxW, pxH, PixelFormat.getIntArgbPreInstance(), data, 0, pxW)
+                return fxImg
+            }
+
+            val unsungFx = renderBuffered(drawShadow = true, fillColor = unsungColor)
+            val activeFx = renderBuffered(drawShadow = false, fillColor = activeColor)
+            return BakedLyricPair(
+                unsungImage = unsungFx,
+                activeImage = activeFx,
+                logicalWidth = logicalW,
+                logicalHeight = logicalH,
+                padX = padX.toDouble(),
+                textSpanW = textSpanW,
+                cumulativeWidths = cumulativeWidths,
+                dpiScale = dpiScale
+            )
+        }
+
+        private fun requestBakeAsync(
+            cacheKey: String,
+            displayText: String,
+            settings: DesktopStageSettings,
+            fontPx: Double,
+            preset: LyricStylePreset,
+            glowIntensity: Double,
+            activeHex: String,
+            dpiScale: Double
+        ) {
+            synchronized(bakedCacheLock) {
+                if (bakedLineCache.containsKey(cacheKey) || !inFlightBakeKeys.add(cacheKey)) {
+                    return
+                }
+            }
+            if (lyricBakerExecutor.isShutdown) return
+            lyricBakerExecutor.execute {
+                try {
+                    if (isWindowDisposed.get()) return@execute
+                    val baked = bakeLyricPairOffFx(
+                        displayText = displayText,
+                        settings = settings,
+                        fontPx = fontPx,
+                        preset = preset,
+                        glowIntensity = glowIntensity,
+                        activeHex = activeHex,
+                        dpiScale = dpiScale
+                    )
+                    synchronized(bakedCacheLock) {
+                        bakedLineCache[cacheKey] = baked
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    synchronized(bakedCacheLock) {
+                        inFlightBakeKeys.remove(cacheKey)
+                    }
+                }
+            }
+        }
+
+        private fun buildBakeKey(
+            displayText: String,
+            fontPx: Double,
+            settings: DesktopStageSettings,
+            preset: LyricStylePreset,
+            glowIntensity: Double,
+            activeHex: String,
+            dpiScale: Double
+        ): String {
+            return buildString(96) {
+                append(displayText).append('|')
+                append(String.format(java.util.Locale.US, "%.1f", fontPx)).append('|')
+                append(settings.lyricFontId).append('|')
+                append(settings.customLyricFontPath).append('|')
+                append(preset.name).append('|')
+                append(String.format(java.util.Locale.US, "%.2f", glowIntensity)).append('|')
+                append(activeHex).append('|')
+                append(preset.unsungHex).append('|')
+                append(String.format(java.util.Locale.US, "%.2f", dpiScale))
+            }
+        }
+
         private fun createLyricSlotNodes(): LyricSlotNodes {
-            val outer = FxText("").apply {
-                textAlignment = TextAlignment.CENTER
-                strokeLineJoin = StrokeLineJoin.ROUND
-                fill = FxColor.BLACK
+            val unsung = ImageView().apply {
+                isManaged = false
+                isSmooth = true
+                isPreserveRatio = false
+                isVisible = false
             }
-            val inner = FxText("").apply {
-                textAlignment = TextAlignment.CENTER
-                strokeLineJoin = StrokeLineJoin.ROUND
-                fill = FxColor.WHITE
-                stroke = FxColor.WHITE
+            val activeSweep = ImageView().apply {
+                isManaged = false
+                isSmooth = true
+                isPreserveRatio = false
+                isVisible = false
             }
-            val fg = FxText("").apply {
-                textAlignment = TextAlignment.CENTER
-                fill = FxColor.WHITE
+            val container = Pane(unsung, activeSweep).apply {
+                prefSize(1.0, 32.0)
+                minSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE)
+                maxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE)
             }
-            val container = StackPane(outer, inner, fg).apply {
-                alignment = Pos.CENTER
-            }
-            return LyricSlotNodes(container, outer, inner, fg)
+            return LyricSlotNodes(container, unsung, activeSweep)
         }
 
         private fun buildReactionNode(reaction: DesktopLiveReaction): VBox {
@@ -3392,7 +4644,9 @@ class DesktopStageWindow(
                 minSize(48.0, 48.0)
                 maxSize(48.0, 48.0)
                 style = "-fx-background-color: rgba(14, 20, 36, 0.90); -fx-background-radius: 999; -fx-border-color: $accentHex; -fx-border-radius: 999; -fx-border-width: 2.0;"
-                effect = DropShadow(BlurType.GAUSSIAN, FxColor.web(accentHex, 0.65), 12.0, 0.2, 0.0, 0.0)
+                effect = DropShadow(BlurType.ONE_PASS_BOX, FxColor.web(accentHex, 0.65), 10.0, 0.2, 0.0, 0.0)
+                isCache = true
+                cacheHint = CacheHint.SPEED
                 children.add(vectorIcon)
             }
             val box = VBox(3.0).apply {
@@ -3405,6 +4659,8 @@ class DesktopStageWindow(
                     FxLabel(sender.take(16)).apply {
                         padding = Insets(2.0, 7.0, 2.0, 7.0)
                         style = "-fx-background-color: rgba(14, 20, 36, 0.90); -fx-text-fill: #00F5A0; -fx-font-size: 11px; -fx-font-weight: bold; -fx-background-radius: 10; -fx-border-color: #00BFFF; -fx-border-radius: 10; -fx-border-width: 1;"
+                        isCache = true
+                        cacheHint = CacheHint.SPEED
                     }
                 )
             }
@@ -3430,10 +4686,6 @@ class DesktopStageWindow(
                     introTagLabel.text = if (cleanSinger != null) "GIVE IT UP FOR THE SINGER!" else "NOW PERFORMING"
                     introSongLabel.text = if (song.artist.isNotBlank()) "${song.title}  -  ${song.artist}" else song.title
                     introBannerBox.opacity = 1.0
-                    FadeTransition(Duration.millis(280.0), introBannerBox).apply {
-                        fromValue = 0.0
-                        toValue = 1.0
-                    }.play()
                 }
                 introBannerBox.isVisible = true
                 introBannerBox.isManaged = true
@@ -3455,12 +4707,7 @@ class DesktopStageWindow(
             if (showUpNext && nextQueued != null) {
                 val singerPrefix = nextQueued.singerName.trim().takeIf { it.isNotBlank() }?.let { "$it  -  " } ?: ""
                 upNextDetailLabel.text = "$singerPrefix'${nextQueued.title}'"
-                if (!wasUpNextVisible) {
-                    FadeTransition(Duration.millis(260.0), upNextBannerBox).apply {
-                        fromValue = 0.0
-                        toValue = 1.0
-                    }.play()
-                }
+                upNextBannerBox.opacity = 1.0
                 upNextBannerBox.isVisible = true
                 upNextBannerBox.isManaged = true
             } else {
@@ -3606,45 +4853,66 @@ class DesktopStageWindow(
             dareBadgeBox.isVisible = showDare
             dareBadgeBox.isManaged = showDare
             if (showDare && activeDare != null) {
-                dareBadgeLabel.text = "[TARGET ${activeDare.targetScore}+ PTS] ${activeDare.title.take(26)} | Fail: ${activeDare.penaltyDesc.take(28)}"
+                val dareTxt = "[TARGET ${activeDare.targetScore}+ PTS] ${activeDare.title.take(26)} | Fail: ${activeDare.penaltyDesc.take(28)}"
+                if (dareBadgeLabel.text != dareTxt) dareBadgeLabel.text = dareTxt
             }
 
             // C. Update Duet Battle Score Bar Overlay + Live Crowd Votes + Pitch Orb
             val showDuet = (settings.isDuetBattleEnabled || duet.isTrackBattleOverride) && duet.isEnabled && !state.isScoreVisible
-            duetBox.isVisible = showDuet
-            duetBox.isManaged = showDuet
+            if (duetBox.isVisible != showDuet) duetBox.isVisible = showDuet
+            if (duetBox.isManaged != showDuet) duetBox.isManaged = showDuet
             if (showDuet) {
                 val p1Active = duet.activeTurn == DuetSingerTurn.PLAYER_1 || duet.activeTurn == DuetSingerTurn.BOTH
                 val p2Active = duet.activeTurn == DuetSingerTurn.PLAYER_2 || duet.activeTurn == DuetSingerTurn.BOTH
                 val p1ScoreText = if (duet.player1Score > 0) " | ${duet.player1Score}" else ""
                 val p2ScoreText = if (duet.player2Score > 0) "${duet.player2Score} | " else ""
 
-                p1Label.text = if (p1Active) "${duet.player1Name} (SINGING)$p1ScoreText" else "${duet.player1Name}$p1ScoreText"
-                p1Label.style = if (p1Active) {
+                val newP1Text = if (p1Active) "${duet.player1Name} (SINGING)$p1ScoreText" else "${duet.player1Name}$p1ScoreText"
+                if (p1Label.text != newP1Text) p1Label.text = newP1Text
+                val newP1LabelStyle = if (p1Active) {
                     "-fx-text-fill: #00F5FF; -fx-font-size: 12px; -fx-font-weight: bold;"
                 } else {
                     "-fx-text-fill: #CFD8DC; -fx-font-size: 11px; -fx-font-weight: bold;"
                 }
-                p1Pill.style = if (p1Active) {
+                if (newP1LabelStyle != lastP1LabelStyle) {
+                    lastP1LabelStyle = newP1LabelStyle
+                    p1Label.style = newP1LabelStyle
+                }
+                val newP1PillStyle = if (p1Active) {
                     "-fx-background-color: rgba(0, 245, 255, 0.18); -fx-background-radius: 6; -fx-border-color: #00F5FF; -fx-border-radius: 6; -fx-border-width: 1;"
                 } else {
                     "-fx-background-color: transparent;"
                 }
+                if (newP1PillStyle != lastP1PillStyle) {
+                    lastP1PillStyle = newP1PillStyle
+                    p1Pill.style = newP1PillStyle
+                }
 
-                p2Label.text = if (p2Active) "$p2ScoreText${duet.player2Name} (SINGING)" else "$p2ScoreText${duet.player2Name}"
-                p2Label.style = if (p2Active) {
+                val newP2Text = if (p2Active) "$p2ScoreText${duet.player2Name} (SINGING)" else "$p2ScoreText${duet.player2Name}"
+                if (p2Label.text != newP2Text) p2Label.text = newP2Text
+                val newP2LabelStyle = if (p2Active) {
                     "-fx-text-fill: #FF1744; -fx-font-size: 12px; -fx-font-weight: bold;"
                 } else {
                     "-fx-text-fill: #CFD8DC; -fx-font-size: 11px; -fx-font-weight: bold;"
                 }
-                p2Pill.style = if (p2Active) {
+                if (newP2LabelStyle != lastP2LabelStyle) {
+                    lastP2LabelStyle = newP2LabelStyle
+                    p2Label.style = newP2LabelStyle
+                }
+                val newP2PillStyle = if (p2Active) {
                     "-fx-background-color: rgba(255, 23, 68, 0.18); -fx-background-radius: 6; -fx-border-color: #FF1744; -fx-border-radius: 6; -fx-border-width: 1;"
                 } else {
                     "-fx-background-color: transparent;"
                 }
+                if (newP2PillStyle != lastP2PillStyle) {
+                    lastP2PillStyle = newP2PillStyle
+                    p2Pill.style = newP2PillStyle
+                }
 
-                p1VotesLabel.text = "P1 VOTES: ${midiPlayer.battleVoteManager.votes1}"
-                p2VotesLabel.text = "P2 VOTES: ${midiPlayer.battleVoteManager.votes2}"
+                val p1VotesTxt = "P1 VOTES: ${midiPlayer.battleVoteManager.votes1}"
+                if (p1VotesLabel.text != p1VotesTxt) p1VotesLabel.text = p1VotesTxt
+                val p2VotesTxt = "P2 VOTES: ${midiPlayer.battleVoteManager.votes2}"
+                if (p2VotesLabel.text != p2VotesTxt) p2VotesLabel.text = p2VotesTxt
 
                 val pitchState = midiPlayer.pitchScorer.scoreState.value
                 if (pitchState.isSinging) {
@@ -3655,35 +4923,56 @@ class DesktopStageWindow(
                         else -> FxColor.web("#00F5FF")
                     }
                     battlePitchOrb.radius = if (pitchState.rating == "PERFECT") 8.0 else 6.5
-                    battleOrbNoteLabel.text = if (pitchState.singerNoteName != "--") "VOICE ${pitchState.singerNoteName}" else "SINGING"
-                    battleOrbNoteLabel.style = "-fx-text-fill: #00F5A0; -fx-font-size: 10px; -fx-font-weight: bold;"
+                    val orbNoteTxt = if (pitchState.singerNoteName != "--") "VOICE ${pitchState.singerNoteName}" else "SINGING"
+                    if (battleOrbNoteLabel.text != orbNoteTxt) battleOrbNoteLabel.text = orbNoteTxt
+                    val orbStyle = "-fx-text-fill: #00F5A0; -fx-font-size: 10px; -fx-font-weight: bold;"
+                    if (orbStyle != lastBattleOrbStyle) {
+                        lastBattleOrbStyle = orbStyle
+                        battleOrbNoteLabel.style = orbStyle
+                    }
                 } else {
                     battlePitchOrb.fill = FxColor.web("#37474F")
                     battlePitchOrb.radius = 6.0
-                    battleOrbNoteLabel.text = "MIC READY"
-                    battleOrbNoteLabel.style = "-fx-text-fill: #90A4AE; -fx-font-size: 10px; -fx-font-weight: bold;"
+                    if (battleOrbNoteLabel.text != "MIC READY") battleOrbNoteLabel.text = "MIC READY"
+                    val orbStyle = "-fx-text-fill: #90A4AE; -fx-font-size: 10px; -fx-font-weight: bold;"
+                    if (orbStyle != lastBattleOrbStyle) {
+                        lastBattleOrbStyle = orbStyle
+                        battleOrbNoteLabel.style = orbStyle
+                    }
                 }
 
                 val targetP1 = (duet.player1Score.coerceIn(0, 100) / 100.0).coerceIn(0.02, 1.0)
                 val targetP2 = (duet.player2Score.coerceIn(0, 100) / 100.0).coerceIn(0.02, 1.0)
-                p1ProgressProp.set(p1ProgressProp.get() + (targetP1 - p1ProgressProp.get()) * 0.28)
-                p2ProgressProp.set(p2ProgressProp.get() + (targetP2 - p2ProgressProp.get()) * 0.28)
+                val nextP1 = p1ProgressProp.get() + (targetP1 - p1ProgressProp.get()) * 0.28
+                val nextP2 = p2ProgressProp.get() + (targetP2 - p2ProgressProp.get()) * 0.28
+                if (kotlin.math.abs(nextP1 - p1ProgressProp.get()) > 0.002) p1ProgressProp.set(nextP1)
+                if (kotlin.math.abs(nextP2 - p2ProgressProp.get()) > 0.002) p2ProgressProp.set(nextP2)
             }
 
             // D. Update Teleprompter Lyrics & Pre-Lyric 3-2-1 Countdown
             val showLyrics = state.isPlaying && !state.isScoreVisible
-            lyricsVBox.isVisible = showLyrics
+            teleprompterContainer.isVisible = showLyrics
             if (!showLyrics) {
                 lastCountdownStep = 0
-                countdownRow.isVisible = false
-                countdownRow.isManaged = false
+                countdownBar.isVisible = false
+                countdownBar.isManaged = false
                 return
             }
 
-            // Position lyrics in the lower-middle third, comfortably above bottom edge/controls
-            // and responsive to window resizing and F11 fullscreen
-            val bottomMargin = (h * 0.24).coerceIn(130.0, 260.0)
-            StackPane.setMargin(lyricsVBox, Insets(0.0, 44.0, bottomMargin, 44.0))
+            // Position lyrics in the lower-middle stage with wide horizontal freedom to fill the TV screen boldly
+            if (w != lastTeleprompterMarginW || h != lastTeleprompterMarginH || settings.lyricVerticalPos != lastTeleprompterVerticalPos) {
+                lastTeleprompterMarginW = w
+                lastTeleprompterMarginH = h
+                lastTeleprompterVerticalPos = settings.lyricVerticalPos
+                val posFrac = settings.lyricVerticalPos.coerceIn(0.0f, 1.0f).toDouble()
+                val bottomMarginFrac = 0.05 + (posFrac * 0.34)
+                val bottomMargin = (h * bottomMarginFrac).coerceIn(32.0, (h * 0.48).coerceAtLeast(120.0))
+                val lyricsAreaW = (w.toDouble() - 56.0).coerceAtLeast(300.0)
+                teleprompterContainer.prefWidth = lyricsAreaW
+                teleprompterContainer.maxWidth = lyricsAreaW
+                StackPane.setMargin(teleprompterContainer, Insets(0.0, 28.0, bottomMargin, 28.0))
+            }
+            val lyricsAreaW = (w.toDouble() - 56.0).coerceAtLeast(300.0)
 
             val lines = state.lyricsData.lines
             val (resolvedActiveLine, resolvedNextLine) = if (lines.isNotEmpty()) {
@@ -3739,63 +5028,115 @@ class DesktopStageWindow(
                 }
             }
 
-            // Countdown UI + Pulse Animation
-            if (isCountingDown) {
-                countdownRow.isVisible = true
-                countdownRow.isManaged = true
-                val step = resolvedCountdown
-                countdownNumText.text = step.toString()
-                if (step != lastCountdownStep) {
-                    lastCountdownStep = step
-                    ScaleTransition(Duration.millis(220.0), countdownCircle).apply {
-                        fromX = 0.72
-                        fromY = 0.72
-                        toX = 1.12
-                        toY = 1.12
-                        isAutoReverse = true
-                        cycleCount = 2
-                    }.play()
-                }
-            } else {
-                lastCountdownStep = 0
-                countdownRow.isVisible = false
-                countdownRow.isManaged = false
-            }
-
-            // Font sizing with bounds protection matching :app (sentence-case formatted + selected LyricFont)
+            // Auto-fit font sizing to boldly fill screen width/height while sizing active line prominently above upcoming line
             val rawSlot1Text = slot1Line?.text?.takeIf { it.isNotBlank() } ?: if (slot2Line == null) "~ ~ ~" else " "
             val rawSlot2Text = slot2Line?.text?.takeIf { it.isNotBlank() } ?: " "
             val slot1Text = if (rawSlot1Text == "~ ~ ~" || rawSlot1Text == " ") rawSlot1Text else LyricSentenceCaseFormatter.formatText(rawSlot1Text)
             val slot2Text = if (rawSlot2Text == "~ ~ ~" || rawSlot2Text == " ") rawSlot2Text else LyricSentenceCaseFormatter.formatText(rawSlot2Text)
 
-            val basePx = (h * 0.056).coerceIn(22.0, 46.0)
-            var fontPx = (basePx * settings.lyricFontScale.toDouble().coerceIn(0.75, 1.75)).coerceIn(18.0, 74.0)
-            val maxLineWidth = (w - 108.0).coerceAtLeast(300.0)
-            val maxLyricsH = (h * 0.30).coerceAtLeast(110.0)
-            val probeText = FxText()
-            while (fontPx > 18.0) {
-                val fxFont = DesktopLyricFontManager.resolveFxFont(settings, fontPx, FxFontWeight.BOLD)
-                probeText.font = fxFont
-                probeText.text = slot1Text
-                val w1 = probeText.layoutBounds.width
-                probeText.text = slot2Text
-                val w2 = probeText.layoutBounds.width
-                val estTotalH = (fontPx * 2.7) + 20.0
-                if (w1 <= maxLineWidth && w2 <= maxLineWidth && estTotalH <= maxLyricsH) {
-                    break
+            val slot1Scale = if (slot1Active) 1.0 else if (isCountingDown) 0.94 else 0.84
+            val slot2Scale = if (slot2Active) 1.0 else if (isCountingDown) 0.82 else 0.84
+
+            val scrimAlpha = (settings.effectiveLyricScrimLevel.toDouble() * 0.90).coerceIn(0.0, 0.90)
+            val hasScrim = scrimAlpha > 0.01
+
+            if (w != cachedLayoutW ||
+                h != cachedLayoutH ||
+                settings.lyricFontScale != cachedFontScale ||
+                settings.lyricFontId != cachedFontId ||
+                settings.customLyricFontPath != cachedCustomFontPath ||
+                hasScrim != cachedHasScrim ||
+                isCountingDown != cachedIsCountingDown ||
+                slot1Scale != cachedSlot1Scale ||
+                slot2Scale != cachedSlot2Scale ||
+                slot1Text != cachedSlot1Text ||
+                slot2Text != cachedSlot2Text
+            ) {
+                cachedLayoutW = w
+                cachedLayoutH = h
+                cachedFontScale = settings.lyricFontScale
+                cachedFontId = settings.lyricFontId
+                cachedCustomFontPath = settings.customLyricFontPath
+                cachedHasScrim = hasScrim
+                cachedIsCountingDown = isCountingDown
+                cachedSlot1Scale = slot1Scale
+                cachedSlot2Scale = slot2Scale
+                cachedSlot1Text = slot1Text
+                cachedSlot2Text = slot2Text
+
+                val computedPx = computeAutoFitLyricFontSize(
+                    stageWidth = w.toDouble(),
+                    stageHeight = h.toDouble(),
+                    fontScale = settings.lyricFontScale,
+                    isCountingDown = isCountingDown,
+                    hasScrim = hasScrim
+                ) { candidatePx ->
+                    val awtFont1 = DesktopLyricFontManager.resolveAwtFont(settings, Font.BOLD, (candidatePx * slot1Scale).toFloat().coerceAtLeast(10f))
+                    val w1 = awtMeasureG2.getFontMetrics(awtFont1).stringWidth(slot1Text).toDouble() * 1.03
+                    val awtFont2 = DesktopLyricFontManager.resolveAwtFont(settings, Font.BOLD, (candidatePx * slot2Scale).toFloat().coerceAtLeast(10f))
+                    val w2 = awtMeasureG2.getFontMetrics(awtFont2).stringWidth(slot2Text).toDouble() * 1.03
+                    maxOf(w1, w2)
                 }
-                fontPx -= 2.0
+
+                cachedFontPx = computedPx
+                cachedSlot1FontPx = (computedPx * slot1Scale).coerceAtLeast(20.0)
+                cachedSlot2FontPx = (computedPx * slot2Scale).coerceAtLeast(20.0)
+                cachedLyricsVBoxSpacing = (computedPx * 0.22).coerceIn(10.0, 24.0)
+
+                if (isCountingDown) {
+                    val awtFont1 = DesktopLyricFontManager.resolveAwtFont(settings, Font.BOLD, cachedSlot1FontPx.toFloat().coerceAtLeast(10f))
+                    val slot1MeasuredW = awtMeasureG2.getFontMetrics(awtFont1).stringWidth(slot1Text).toDouble()
+                    cachedCountdownLeftOffset = ((lyricsAreaW - slot1MeasuredW) / 2.0)
+                        .coerceIn(0.0, (lyricsAreaW - 220.0).coerceAtLeast(0.0))
+                }
             }
 
-            lyricsVBox.spacing = (fontPx * 0.34).coerceIn(10.0, 26.0)
-            if (settings.isLyricScrimEnabled) {
-                lyricsVBox.padding = Insets(10.0, 24.0, 10.0, 24.0)
-                lyricsVBox.style = "-fx-background-color: rgba(8, 11, 18, 0.62); -fx-background-radius: 16;"
+            val slot1FontPx = cachedSlot1FontPx
+            val slot2FontPx = cachedSlot2FontPx
+
+            // Countdown UI — positioned upper-left directly above the start of the first lyric line
+            if (isCountingDown) {
+                if (countdownBar.padding.left != cachedCountdownLeftOffset) {
+                    countdownBar.padding = Insets(0.0, 0.0, 2.0, cachedCountdownLeftOffset)
+                }
+                countdownBar.isVisible = true
+                countdownBar.isManaged = true
+                val step = resolvedCountdown
+                if (step != lastCountdownStep) {
+                    countdownNumText.text = step.toString()
+                    lastCountdownStep = step
+                }
             } else {
-                lyricsVBox.padding = Insets.EMPTY
-                lyricsVBox.style = "-fx-background-color: transparent;"
+                lastCountdownStep = 0
+                countdownBar.isVisible = false
+                countdownBar.isManaged = false
             }
-            val fxFont = DesktopLyricFontManager.resolveFxFont(settings, fontPx, FxFontWeight.BOLD)
+
+            if (lyricsVBox.spacing != cachedLyricsVBoxSpacing) {
+                lyricsVBox.spacing = cachedLyricsVBoxSpacing
+            }
+            if (hasScrim) {
+                if (lastLyricsVBoxHasScrim != true) {
+                    lastLyricsVBoxHasScrim = true
+                    lyricsVBox.padding = Insets(12.0, 28.0, 12.0, 28.0)
+                }
+                val alphaStr = String.format(java.util.Locale.US, "%.2f", scrimAlpha)
+                val newStyle = "-fx-background-color: rgba(8, 11, 18, $alphaStr); -fx-background-radius: 18;"
+                if (newStyle != lastLyricsVBoxStyle) {
+                    lastLyricsVBoxStyle = newStyle
+                    lyricsVBox.style = newStyle
+                }
+            } else {
+                if (lastLyricsVBoxHasScrim != false) {
+                    lastLyricsVBoxHasScrim = false
+                    lyricsVBox.padding = Insets.EMPTY
+                }
+                val newStyle = "-fx-background-color: transparent;"
+                if (newStyle != lastLyricsVBoxStyle) {
+                    lastLyricsVBoxStyle = newStyle
+                    lyricsVBox.style = newStyle
+                }
+            }
 
             renderLyricSlot(
                 slot = slot1,
@@ -3804,8 +5145,8 @@ class DesktopStageWindow(
                 isActive = slot1Active,
                 lineIndex = slot1Index,
                 allLines = lines,
-                fxFont = fxFont,
-                fontPx = fontPx,
+                fontPx = slot1FontPx,
+                baseFontPx = cachedFontPx,
                 posMs = livePosMs,
                 settings = settings
             )
@@ -3816,11 +5157,45 @@ class DesktopStageWindow(
                 isActive = slot2Active,
                 lineIndex = slot2Index,
                 allLines = lines,
-                fxFont = fxFont,
-                fontPx = fontPx,
+                fontPx = slot2FontPx,
+                baseFontPx = cachedFontPx,
                 posMs = livePosMs,
                 settings = settings
             )
+        }
+
+        private fun prebakeUpcomingLines(
+            allLines: List<DesktopLyricLine>,
+            fromIndex: Int,
+            baseFontPx: Double,
+            settings: DesktopStageSettings,
+            preset: LyricStylePreset,
+            glowIntensity: Double,
+            dpiScale: Double,
+            posMs: Long
+        ) {
+            if (allLines.isEmpty()) return
+            val maxLookahead = minOf(allLines.lastIndex, fromIndex + 3)
+            for (idx in (fromIndex + 1)..maxLookahead) {
+                if (idx !in allLines.indices) continue
+                val raw = allLines[idx].text.takeIf { it.isNotBlank() } ?: continue
+                val formatted = LyricSentenceCaseFormatter.formatText(raw)
+                val activeHex = if (settings.isDuetBattleEnabled) {
+                    when (DuetTurnResolver.resolveTurn(allLines, idx, posMs)) {
+                        DuetSingerTurn.PLAYER_1 -> "#00F5FF"
+                        DuetSingerTurn.PLAYER_2 -> "#FF1744"
+                        DuetSingerTurn.BOTH -> "#FFD700"
+                    }
+                } else {
+                    settings.resolvedHighlightColorHex
+                }
+                val activePx = baseFontPx.coerceAtLeast(20.0)
+                val kActive = buildBakeKey(formatted, activePx, settings, preset, glowIntensity, activeHex, dpiScale)
+                requestBakeAsync(kActive, formatted, settings, activePx, preset, glowIntensity, activeHex, dpiScale)
+                val nextPx = (baseFontPx * 0.84).coerceAtLeast(20.0)
+                val kNext = buildBakeKey(formatted, nextPx, settings, preset, glowIntensity, activeHex, dpiScale)
+                requestBakeAsync(kNext, formatted, settings, nextPx, preset, glowIntensity, activeHex, dpiScale)
+            }
         }
 
         private fun renderLyricSlot(
@@ -3830,113 +5205,135 @@ class DesktopStageWindow(
             isActive: Boolean,
             lineIndex: Int,
             allLines: List<DesktopLyricLine>,
-            fxFont: FxFont,
             fontPx: Double,
+            baseFontPx: Double,
             posMs: Long,
             settings: DesktopStageSettings
         ) {
             val lineKey = "${line?.timestampMs ?: -1L}|$displayText"
             if (slot.lastLineKey != lineKey) {
                 slot.lastLineKey = lineKey
-                if (displayText.isNotBlank()) {
-                    FadeTransition(Duration.millis(150.0), slot.container).apply {
-                        fromValue = 0.35
-                        toValue = 1.0
-                    }.play()
+                slot.container.opacity = 1.0
+            }
+
+            if (displayText.isBlank()) {
+                val emptyH = (fontPx * 1.4).coerceAtLeast(24.0)
+                val emptyKey = "EMPTY|${emptyH.toInt()}"
+                if (slot.lastContainerKey != emptyKey) {
+                    slot.lastContainerKey = emptyKey
+                    slot.container.prefSize(1.0, emptyH)
                 }
+                if (slot.unsungView.isVisible) slot.unsungView.isVisible = false
+                if (slot.activeSweepView.isVisible) slot.activeSweepView.isVisible = false
+                slot.lastStaticRenderKey = ""
+                slot.lastFillState = 0
+                return
             }
 
             val preset = settings.resolvedStylePreset
             val glowIntensity = settings.lyricOutlineGlowIntensity.toDouble().coerceIn(0.0, 2.0)
-            val outerStrokeW = ((fontPx * 0.16).coerceIn(3.5, 11.0) * glowIntensity).coerceAtLeast(0.0)
-            val innerStrokeW = (outerStrokeW * 0.45).coerceAtLeast(0.0)
-
-            val outlineColor = FxColor.web(preset.outlineHex)
-            val deepShadow = DropShadow(
-                BlurType.GAUSSIAN,
-                FxColor.rgb(0, 0, 0, (0.95 * glowIntensity.coerceIn(0.4, 1.0))),
-                8.0 * glowIntensity.coerceIn(0.4, 1.8),
-                0.15,
-                3.0,
-                4.0
-            )
-
-            slot.outerStrokeText.apply {
-                text = displayText
-                font = fxFont
-                fill = outlineColor
-                stroke = outlineColor
-                strokeWidth = outerStrokeW
-                isVisible = displayText.isNotBlank() && outerStrokeW > 0.2
-                effect = deepShadow
-            }
-
-            slot.innerContourText.apply {
-                text = displayText
-                font = fxFont
-                fill = FxColor.WHITE
-                stroke = FxColor.WHITE
-                strokeWidth = innerStrokeW
-                isVisible = displayText.isNotBlank() && innerStrokeW > 0.2
-            }
-
-            val (activeColor, singingColor) = if (settings.isDuetBattleEnabled) {
+            val activeHex = if (settings.isDuetBattleEnabled) {
                 val turn = if (allLines.isNotEmpty() && lineIndex in allLines.indices) {
                     DuetTurnResolver.resolveTurn(allLines, lineIndex, posMs)
                 } else {
                     DuetSingerTurn.PLAYER_1
                 }
                 when (turn) {
-                    DuetSingerTurn.PLAYER_1 -> FxColor.web("#00F5FF") to FxColor.web("#80FFFF")
-                    DuetSingerTurn.PLAYER_2 -> FxColor.web("#FF1744") to FxColor.web("#FF8A80")
-                    DuetSingerTurn.BOTH -> FxColor.web("#FFD700") to FxColor.web("#FFF59D")
+                    DuetSingerTurn.PLAYER_1 -> "#00F5FF"
+                    DuetSingerTurn.PLAYER_2 -> "#FF1744"
+                    DuetSingerTurn.BOTH -> "#FFD700"
                 }
             } else {
-                FxColor.web(preset.activeHex) to FxColor.web(preset.singingHex)
+                settings.resolvedHighlightColorHex
             }
-            val unsungColor = FxColor.web(preset.unsungHex)
 
-            slot.foregroundText.apply {
-                text = displayText
-                font = fxFont
-                if (!isActive || line == null || displayText.isBlank()) {
-                    fill = unsungColor
-                    effect = if (glowIntensity > 0.1) deepShadow else null
-                } else {
-                    val charProg = computeCharProgress(line, displayText, posMs)
-                    val charCount = displayText.length.coerceAtLeast(1)
-                    val frac = (charProg / charCount.toFloat()).toDouble().coerceIn(0.0, 1.0)
-                    val glowSpan = (1.0 / charCount).coerceIn(0.015, 0.08)
+            val dpiScale = (fxStage?.renderScaleX ?: 1.0).coerceIn(1.0, 2.0)
+            val bakeKey = buildBakeKey(displayText, fontPx, settings, preset, glowIntensity, activeHex, dpiScale)
+            val baked = synchronized(bakedCacheLock) { bakedLineCache[bakeKey] }
+            if (baked == null) {
+                requestBakeAsync(bakeKey, displayText, settings, fontPx, preset, glowIntensity, activeHex, dpiScale)
+                if (slot.unsungView.isVisible) slot.unsungView.isVisible = false
+                if (slot.activeSweepView.isVisible) slot.activeSweepView.isVisible = false
+                slot.lastStaticRenderKey = ""
+                slot.lastFillState = -1
+                if (isActive) {
+                    prebakeUpcomingLines(allLines, lineIndex, baseFontPx, settings, preset, glowIntensity, dpiScale, posMs)
+                }
+                return
+            }
 
-                    fill = when {
-                        frac <= 0.001 -> unsungColor
-                        frac >= 0.999 -> activeColor
-                        else -> {
-                            val s1 = (frac - 0.004).coerceIn(0.0, 1.0)
-                            val s2 = frac.coerceIn(s1, 1.0)
-                            val s3 = (frac + glowSpan).coerceIn(s2, 1.0)
-                            val s4 = (s3 + 0.005).coerceIn(s3, 1.0)
-                            LinearGradient(
-                                0.0, 0.0, 1.0, 0.0, true, CycleMethod.NO_CYCLE,
-                                Stop(0.0, activeColor),
-                                Stop(s1, activeColor),
-                                Stop(s2, singingColor),
-                                Stop(s3, singingColor),
-                                Stop(s4, unsungColor),
-                                Stop(1.0, unsungColor)
-                            )
+            if (slot.lastStaticRenderKey != bakeKey) {
+                slot.lastStaticRenderKey = bakeKey
+                slot.lastFillState = -1
+                slot.lastAppliedClipW = -1.0
+
+                val containerKey = "${baked.logicalWidth.toInt()}x${baked.logicalHeight.toInt()}"
+                if (slot.lastContainerKey != containerKey) {
+                    slot.lastContainerKey = containerKey
+                    slot.container.prefSize(baked.logicalWidth, baked.logicalHeight)
+                }
+                slot.unsungView.apply {
+                    image = baked.unsungImage
+                    viewport = null
+                    fitWidth = baked.logicalWidth
+                    fitHeight = baked.logicalHeight
+                    isVisible = true
+                }
+                slot.activeSweepView.apply {
+                    image = baked.activeImage
+                    fitHeight = baked.logicalHeight
+                }
+                if (isActive) {
+                    prebakeUpcomingLines(allLines, lineIndex, baseFontPx, settings, preset, glowIntensity, dpiScale, posMs)
+                }
+            }
+
+            if (!isActive || line == null) {
+                if (slot.lastFillState != 0) {
+                    slot.lastFillState = 0
+                    slot.lastAppliedClipW = 0.0
+                    slot.activeSweepView.isVisible = false
+                }
+                return
+            }
+
+            val effectivePosMs = posMs + VOCAL_ATTACK_LEAD_MS + settings.lyricSyncOffsetMs
+            val charProg = computeCharProgress(line, displayText, effectivePosMs)
+            val frac = computePixelSweepFraction(charProg, baked.cumulativeWidths)
+            val imgPxW = baked.activeImage.width
+            val imgPxH = baked.activeImage.height
+
+            when {
+                frac <= 0.001 -> {
+                    if (slot.lastFillState != 0) {
+                        slot.lastFillState = 0
+                        slot.lastAppliedClipW = 0.0
+                        slot.activeSweepView.isVisible = false
+                    }
+                }
+                frac >= 0.999 -> {
+                    if (slot.lastFillState != 2) {
+                        slot.lastFillState = 2
+                        slot.lastAppliedClipW = baked.logicalWidth
+                        slot.activeSweepView.viewport = Rectangle2D(0.0, 0.0, imgPxW, imgPxH)
+                        slot.activeSweepView.fitWidth = baked.logicalWidth
+                        slot.activeSweepView.fitHeight = baked.logicalHeight
+                        slot.activeSweepView.isVisible = true
+                    }
+                }
+                else -> {
+                    val targetLogicalW = (baked.padX + (frac * baked.textSpanW)).coerceIn(0.0, baked.logicalWidth)
+                    if (slot.lastFillState != 1 || kotlin.math.abs(targetLogicalW - slot.lastAppliedClipW) >= 1.0) {
+                        slot.lastFillState = 1
+                        slot.lastAppliedClipW = targetLogicalW
+                        val srcW = (targetLogicalW * baked.dpiScale).coerceIn(1.0, imgPxW)
+                        slot.activeSweepView.viewport = Rectangle2D(0.0, 0.0, srcW, imgPxH)
+                        slot.activeSweepView.fitWidth = targetLogicalW
+                        slot.activeSweepView.fitHeight = baked.logicalHeight
+                        if (!slot.activeSweepView.isVisible) {
+                            slot.activeSweepView.isVisible = true
                         }
                     }
-                    effect = if (glowIntensity > 0.1) {
-                        DropShadow(
-                            BlurType.GAUSSIAN,
-                            FxColor.web(preset.glowHex, (0.55 * glowIntensity).coerceIn(0.0, 0.95)),
-                            10.0 * glowIntensity,
-                            0.15,
-                            2.0,
-                            3.0
-                        )
-                    } else null
                 }
             }
         }
@@ -3944,6 +5341,9 @@ class DesktopStageWindow(
 
     inner class StageCanvas : JPanel() {
         private var bgHue = 0.6f
+        private var smoothedRibbonCenterNote = -1f
+        private var smoothedSingerOrbNote = -1f
+        private var lastObservedRibbonSongNum = -1
 
         init {
             background = Color(0x05, 0x08, 0x11)
@@ -3988,23 +5388,22 @@ class DesktopStageWindow(
                 drawArcadeHudBanner(g2, w, h, hud)
             }
 
-            // 4. PRE-LYRIC COUNTDOWN (Fallback Swing rendering when JavaFX is unavailable)
-            if (jfxPanel == null && stageSettings.isCountdownEnabled && state.isPlaying && !state.isScoreVisible && state.countdownRemaining in 1..3) {
-                drawCountdown(g2, w, h, state.countdownRemaining)
-            }
-
-            // 5. REAL-TIME VOCAL PITCH & ACCURACY GUIDE (If enabled in settings)
+            // 4. REAL-TIME VOCAL PITCH & ACCURACY GUIDE (If enabled in settings)
             if (!state.isScoreVisible && state.isPlaying && stageSettings.isPitchGuideEnabled) {
                 drawLivePitchGuide(g2, w, h)
             }
 
-            // 6. 2-LINE SWEEPING LYRICS (Fallback Swing rendering when JavaFX is unavailable)
-            if (jfxPanel == null && state.isPlaying && !state.isScoreVisible) {
+            // 5. 2-LINE SWEEPING LYRICS (Fallback Swing rendering when JavaFX is unavailable)
+            if (!fxToolkitReady && state.isPlaying && !state.isScoreVisible) {
                 drawLyrics(g2, w, h, state)
+                // 6. PRE-LYRIC COUNTDOWN drawn after & above the first lyric line so it is never obscured
+                if (stageSettings.isCountdownEnabled && state.countdownRemaining in 1..3) {
+                    drawCountdown(g2, w, h, state.countdownRemaining)
+                }
             }
 
             // 6b. SWING FALLBACK STAGE BANNERS, REACTIONS, DARE BADGE, BATTLE BAR & GREETING MARQUEE
-            if (jfxPanel == null) {
+            if (!fxToolkitReady) {
                 drawBattleAndDareSwing(g2, w, state)
                 drawStageIntroAndUpNextSwing(g2, w, h, state)
                 drawLiveReactionsSwing(g2, w, h)
@@ -4370,8 +5769,8 @@ class DesktopStageWindow(
         }
 
         private fun drawQrRemoteDialog(g2: Graphics2D, w: Int, h: Int) {
-            val cardW = 340f
-            val cardH = 430f
+            val cardW = 360f
+            val cardH = 478f
             val cardX = (w - cardW) / 2f
             val cardY = (h - cardH) / 2f
             qrModalBounds = Rectangle(cardX.toInt(), cardY.toInt(), cardW.toInt(), cardH.toInt())
@@ -4388,13 +5787,20 @@ class DesktopStageWindow(
             g2.draw(RoundRectangle2D.Float(cardX, cardY, cardW, cardH, 24f, 24f))
 
             // Header: [ ⛶ ] Scan with Phone
-            val iconX = cardX + 32f
+            val iconX = cardX + 28f
             val iconY = cardY + 28f
             drawQrIcon(g2, iconX, iconY, Color(0x00, 0xF5, 0xFF))
 
             g2.font = Font("Segoe UI", Font.BOLD, 18)
             g2.color = Color.WHITE
-            g2.drawString("Scan with Phone", cardX + 54f, cardY + 34f)
+            g2.drawString("Scan with Phone", cardX + 50f, cardY + 34f)
+
+            val isServerLive = server?.isRunning?.get() == true
+            val statusTxt = if (isServerLive) "ONLINE" else "OFFLINE"
+            val statusClr = if (isServerLive) Color(0x00, 0xE6, 0x76) else Color(0xFF, 0x52, 0x52)
+            g2.font = Font("Segoe UI", Font.BOLD, 10)
+            g2.color = statusClr
+            g2.drawString(statusTxt, cardX + cardW - 92f, cardY + 32f)
 
             // Close button [ ✕ ]
             val closeX = cardX + cardW - 38f
@@ -4407,38 +5813,81 @@ class DesktopStageWindow(
             // High-contrast QR Code Image
             val url = server?.serverUrl ?: "http://127.0.0.1:8080"
             val fullQrUrl = if (url.contains("?")) "$url&qr=1" else "$url/?qr=1"
-            val qrImg = getOrCreateQrCodeImage(fullQrUrl, size = 210)
+            val qrImg = getOrCreateQrCodeImage(fullQrUrl, size = 200)
 
-            val qrCardX = cardX + (cardW - 226f) / 2f
-            val qrCardY = cardY + 58f
+            val qrCardX = cardX + (cardW - 216f) / 2f
+            val qrCardY = cardY + 54f
             g2.color = Color.WHITE
-            g2.fill(RoundRectangle2D.Float(qrCardX, qrCardY, 226f, 226f, 16f, 16f))
+            g2.fill(RoundRectangle2D.Float(qrCardX, qrCardY, 216f, 216f, 16f, 16f))
             if (qrImg != null) {
-                g2.drawImage(qrImg, (qrCardX + 8).toInt(), (qrCardY + 8).toInt(), 210, 210, null)
+                g2.drawImage(qrImg, (qrCardX + 8).toInt(), (qrCardY + 8).toInt(), 200, 200, null)
             }
 
-            // IP Address Badge
-            val badgeY = qrCardY + 242f
+            // IP Address Badge & Active Adapter Subtitle
+            val badgeY = qrCardY + 234f
             g2.font = Font("Courier New", Font.BOLD, 15)
-            g2.color = Color(0x00, 0xF5, 0xA0)
+            g2.color = if (isServerLive) Color(0x00, 0xF5, 0xA0) else Color(0xFF, 0x8A, 0x80)
             val urlW = g2.fontMetrics.stringWidth(url)
             g2.drawString(url, cardX + (cardW - urlW) / 2f, badgeY)
 
+            val adapterCount = server?.getAvailableLanCandidates()?.size ?: 0
+            val adapterName = server?.getActiveAdapterLabel()?.take(36) ?: "Server Not Started"
+            val adapterLine = if (adapterCount > 1) "$adapterName ($adapterCount NICs)" else adapterName
+            g2.font = Font("Segoe UI", Font.BOLD, 11)
+            g2.color = Color(0x00, 0xE5, 0xFF)
+            val adW = g2.fontMetrics.stringWidth(adapterLine)
+            g2.drawString(adapterLine, cardX + (cardW - adW) / 2f, badgeY + 18f)
+
             // Instructions
-            g2.font = Font("Segoe UI", Font.PLAIN, 12)
+            g2.font = Font("Segoe UI", Font.PLAIN, 11)
             g2.color = Color(180, 195, 215)
-            val inst1 = "Connect phone to Wi-Fi, open camera"
-            val inst2 = "and scan to search & reserve songs!"
+            val inst1 = if (isServerLive) {
+                "Same Wi-Fi required • Allow TCP 8080 in Firewall"
+            } else {
+                "HTTP server offline — check if port 8080 is blocked"
+            }
             val w1 = g2.fontMetrics.stringWidth(inst1)
-            val w2 = g2.fontMetrics.stringWidth(inst2)
-            g2.drawString(inst1, cardX + (cardW - w1) / 2f, badgeY + 22f)
-            g2.drawString(inst2, cardX + (cardW - w2) / 2f, badgeY + 38f)
+            g2.drawString(inst1, cardX + (cardW - w1) / 2f, badgeY + 36f)
+
+            // Row of 3 Quick Action Buttons: [ Switch/Refresh IP ] [ Copy URL ] [ Open Browser ]
+            val actY = badgeY + 48f
+            val actH = 30f
+            val actW = 102f
+            val gap = 8f
+            val startX = cardX + (cardW - (actW * 3 + gap * 2)) / 2f
+
+            val switchLabel = if (adapterCount > 1) "Switch IP" else "Refresh IP"
+            qrSwitchIpBounds = Rectangle(startX.toInt(), actY.toInt(), actW.toInt(), actH.toInt())
+            draw3DButton(
+                g2, text = switchLabel, x = startX, y = actY, w = actW, h = actH,
+                topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                rimColor = Color(0xFF, 0xD7, 0x00), textColor = Color(0xFF, 0xD7, 0x00),
+                fontSize = 11, cornerRadius = 7f
+            )
+
+            val copyX = startX + actW + gap
+            qrCopyBounds = Rectangle(copyX.toInt(), actY.toInt(), actW.toInt(), actH.toInt())
+            draw3DButton(
+                g2, text = "Copy URL", x = copyX, y = actY, w = actW, h = actH,
+                topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                rimColor = Color(0x00, 0xF5, 0xA0), textColor = Color(0x00, 0xF5, 0xA0),
+                fontSize = 11, cornerRadius = 7f
+            )
+
+            val openX = copyX + actW + gap
+            qrOpenBrowserBounds = Rectangle(openX.toInt(), actY.toInt(), actW.toInt(), actH.toInt())
+            draw3DButton(
+                g2, text = "Open PC", x = openX, y = actY, w = actW, h = actH,
+                topColor = Color(0x1E, 0x88, 0xE5), bottomColor = Color(0x0D, 0x47, 0xA1),
+                rimColor = Color(0x64, 0xB5, 0xF6), textColor = Color.WHITE,
+                fontSize = 11, cornerRadius = 7f
+            )
 
             // [ Done ] Button at Bottom
-            val doneW = 120f
+            val doneW = 124f
             val doneH = 34f
             val doneX = cardX + (cardW - doneW) / 2f
-            val doneY = cardY + cardH - 50f
+            val doneY = cardY + cardH - 46f
             qrDoneBounds = Rectangle(doneX.toInt(), doneY.toInt(), doneW.toInt(), doneH.toInt())
 
             draw3DButton(
@@ -4908,110 +6357,428 @@ class DesktopStageWindow(
         }
 
         private fun drawLivePitchRibbon(g2: Graphics2D, w: Int, h: Int) {
-            val lyricsData = midiPlayer.playbackState.value.lyricsData
-            val posMs = midiPlayer.playbackState.value.currentPositionMs
-            val keyTranspose = midiPlayer.playbackState.value.currentKey
+            val state = midiPlayer.playbackState.value
+            val scoreState = midiPlayer.pitchScorer.scoreState.value
+            val lyricsData = state.lyricsData
+            val livePosMs = if (state.isPlaying) {
+                DesktopAudioEngine.getPlaybackPositionMs(state.currentPositionMs)
+            } else {
+                state.currentPositionMs
+            }
+            val keyTranspose = state.currentKey
 
-            val ribbonW = (w * 0.70f).coerceIn(400f, 900f)
-            val ribbonH = 64f
-            val ribbonX = (w - ribbonW) / 2f
-            val ribbonY = (h * 0.38f)
+            val songNum = state.currentSong?.songNumber ?: -1
+            if (songNum != lastObservedRibbonSongNum) {
+                lastObservedRibbonSongNum = songNum
+                smoothedRibbonCenterNote = -1f
+                smoothedSingerOrbNote = -1f
+            }
 
-            // Create isolated child graphics context to guarantee parent g2 state protection
+            // Avoid colliding with Intro Banner, Duet Battle HUD, Up Next Banner, or Arcade HUD Toast
+            val firstLyricMs = lyricsData.lines.firstOrNull()?.timestampMs ?: Long.MAX_VALUE
+            val introVisible = DesktopSongIntroTimingHelper.shouldShowIntro(
+                isSongActive = state.isPlaying && state.currentSong != null && !state.isScoreVisible,
+                currentPositionMs = livePosMs,
+                cutoffMs = DesktopSongIntroTimingHelper.calculateCutoffMs(firstLyricMs)
+            )
+            val duet = midiPlayer.scoreEngine.duetBattleState.value
+            val duetVisible = (stageSettings.isDuetBattleEnabled || duet.isTrackBattleOverride) &&
+                duet.isEnabled && !state.isScoreVisible
+            val nextQueued = server?.reservationQueue?.firstOrNull()
+            val upNextVisible = DesktopUpNextHelper.shouldShowUpNext(
+                isPlaying = state.isPlaying,
+                isScoreVisible = state.isScoreVisible,
+                currentPositionMs = livePosMs,
+                durationMs = state.durationMs,
+                hasNextSong = nextQueued != null,
+                isIntroVisible = introVisible
+            )
+            val hudBannerVisible = !midiPlayer.hudMessage.value.isNullOrBlank()
+            val topBannerActive = introVisible || duetVisible || upNextVisible || hudBannerVisible
+
+            val bounds = computePitchRibbonBounds(w, h, topBannerActive)
+            val ribbonX = bounds.x
+            val ribbonY = bounds.y
+            val ribbonW = bounds.width
+            val ribbonH = bounds.height
+            val headerH = 24f
+            val laneY = ribbonY + headerH
+            val laneH = ribbonH - headerH
+
+            // Calibrated linear scrolling timeline: 1000ms past + 2500ms lookahead = 3500ms total
+            val totalWindowMs = 3500f
+            val pastWindowMs = 1000f
+            val playheadX = ribbonX + (ribbonW * (pastWindowMs / totalWindowMs))
+
+            val windowStart = livePosMs - 1100L
+            val windowEnd = livePosMs + 2600L
+            val visibleNotes = if (lyricsData.hasMelody) {
+                lyricsData.melodyNotes.filter { it.endMs >= windowStart && it.startMs <= windowEnd }
+            } else {
+                emptyList()
+            }
+
+            // Center Y range smoothly around active or nearest melody note
+            val activeNote = lyricsData.getActiveMelodyNote(livePosMs)
+            val refNote = activeNote
+                ?: lyricsData.getNearestMelodyNote(livePosMs, maxGapMs = 650L)
+                ?: visibleNotes.minByOrNull { kotlin.math.abs(((it.startMs + it.endMs) / 2L) - livePosMs) }
+            val targetCenterNote = when {
+                refNote != null -> (refNote.noteNumber + keyTranspose).coerceIn(24, 108).toFloat()
+                smoothedRibbonCenterNote > 0f -> smoothedRibbonCenterNote
+                else -> 60f
+            }
+            smoothedRibbonCenterNote = if (
+                smoothedRibbonCenterNote < 0f ||
+                kotlin.math.abs(targetCenterNote - smoothedRibbonCenterNote) > 18f
+            ) {
+                targetCenterNote
+            } else {
+                smoothedRibbonCenterNote + (targetCenterNote - smoothedRibbonCenterNote) * 0.16f
+            }
+
+            val halfRange = 9.0f
+            val minNote = smoothedRibbonCenterNote - halfRange
+            val maxNote = smoothedRibbonCenterNote + halfRange
+            val noteSpan = (maxNote - minNote).coerceAtLeast(1f)
+
+            fun pitchToY(midiPitch: Float): Float {
+                val clamped = midiPitch.coerceIn(minNote, maxNote)
+                val frac = (clamped - minNote) / noteSpan
+                return (laneY + laneH - 9f) - (frac * (laneH - 18f))
+            }
+
+            val accentColor = when {
+                !scoreState.isMicEnabled -> Color(0x64, 0x74, 0x8B)
+                scoreState.isSinging && scoreState.rating == "PERFECT" -> Color(0xFF, 0xD7, 0x00)
+                scoreState.isSinging && scoreState.rating == "GOOD" -> Color(0x00, 0xF5, 0xA0)
+                scoreState.isSinging && scoreState.rating == "MISS" -> Color(0xFF, 0x70, 0x43)
+                else -> Color(0x00, 0xE5, 0xFF)
+            }
+
             val ribbonG2 = g2.create() as Graphics2D
             try {
                 ribbonG2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                ribbonG2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
 
-                // 1. Translucent Dark Acrylic Ribbon Container
-                ribbonG2.color = Color(8, 12, 22, 190)
-                ribbonG2.fill(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
-                ribbonG2.color = Color(0x00, 0xBF, 0xFF, 120)
-                ribbonG2.stroke = BasicStroke(1.2f)
-                ribbonG2.draw(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 12f, 12f))
+                // 1. Soft Outer Drop Shadow + Glassmorphic Studio Chassis
+                ribbonG2.color = Color(0, 0, 0, 125)
+                ribbonG2.fill(RoundRectangle2D.Float(ribbonX, ribbonY + 3f, ribbonW, ribbonH, 16f, 16f))
 
-                // Playhead position at 33.33% from left
-                val playheadX = ribbonX + (ribbonW * 0.3333f)
+                ribbonG2.paint = GradientPaint(
+                    ribbonX, ribbonY, Color(11, 18, 34, 224),
+                    ribbonX, ribbonY + ribbonH, Color(6, 10, 20, 238)
+                )
+                ribbonG2.fill(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 16f, 16f))
 
-                // Safe rectangular clip inside ribbon bounds
-                ribbonG2.clipRect(ribbonX.toInt() + 1, ribbonY.toInt() + 1, ribbonW.toInt() - 2, ribbonH.toInt() - 2)
+                // Top specular glass sheen
+                ribbonG2.color = Color(255, 255, 255, 22)
+                ribbonG2.fill(RoundRectangle2D.Float(ribbonX + 2f, ribbonY + 1f, ribbonW - 4f, headerH - 2f, 14f, 14f))
 
-                // 2. Draw Target Melody Note Pills (Cyan #00F5FF)
-                val windowStart = posMs - 1000L
-                val windowEnd = posMs + 2000L
-                val visibleNotes = if (lyricsData.hasMelody) lyricsData.melodyNotes.filter { it.endMs >= windowStart && it.startMs <= windowEnd } else emptyList()
+                // Header divider line
+                ribbonG2.color = Color(255, 255, 255, 28)
+                ribbonG2.stroke = BasicStroke(1f)
+                ribbonG2.draw(Line2D.Float(ribbonX + 10f, laneY, ribbonX + ribbonW - 10f, laneY))
 
-                // Center Y pitch range dynamically around active or upcoming melody note
-                val activeNote = lyricsData.getActiveMelodyNote(posMs)
-                val refNote = activeNote ?: visibleNotes.firstOrNull()
-                val centerNote = if (refNote != null) (refNote.noteNumber + keyTranspose) else 60 // Middle C
-                val minNote = centerNote - 8
-                val maxNote = centerNote + 8
-                val noteRange = (maxNote - minNote).coerceAtLeast(1)
-
-                fun pitchToY(midiPitch: Float): Float {
-                    val clamped = midiPitch.coerceIn(minNote.toFloat(), maxNote.toFloat())
-                    val frac = (clamped - minNote) / noteRange.toFloat()
-                    return (ribbonY + ribbonH - 10f) - (frac * (ribbonH - 20f))
+                // 2. Integrated Studio Telemetry Header (Left: Mic/VU, Center: Voice->Target & Tuning, Right: Rating/Score)
+                val hdrBaselineY = ribbonY + 15.5f
+                val ledColor = when {
+                    !scoreState.isMicEnabled -> Color(0x64, 0x74, 0x8B)
+                    scoreState.isSinging -> Color(0x00, 0xF5, 0xA0)
+                    else -> Color(0x00, 0xE5, 0xFF)
                 }
+                if (scoreState.isMicEnabled) {
+                    ribbonG2.color = Color(ledColor.red, ledColor.green, ledColor.blue, 70)
+                    ribbonG2.fill(Ellipse2D.Float(ribbonX + 9f, ribbonY + 6.5f, 11f, 11f))
+                }
+                ribbonG2.color = ledColor
+                ribbonG2.fill(Ellipse2D.Float(ribbonX + 11.5f, ribbonY + 9f, 6f, 6f))
 
-                if (visibleNotes.isNotEmpty()) {
-                    for (note in visibleNotes) {
-                        val transposed = (note.noteNumber + keyTranspose).coerceIn(0, 127)
-                        val nx = playheadX + (((note.startMs - posMs) / 3000.0f) * ribbonW)
-                        val nw = ((note.durationMs / 3000.0f) * ribbonW).coerceAtLeast(10f)
-                        val ny = pitchToY(transposed.toFloat()) - 6f
+                ribbonG2.font = Font("Segoe UI", Font.BOLD, 10)
+                ribbonG2.color = Color(205, 222, 245)
+                val titleStr = "PITCH GUIDE"
+                ribbonG2.drawString(titleStr, ribbonX + 24f, hdrBaselineY)
+                val titleEndX = ribbonX + 24f + ribbonG2.fontMetrics.stringWidth(titleStr)
 
-                        ribbonG2.color = Color(0x00, 0xAC, 0xC1, 180)
-                        ribbonG2.fill(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
-                        ribbonG2.color = Color(0x00, 0xF5, 0xFF)
-                        ribbonG2.stroke = BasicStroke(1.2f)
-                        ribbonG2.draw(RoundRectangle2D.Float(nx, ny, nw, 12f, 6f, 6f))
+                if (!scoreState.isMicEnabled) {
+                    ribbonG2.font = Font("Segoe UI", Font.BOLD, 9)
+                    ribbonG2.color = Color(148, 163, 184)
+                    ribbonG2.drawString("MIC OFF (Audio Mixer)", titleEndX + 10f, hdrBaselineY)
+                } else {
+                    val vuX = titleEndX + 9f
+                    val vuLevel = scoreState.micLevel.coerceIn(0f, 1f)
+                    val activeBars = (vuLevel * 4f).toInt()
+                    for (b in 0 until 4) {
+                        val barH = 4f + (b * 2f)
+                        val barY = ribbonY + 17f - barH
+                        ribbonG2.color = if (b <= activeBars && vuLevel > 0.04f) {
+                            when (b) {
+                                0 -> Color(0x00, 0xF5, 0xA0)
+                                1 -> Color(0x00, 0xE5, 0xFF)
+                                2 -> Color(0xFF, 0xD7, 0x00)
+                                else -> Color(0xFF, 0x52, 0x52)
+                            }
+                        } else {
+                            Color(42, 56, 80)
+                        }
+                        ribbonG2.fill(RoundRectangle2D.Float(vuX + (b * 5f), barY, 3.2f, barH, 1.5f, 1.5f))
                     }
                 }
 
-                // 3. Draw Playhead Vertical Guide Line (Glowing Neon Cyan)
-                ribbonG2.color = Color(0x00, 0xF5, 0xFF, 200)
-                ribbonG2.stroke = BasicStroke(2f)
-                ribbonG2.draw(java.awt.geom.Line2D.Float(playheadX, ribbonY, playheadX, ribbonY + ribbonH))
+                // Center Pitch Readout & Cents Calibration Pill
+                val dispTargetMidi = (activeNote ?: lyricsData.getNearestMelodyNote(livePosMs, 350L))
+                    ?.let { (it.noteNumber + keyTranspose).coerceIn(0, 127) }
+                    ?: scoreState.targetMidiNote.takeIf { it > 0 }
+                val dispTargetName = if (dispTargetMidi != null) YinPitchDetector.midiNoteToName(dispTargetMidi.toFloat()) else "--"
 
-                // 4. Draw Singer Pitch Trajectory Points (Neon Green / Gold / Amber)
+                ribbonG2.font = Font("Segoe UI", Font.BOLD, 10)
+                val centerX = ribbonX + ribbonW * 0.50f
+                if (scoreState.isMicEnabled && scoreState.isSinging && scoreState.singerNoteName != "--") {
+                    val signedDiff = if (dispTargetMidi != null) {
+                        DesktopPitchScorer.computeSignedOctaveDiffSemitones(scoreState.singerMidiNote, dispTargetMidi.toFloat())
+                    } else 0f
+                    val cents = kotlin.math.round(signedDiff * 100f).toInt()
+                    val tuningLabel = when {
+                        dispTargetMidi == null -> "FREE VOCAL"
+                        kotlin.math.abs(cents) <= 22 -> "IN TUNE"
+                        cents < -22 -> "FLAT ${cents}c"
+                        else -> "SHARP +${cents}c"
+                    }
+                    val tuningColor = when {
+                        dispTargetMidi == null -> Color(0x38, 0xBD, 0xF8)
+                        kotlin.math.abs(cents) <= 22 -> Color(0xFF, 0xD7, 0x00)
+                        kotlin.math.abs(cents) <= 75 -> Color(0x00, 0xF5, 0xA0)
+                        cents < 0 -> Color(0x38, 0xBD, 0xF8)
+                        else -> Color(0xFF, 0x8A, 0x65)
+                    }
+                    val telemetry = if (dispTargetMidi != null) {
+                        "VOICE ${scoreState.singerNoteName}  ->  $dispTargetName   |   $tuningLabel"
+                    } else {
+                        "VOICE ${scoreState.singerNoteName}   |   $tuningLabel"
+                    }
+                    val tw = ribbonG2.fontMetrics.stringWidth(telemetry)
+                    ribbonG2.color = tuningColor
+                    ribbonG2.drawString(telemetry, centerX - tw / 2f, hdrBaselineY)
+                } else if (dispTargetMidi != null) {
+                    val readyTxt = "TARGET NOTE: $dispTargetName"
+                    val tw = ribbonG2.fontMetrics.stringWidth(readyTxt)
+                    ribbonG2.color = Color(0x67, 0xE8, 0xF9)
+                    ribbonG2.drawString(readyTxt, centerX - tw / 2f, hdrBaselineY)
+                } else if (scoreState.isMicEnabled) {
+                    val waitTxt = if (lyricsData.hasMelody) "VOCAL GUIDE ACTIVE" else "FREE VOCAL MONITOR"
+                    val tw = ribbonG2.fontMetrics.stringWidth(waitTxt)
+                    ribbonG2.color = Color(148, 163, 184)
+                    ribbonG2.drawString(waitTxt, centerX - tw / 2f, hdrBaselineY)
+                }
+
+                // Right Cluster: Live Rating Chip + Running Score Pill
+                var rightCursorX = ribbonX + ribbonW - 10f
+                if (scoreState.runningScore > 0) {
+                    val scoreChip = "SCORE ${scoreState.runningScore}"
+                    ribbonG2.font = Font("Segoe UI", Font.BOLD, 10)
+                    val sw = ribbonG2.fontMetrics.stringWidth(scoreChip) + 14f
+                    val sx = rightCursorX - sw
+                    ribbonG2.color = Color(255, 215, 0, 32)
+                    ribbonG2.fill(RoundRectangle2D.Float(sx, ribbonY + 4f, sw, 16f, 8f, 8f))
+                    ribbonG2.color = Color(0xFF, 0xD7, 0x00, 170)
+                    ribbonG2.stroke = BasicStroke(1f)
+                    ribbonG2.draw(RoundRectangle2D.Float(sx, ribbonY + 4f, sw, 16f, 8f, 8f))
+                    ribbonG2.color = Color(0xFF, 0xD7, 0x00)
+                    ribbonG2.drawString(scoreChip, sx + 7f, hdrBaselineY)
+                    rightCursorX = sx - 6f
+                }
+
+                if (scoreState.isSinging && scoreState.rating != null) {
+                    val (rLabel, rColor) = when (scoreState.rating) {
+                        "PERFECT" -> "PERFECT" to Color(0xFF, 0xD7, 0x00)
+                        "GOOD" -> "GOOD" to Color(0x00, 0xF5, 0xA0)
+                        else -> "CLOSE" to Color(0xFF, 0x8A, 0x65)
+                    }
+                    ribbonG2.font = Font("Segoe UI", Font.BOLD, 10)
+                    val rw = ribbonG2.fontMetrics.stringWidth(rLabel) + 14f
+                    val rx = rightCursorX - rw
+                    ribbonG2.color = Color(rColor.red, rColor.green, rColor.blue, 36)
+                    ribbonG2.fill(RoundRectangle2D.Float(rx, ribbonY + 4f, rw, 16f, 8f, 8f))
+                    ribbonG2.color = Color(rColor.red, rColor.green, rColor.blue, 190)
+                    ribbonG2.stroke = BasicStroke(1f)
+                    ribbonG2.draw(RoundRectangle2D.Float(rx, ribbonY + 4f, rw, 16f, 8f, 8f))
+                    ribbonG2.color = rColor
+                    ribbonG2.drawString(rLabel, rx + 7f, hdrBaselineY)
+                }
+
+                // 3. Pitch Lane Clipping & Musical Staff Guide Lines
+                val laneClip = RoundRectangle2D.Float(ribbonX + 1.5f, laneY + 1f, ribbonW - 3f, laneH - 2f, 14f, 14f)
+                ribbonG2.clip(laneClip)
+
+                val staffDash = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, floatArrayOf(4f, 6f), 0f)
+                for (step in 0..4) {
+                    val staffY = laneY + 10f + (step / 4f) * (laneH - 20f)
+                    val isCenterRail = (step == 2)
+                    ribbonG2.color = if (isCenterRail) Color(0, 229, 255, 42) else Color(255, 255, 255, 18)
+                    ribbonG2.stroke = if (isCenterRail) BasicStroke(1f) else staffDash
+                    ribbonG2.draw(Line2D.Float(ribbonX + 8f, staffY, ribbonX + ribbonW - 8f, staffY))
+                }
+
+                // 4. Target Melody Note Capsules (Scrolling smoothly into Playhead)
+                for (note in visibleNotes) {
+                    val transposed = (note.noteNumber + keyTranspose).coerceIn(0, 127)
+                    val nx = playheadX + (((note.startMs - livePosMs) / totalWindowMs) * ribbonW)
+                    val nw = ((note.durationMs / totalWindowMs) * ribbonW).coerceAtLeast(14f)
+                    val capH = 13f
+                    val ny = pitchToY(transposed.toFloat()) - (capH / 2f)
+
+                    val isCurrentTarget = (livePosMs in (note.startMs - 60L)..(note.endMs + 60L))
+                    val isHitMatch = isCurrentTarget && scoreState.isSinging &&
+                        (scoreState.rating == "PERFECT" || scoreState.rating == "GOOD")
+
+                    if (isCurrentTarget) {
+                        val auraColor = when {
+                            isHitMatch && scoreState.rating == "PERFECT" -> Color(255, 215, 0, 75)
+                            isHitMatch -> Color(0, 245, 160, 70)
+                            else -> Color(0, 245, 255, 55)
+                        }
+                        ribbonG2.color = auraColor
+                        ribbonG2.fill(RoundRectangle2D.Float(nx - 3f, ny - 3f, nw + 6f, capH + 6f, 10f, 10f))
+                    }
+
+                    val (topFill, botFill, rimColor) = when {
+                        isHitMatch && scoreState.rating == "PERFECT" ->
+                            Triple(Color(0xFF, 0xEA, 0x70, 240), Color(0xFF, 0x9E, 0x00, 235), Color(0xFF, 0xF5, 0x9D))
+                        isHitMatch ->
+                            Triple(Color(0x69, 0xF0, 0xAE, 235), Color(0x00, 0xC8, 0x53, 230), Color(0xB9, 0xF6, 0xCA))
+                        isCurrentTarget ->
+                            Triple(Color(0x40, 0xF8, 0xFF, 225), Color(0x00, 0x97, 0xA7, 225), Color(0x80, 0xFF, 0xFF))
+                        else ->
+                            Triple(Color(0x00, 0xB8, 0xD4, 145), Color(0x00, 0x60, 0x7A, 165), Color(0x00, 0xE5, 0xFF, 190))
+                    }
+
+                    ribbonG2.paint = GradientPaint(nx, ny, topFill, nx, ny + capH, botFill)
+                    ribbonG2.fill(RoundRectangle2D.Float(nx, ny, nw, capH, 7f, 7f))
+
+                    // Subtle top highlight inside note capsule
+                    if (nw > 16f) {
+                        ribbonG2.color = Color(255, 255, 255, if (isCurrentTarget) 115 else 55)
+                        ribbonG2.stroke = BasicStroke(1f)
+                        ribbonG2.draw(Line2D.Float(nx + 4f, ny + 2f, nx + nw - 4f, ny + 2f))
+                    }
+
+                    ribbonG2.color = rimColor
+                    ribbonG2.stroke = BasicStroke(if (isCurrentTarget) 1.5f else 1.0f)
+                    ribbonG2.draw(RoundRectangle2D.Float(nx, ny, nw, capH, 7f, 7f))
+                }
+
+                // 5. Laser Playhead Vertical Cursor
+                ribbonG2.color = Color(accentColor.red, accentColor.green, accentColor.blue, 45)
+                ribbonG2.fill(RoundRectangle2D.Float(playheadX - 3.5f, laneY + 2f, 7f, laneH - 4f, 4f, 4f))
+                ribbonG2.color = Color(accentColor.red, accentColor.green, accentColor.blue, 220)
+                ribbonG2.stroke = BasicStroke(2.0f)
+                ribbonG2.draw(Line2D.Float(playheadX, laneY + 2f, playheadX, laneY + laneH - 2f))
+
+                // 6. Calibrated Octave-Aligned Singer Pitch Trail
                 val pitchHistory = midiPlayer.pitchScorer.getPitchHistorySnapshot()
                 if (pitchHistory.isNotEmpty()) {
                     var prevX = -1f
                     var prevY = -1f
+                    var prevTs = -1L
 
                     for (pt in pitchHistory) {
-                        val ageMs = posMs - pt.timestampMs
-                        if (ageMs in 0L..1000L) {
-                            val px = playheadX - ((ageMs / 3000.0f) * ribbonW)
-                            val py = pitchToY(pt.midiNote)
+                        val ageMs = livePosMs - pt.timestampMs
+                        if (ageMs in 0L..1050L) {
+                            val alignedNote = DesktopPitchScorer.alignPitchOctaveToReference(
+                                pt.midiNote,
+                                smoothedRibbonCenterNote
+                            )
+                            val px = playheadX - ((ageMs / totalWindowMs) * ribbonW)
+                            val py = pitchToY(alignedNote)
+                            val alphaFade = (1f - (ageMs / 1100f)).coerceIn(0.22f, 1.0f)
 
-                            val ptColor = when (pt.rating) {
+                            val baseSegColor = when (pt.rating) {
                                 "PERFECT" -> Color(0xFF, 0xD7, 0x00)
                                 "GOOD" -> Color(0x00, 0xF5, 0xA0)
-                                else -> Color(0xFF, 0x98, 0x00)
+                                "MISS" -> Color(0xFF, 0x70, 0x43)
+                                else -> Color(0x38, 0xBD, 0xF8)
                             }
 
-                            if (ageMs < 50L && (pt.rating == "PERFECT" || pt.rating == "GOOD")) {
-                                spawnPitchSparkles(playheadX, py, pt.rating == "PERFECT")
-                            }
+                            if (prevX > 0f && prevY > 0f &&
+                                kotlin.math.abs(px - prevX) < 75f &&
+                                kotlin.math.abs(pt.timestampMs - prevTs) <= 220L
+                            ) {
+                                ribbonG2.color = Color(
+                                    baseSegColor.red, baseSegColor.green, baseSegColor.blue,
+                                    (alphaFade * 68f).toInt().coerceIn(0, 255)
+                                )
+                                ribbonG2.stroke = BasicStroke(6.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                                ribbonG2.draw(Line2D.Float(prevX, prevY, px, py))
 
-                            ribbonG2.color = ptColor
-                            ribbonG2.fill(Ellipse2D.Float(px - 3f, py - 3f, 6f, 6f))
-
-                            if (prevX > 0f && prevY > 0f && kotlin.math.abs(px - prevX) < 60f) {
-                                ribbonG2.stroke = BasicStroke(2.5f)
-                                ribbonG2.draw(java.awt.geom.Line2D.Float(prevX, prevY, px, py))
+                                ribbonG2.color = Color(
+                                    baseSegColor.red, baseSegColor.green, baseSegColor.blue,
+                                    (alphaFade * 235f).toInt().coerceIn(0, 255)
+                                )
+                                ribbonG2.stroke = BasicStroke(2.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                                ribbonG2.draw(Line2D.Float(prevX, prevY, px, py))
                             }
 
                             prevX = px
                             prevY = py
+                            prevTs = pt.timestampMs
                         }
                     }
                 }
 
-                // 5. Draw 60 FPS Pitch Note Particle Sparkles
+                // 7. Real-Time Singer Orb & Pitch Deviation Vector at Playhead
+                if (scoreState.isMicEnabled && scoreState.isSinging && scoreState.singerMidiNote > 0f) {
+                    val rawAligned = DesktopPitchScorer.alignPitchOctaveToReference(
+                        scoreState.singerMidiNote,
+                        smoothedRibbonCenterNote
+                    )
+                    smoothedSingerOrbNote = if (
+                        smoothedSingerOrbNote < 0f ||
+                        kotlin.math.abs(rawAligned - smoothedSingerOrbNote) > 6f
+                    ) {
+                        rawAligned
+                    } else {
+                        smoothedSingerOrbNote + (rawAligned - smoothedSingerOrbNote) * 0.38f
+                    }
+
+                    val orbY = pitchToY(smoothedSingerOrbNote)
+                    val orbColor = when (scoreState.rating) {
+                        "PERFECT" -> Color(0xFF, 0xD7, 0x00)
+                        "GOOD" -> Color(0x00, 0xF5, 0xA0)
+                        "MISS" -> Color(0xFF, 0x70, 0x43)
+                        else -> Color(0x38, 0xBD, 0xF8)
+                    }
+
+                    // Show vertical tuning vector if off-pitch from active melody note
+                    if (activeNote != null && scoreState.pitchDiffSemitones > 0.55f) {
+                        val targetY = pitchToY((activeNote.noteNumber + keyTranspose).coerceIn(0, 127).toFloat())
+                        ribbonG2.color = Color(orbColor.red, orbColor.green, orbColor.blue, 140)
+                        ribbonG2.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f, floatArrayOf(3f, 3f), 0f)
+                        ribbonG2.draw(Line2D.Float(playheadX, targetY, playheadX, orbY))
+                    }
+
+                    if (scoreState.rating == "PERFECT" || scoreState.rating == "GOOD") {
+                        spawnPitchSparkles(playheadX, orbY, scoreState.rating == "PERFECT")
+                    }
+
+                    // 3-layer luminous orb
+                    ribbonG2.color = Color(orbColor.red, orbColor.green, orbColor.blue, 65)
+                    ribbonG2.fill(Ellipse2D.Float(playheadX - 10f, orbY - 10f, 20f, 20f))
+                    ribbonG2.color = orbColor
+                    ribbonG2.fill(Ellipse2D.Float(playheadX - 5.2f, orbY - 5.2f, 10.4f, 10.4f))
+                    ribbonG2.color = Color.WHITE
+                    ribbonG2.fill(Ellipse2D.Float(playheadX - 2.0f, orbY - 2.0f, 4.0f, 4.0f))
+                } else {
+                    smoothedSingerOrbNote = -1f
+                }
+
+                // 8. 60 FPS Hit Particle Sparkles inside Pitch Lane
                 updateAndDrawPitchParticles(ribbonG2)
+
+                // Re-stroke crisp outer glass border cleanly over lane clip
+                ribbonG2.clip = null
+                ribbonG2.color = Color(accentColor.red, accentColor.green, accentColor.blue, 185)
+                ribbonG2.stroke = BasicStroke(1.4f)
+                ribbonG2.draw(RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 16f, 16f))
             } finally {
                 ribbonG2.dispose() // 100% clean restoration of parent g2 context
             }
@@ -5019,34 +6786,6 @@ class DesktopStageWindow(
 
         private fun drawLivePitchGuide(g2: Graphics2D, w: Int, h: Int) {
             drawLivePitchRibbon(g2, w, h)
-
-            val scoreState = midiPlayer.pitchScorer.scoreState.value
-            if (!scoreState.isSinging || scoreState.rating == null) return
-
-            val rating = scoreState.rating
-            val badgeText = when (rating) {
-                "PERFECT" -> "PERFECT"
-                "GOOD" -> "GOOD"
-                else -> "TRY AGAIN"
-            }
-            val badgeColor = when (rating) {
-                "PERFECT" -> Color(0xFF, 0xD7, 0x00)
-                "GOOD" -> Color(0x00, 0xF5, 0xA0)
-                else -> Color(0xFF, 0x98, 0x00)
-            }
-
-            val badgeY = (h * 0.48f).toInt()
-            g2.font = Font("Segoe UI", Font.BOLD, 22)
-            val badgeW = g2.fontMetrics.stringWidth(badgeText)
-            drawOutlinedText(g2, badgeText, (w - badgeW) / 2, badgeY, badgeColor, Color.BLACK)
-
-            if (scoreState.targetNoteName != "--") {
-                val guideY = badgeY + 24
-                g2.font = Font("Segoe UI", Font.BOLD, 14)
-                val guideText = "Voice: ${scoreState.singerNoteName}  |  Target: ${scoreState.targetNoteName}"
-                val guideW = g2.fontMetrics.stringWidth(guideText)
-                drawOutlinedText(g2, guideText, (w - guideW) / 2, guideY, Color.WHITE, Color.BLACK)
-            }
         }
 
         private val countdownImages: Map<Int, Image> by lazy {
@@ -5072,46 +6811,53 @@ class DesktopStageWindow(
             map
         }
 
+        private var lastFallbackTopLyricX: Int = -1
+        private var lastFallbackTopLyricTopY: Int = -1
+
         private fun drawCountdown(g2: Graphics2D, w: Int, h: Int, count: Int) {
+            val anchorY = if (lastFallbackTopLyricTopY > 70) lastFallbackTopLyricTopY - 16 else (h * 0.42f).toInt()
+            val anchorX = if (lastFallbackTopLyricX >= 24) lastFallbackTopLyricX.coerceAtMost(w - 220) else (w * 0.25f).toInt()
+
             val img = countdownImages[count]
             if (img != null) {
                 val origH = img.getHeight(null).coerceAtLeast(1)
                 val origW = img.getWidth(null).coerceAtLeast(1)
-                val targetH = (h * 0.22f).toInt().coerceAtLeast(64)
+                val targetH = (h * 0.12f).toInt().coerceIn(48, 84)
                 val targetW = (origW * (targetH.toFloat() / origH)).toInt()
-                val x = (w - targetW) / 2
-                val y = (h * 0.24f).toInt()
+                val x = anchorX.coerceIn(16, (w - targetW - 16).coerceAtLeast(16))
+                val y = (anchorY - targetH).coerceAtLeast(64)
                 g2.drawImage(img, x, y, targetW, targetH, null)
                 return
             }
 
-            val ballSize = 56
-            val gap = 18
-            val totalW = (4 * ballSize) + (3 * gap)
-            val startX = (w - totalW) / 2
-            val y = (h * 0.28f).toInt()
+            val ballSize = 52
+            val x = anchorX
+            val y = (anchorY - ballSize).coerceAtLeast(64)
 
-            for (i in 4 downTo 1) {
-                val idx = 4 - i
-                val x = startX + (idx * (ballSize + gap))
-                val isActive = (i == count)
+            g2.color = Color(0, 245, 255, 70)
+            g2.fillOval(x - 5, y - 5, ballSize + 10, ballSize + 10)
+            g2.color = Color(15, 23, 42, 240)
+            g2.fillOval(x, y, ballSize, ballSize)
+            g2.color = Color(0x00, 0xF5, 0xFF)
+            g2.stroke = BasicStroke(2.6f)
+            g2.drawOval(x, y, ballSize, ballSize)
 
-                if (isActive) {
-                    g2.color = Color(0xFF, 0xD7, 0x00, 100)
-                    g2.fillOval(x - 6, y - 6, ballSize + 12, ballSize + 12)
-                    g2.color = Color(0xFF, 0xD7, 0x00)
-                } else if (i < count) {
-                    g2.color = Color(0x00, 0xF5, 0xA0, 80)
-                } else {
-                    g2.color = Color(0x23, 0x30, 0x4A)
-                }
+            g2.font = Font("Segoe UI", Font.BOLD, 26)
+            val numStr = count.toString()
+            val sw = g2.fontMetrics.stringWidth(numStr)
+            drawOutlinedText(g2, numStr, x + (ballSize - sw) / 2, y + 36, Color(0xFF, 0xD7, 0x00), Color.BLACK)
 
-                g2.fillOval(x, y, ballSize, ballSize)
-                g2.color = Color.WHITE
-                g2.font = Font("Segoe UI", Font.BOLD, 26)
-                val sw = g2.fontMetrics.stringWidth(i.toString())
-                g2.drawString(i.toString(), x + (ballSize - sw) / 2, y + 38)
-            }
+            val pillX = x + ballSize + 10
+            val pillY = y + 11
+            val pillW = 104
+            val pillH = 30
+            g2.color = Color(13, 25, 42, 230)
+            g2.fillRoundRect(pillX, pillY, pillW, pillH, 28, 28)
+            g2.color = Color(0x00, 0xF5, 0xFF)
+            g2.stroke = BasicStroke(1.4f)
+            g2.drawRoundRect(pillX, pillY, pillW, pillH, 28, 28)
+            g2.font = Font("Segoe UI", Font.BOLD, 13)
+            g2.drawString("GET READY", pillX + 16, pillY + 20)
         }
 
         private fun drawLyrics(g2: Graphics2D, w: Int, h: Int, state: DesktopMidiPlayer.State) {
@@ -5129,14 +6875,17 @@ class DesktopStageWindow(
             val activeLine = resolvedActive
             val nextLine = resolvedNext
 
-            // Determine active line's chronological index in song lyrics list
+            val isCountingDown = stageSettings.isCountdownEnabled &&
+                (if (lyricsData.hasLyrics) {
+                    DesktopMidiPlayer.computePreLyricCountdown(livePosMs, lyricsData, stageSettings.isCountdownEnabled).first
+                } else {
+                    state.countdownRemaining
+                }) in 1..3
             val activeIdx = if (activeLine != null && lyricsData.lines.isNotEmpty()) {
                 lyricsData.lines.indexOf(activeLine).coerceAtLeast(0)
             } else 0
-
             val isEvenActive = (activeIdx % 2 == 0)
 
-            // Determine Top Line (Line 1) and Bottom Line (Line 2) text
             val activeText = activeLine?.text ?: "~ ~ ~"
             val nextText = nextLine?.text ?: ""
 
@@ -5146,55 +6895,104 @@ class DesktopStageWindow(
             val topText = if (topTextRaw.isBlank() || topTextRaw == "~ ~ ~") "~ ~ ~" else LyricSentenceCaseFormatter.formatText(topTextRaw)
             val botText = if (botTextRaw.isBlank() || botTextRaw == "~ ~ ~") "~ ~ ~" else LyricSentenceCaseFormatter.formatText(botTextRaw)
 
-            val baseSize = (h * 0.055f).coerceIn(20f, 44f)
-            val desiredSize = (baseSize * stageSettings.lyricFontScale).coerceIn(18f, 62f)
+            val topScale = if (isEvenActive) 1.0 else if (isCountingDown) 0.94 else 0.84
+            val botScale = if (!isEvenActive) 1.0 else if (isCountingDown) 0.82 else 0.84
 
-            // Dynamic Font Bounds Protection to prevent overlapping or clipping
-            val maxSpaceH = (h * 0.28f).toInt()
-            val maxLineWidth = (w - 90f).coerceAtLeast(300f)
-            var font = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, desiredSize)
-            g2.font = font
-            var fm = g2.fontMetrics
-
-            while ((fm.stringWidth(topText) > maxLineWidth || fm.stringWidth(botText) > maxLineWidth || fm.height * 2 + 28 > maxSpaceH) && font.size > 16) {
-                font = font.deriveFont(Font.BOLD, (font.size - 2).toFloat())
-                g2.font = font
-                fm = g2.fontMetrics
+            val scrimAlpha = (stageSettings.effectiveLyricScrimLevel * 0.90f).coerceIn(0.0f, 0.90f)
+            val resolvedPx = computeAutoFitLyricFontSize(
+                stageWidth = w.toDouble(),
+                stageHeight = h.toDouble(),
+                fontScale = stageSettings.lyricFontScale,
+                isCountingDown = isCountingDown,
+                hasScrim = scrimAlpha > 0.01f
+            ) { candidatePx ->
+                val f1 = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, (candidatePx * topScale).toFloat())
+                val f2 = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, (candidatePx * botScale).toFloat())
+                maxOf(g2.getFontMetrics(f1).stringWidth(topText), g2.getFontMetrics(f2).stringWidth(botText)).toDouble()
             }
 
-            val topW = fm.stringWidth(topText)
-            val botW = fm.stringWidth(botText)
+            val topFont = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, (resolvedPx * topScale).toFloat())
+            val botFont = DesktopLyricFontManager.resolveAwtFont(stageSettings, Font.BOLD, (resolvedPx * botScale).toFloat())
+            val topFm = g2.getFontMetrics(topFont)
+            val botFm = g2.getFontMetrics(botFont)
 
+            val topW = topFm.stringWidth(topText)
+            val botW = botFm.stringWidth(botText)
+
+            val lineSpacing = (topFm.height * 1.18f).toInt().coerceAtLeast(38)
             val topX = (w - topW) / 2
-            val topY = (h * 0.56f).toInt()
-
-            val lineSpacing = (fm.height * 1.32f).toInt().coerceAtLeast(38)
+            val topYFrac = 0.68f - (stageSettings.lyricVerticalPos.coerceIn(0.0f, 1.0f) * 0.40f)
+            val topY = (h * topYFrac).toInt().coerceIn(topFm.ascent + 24, (h - lineSpacing - 32).coerceAtLeast(topFm.ascent + 24))
             val botX = (w - botW) / 2
             val botY = topY + lineSpacing
 
-            val sweep = (activeLine?.getSweepProgress(livePosMs) ?: state.sweepProgress).coerceIn(0f, 1f)
+            lastFallbackTopLyricX = topX
+            lastFallbackTopLyricTopY = topY - topFm.ascent
 
-            if (isEvenActive) {
-                // Top Line is Active & Sweeping, Bottom Line is Subdued Next
-                drawOutlinedText(g2, topText, topX, topY, Color(0x00, 0xBF, 0xFF), Color.BLACK)
-                if (sweep > 0f) {
-                    val clipW = (topW * sweep).toInt()
-                    val oldClip = g2.clip
-                    g2.clipRect(topX, topY - fm.ascent, clipW, fm.height + 8)
-                    drawOutlinedText(g2, topText, topX, topY, stageSettings.highlightColor, stageSettings.outlineColor)
-                    g2.clip = oldClip
+            if (scrimAlpha > 0.01f) {
+                val boxW = (maxOf(topW, botW) + 56).coerceIn(220, w - 48).toFloat()
+                val boxX = (w - boxW) / 2f
+                val boxY = (topY - topFm.ascent - 14).toFloat()
+                val boxH = (lineSpacing + botFm.height + 24).toFloat()
+                g2.color = Color(8, 11, 18, (scrimAlpha * 255f).toInt().coerceIn(0, 230))
+                g2.fill(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 18f, 18f))
+            }
+
+            val preset = stageSettings.resolvedStylePreset
+            val presetActive = try { Color.decode(stageSettings.resolvedHighlightColorHex) } catch (_: Exception) { stageSettings.highlightColor }
+            val presetUnsung = try { Color.decode(preset.unsungHex) } catch (_: Exception) { Color.WHITE }
+            val presetOutline = try { Color.decode(preset.outlineHex) } catch (_: Exception) { Color.BLACK }
+
+            fun drawSinglePassSweptLine(
+                text: String,
+                lineFont: Font,
+                fm: FontMetrics,
+                x: Int,
+                y: Int,
+                width: Int,
+                active: Boolean
+            ) {
+                g2.font = lineFont
+                val outlineStroke = (lineFont.size / 22.0).toInt().coerceIn(2, 4)
+                drawTextOutlineOnly(g2, text, x, y, presetOutline, outlineStroke)
+                val baseFill = if (active) presetUnsung else Color(0xCF, 0xD8, 0xDC)
+                g2.color = baseFill
+                g2.drawString(text, x, y)
+                if (active && activeLine != null && width > 0 && text.isNotEmpty()) {
+                    val charProg = computeCharProgress(
+                        activeLine,
+                        text,
+                        livePosMs + VOCAL_ATTACK_LEAD_MS + stageSettings.lyricSyncOffsetMs
+                    )
+                    val whole = charProg.toInt().coerceIn(0, text.length)
+                    val sub = (charProg - whole).coerceIn(0f, 1f)
+                    val prefixW = if (whole > 0) fm.stringWidth(text.substring(0, whole)) else 0
+                    val extraW = if (whole < text.length) {
+                        val nextW = fm.stringWidth(text.substring(0, whole + 1)) - prefixW
+                        (nextW * sub).toInt()
+                    } else 0
+                    val clipW = (prefixW + extraW).coerceIn(0, width)
+                    if (clipW > 0) {
+                        val oldClip = g2.clip
+                        g2.clipRect(x - 2, y - fm.ascent - 4, clipW + 2, fm.height + 10)
+                        g2.color = presetActive
+                        g2.drawString(text, x, y)
+                        g2.clip = oldClip
+                    }
                 }
-                drawOutlinedText(g2, botText, botX, botY, Color(0xCF, 0xD8, 0xDC), Color.BLACK)
-            } else {
-                // Bottom Line is Active & Sweeping, Top Line is Subdued Next
-                drawOutlinedText(g2, topText, topX, topY, Color(0xCF, 0xD8, 0xDC), Color.BLACK)
-                drawOutlinedText(g2, botText, botX, botY, Color(0x00, 0xBF, 0xFF), Color.BLACK)
-                if (sweep > 0f) {
-                    val clipW = (botW * sweep).toInt()
-                    val oldClip = g2.clip
-                    g2.clipRect(botX, botY - fm.ascent, clipW, fm.height + 8)
-                    drawOutlinedText(g2, botText, botX, botY, stageSettings.highlightColor, stageSettings.outlineColor)
-                    g2.clip = oldClip
+            }
+
+            drawSinglePassSweptLine(topText, topFont, topFm, topX, topY, topW, isEvenActive)
+            drawSinglePassSweptLine(botText, botFont, botFm, botX, botY, botW, !isEvenActive)
+        }
+
+        private fun drawTextOutlineOnly(g2: Graphics2D, text: String, x: Int, y: Int, outline: Color, stroke: Int) {
+            g2.color = outline
+            for (dx in -stroke..stroke) {
+                for (dy in -stroke..stroke) {
+                    if (dx != 0 || dy != 0) {
+                        g2.drawString(text, x + dx, y + dy)
+                    }
                 }
             }
         }
@@ -5552,34 +7350,36 @@ class DesktopStageWindow(
             )
 
             if (showIntro && song != null) {
-                val boxW = (w * 0.56f).coerceIn(380f, 680f)
-                val boxH = 92f
+                val boxW = (w * 0.36f).coerceIn(290f, 440f)
+                val boxH = 66f
                 val boxX = (w - boxW) / 2f
-                val boxY = 76f
+                val boxY = 68f
                 g2.color = Color(12, 18, 34, 240)
-                g2.fill(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 20f, 20f))
+                g2.fill(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 14f, 14f))
                 g2.color = Color(0xFF, 0xD7, 0x00)
-                g2.stroke = BasicStroke(2f)
-                g2.draw(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 20f, 20f))
+                g2.stroke = BasicStroke(1.6f)
+                g2.draw(RoundRectangle2D.Float(boxX, boxY, boxW, boxH, 14f, 14f))
 
-                g2.font = Font("Segoe UI", Font.BOLD, 11)
+                g2.font = Font("Segoe UI", Font.BOLD, 10)
                 g2.color = Color(0x00, 0xE5, 0xFF)
                 val hdr = "NEXT ON STAGE"
                 val hw = g2.fontMetrics.stringWidth(hdr)
-                g2.drawString(hdr, boxX + (boxW - hw) / 2f, boxY + 22f)
+                g2.drawString(hdr, boxX + (boxW - hw) / 2f, boxY + 17f)
 
-                val singerLine = state.currentSinger?.trim()?.takeIf { it.isNotBlank() } ?: "NOW SINGING"
-                g2.font = Font("Segoe UI", Font.BOLD, 20)
+                val rawSinger = state.currentSinger?.trim()?.takeIf { it.isNotBlank() } ?: "NOW SINGING"
+                g2.font = Font("Segoe UI", Font.BOLD, 16)
                 g2.color = Color(0xFF, 0xD7, 0x00)
+                val singerLine = clipTextToWidth(rawSinger, g2.fontMetrics, boxW - 44f)
                 val sw = g2.fontMetrics.stringWidth(singerLine)
-                DesktopIcons.drawMicIcon(g2, boxX + (boxW - sw) / 2f - 22f, boxY + 34f, 16f, Color(0xFF, 0xD7, 0x00))
-                g2.drawString(singerLine, boxX + (boxW - sw) / 2f, boxY + 50f)
+                DesktopIcons.drawMicIcon(g2, boxX + (boxW - sw) / 2f - 18f, boxY + 25f, 13f, Color(0xFF, 0xD7, 0x00))
+                g2.drawString(singerLine, boxX + (boxW - sw) / 2f, boxY + 38f)
 
-                val songLine = if (song.artist.isNotBlank()) "${song.title} - ${song.artist}" else song.title
-                g2.font = Font("Segoe UI", Font.BOLD, 14)
+                val rawSongLine = if (song.artist.isNotBlank()) "${song.title} - ${song.artist}" else song.title
+                g2.font = Font("Segoe UI", Font.BOLD, 12)
                 g2.color = Color.WHITE
+                val songLine = clipTextToWidth(rawSongLine, g2.fontMetrics, boxW - 28f)
                 val lw = g2.fontMetrics.stringWidth(songLine)
-                g2.drawString(songLine, boxX + (boxW - lw) / 2f, boxY + 74f)
+                g2.drawString(songLine, boxX + (boxW - lw) / 2f, boxY + 57f)
                 return
             }
 
@@ -6312,7 +8112,7 @@ class DesktopStageWindow(
             val contentTotalBottom = when (catTab) {
                 0 -> t0Layout.totalBottom
                 1 -> DesktopStageAudioExtrasDrawer.computeAudioTabTotalBottom(midiPlayer.performanceRecorder)
-                else -> 808
+                else -> 764
             }
             settingsMaxScroll = (contentTotalBottom - (viewTop + viewH)).coerceAtLeast(0)
             if (settingsScrollOffset > settingsMaxScroll) {
@@ -6325,8 +8125,8 @@ class DesktopStageWindow(
                 scrollG2.translate(0, -settingsScrollOffset)
 
                 when (catTab) {
-                    0 -> { // DISPLAY & VIDEO (BGV) + STAGE & LYRICS
-                        drawSettingsSectionCard(scrollG2, dx + 10f, 98f, 380f, 300f, "DISPLAY & STAGE VIDEO", Color(0x00, 0xF5, 0xFF)) { ix, iy ->
+                    0 -> { // DISPLAY & VIDEO (BGV) + LYRICS ADJUSTER & STYLE
+                        drawSettingsSectionCard(scrollG2, dx + 10f, 98f, 380f, 212f, "DISPLAY & STAGE VIDEO", Color(0x00, 0xF5, 0xFF)) { ix, iy ->
                             DesktopIcons.drawFilmIcon(scrollG2, ix, iy, 12f, Color(0x00, 0xF5, 0xFF))
                         }
 
@@ -6343,21 +8143,56 @@ class DesktopStageWindow(
                         val stageColor = if (stageSettings.is10FootStageModeEnabled) Color(0x00, 0xF5, 0xFF) else Color(140, 155, 175)
                         draw3DCompactSettingRow(scrollG2, dx, 220f, "10-Foot Stage Mode", stageLabel, stageColor)
 
-                        val scale = stageSettings.lyricFontScale
-                        val scaleLabel = if (scale <= 0.92f) "85% Small" else if (scale <= 1.05f) "100% Normal" else if (scale <= 1.25f) "120% Concert" else if (scale <= 1.40f) "135% Huge TV" else "150% Giant"
-                        draw3DCompactSettingRow(scrollG2, dx, 264f, "Stage Display Scale", scaleLabel, Color(0x29, 0xB6, 0xF6))
-
-                        val scrimLabel = if (stageSettings.isLyricScrimEnabled) "ON" else "OFF"
-                        val scrimColor = if (stageSettings.isLyricScrimEnabled) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
-                        draw3DCompactSettingRow(scrollG2, dx, 308f, "Lyric Contrast Scrim", scrimLabel, scrimColor)
-
                         val bgvShort = currentBgvName.take(12)
-                        draw3DActionSettingRow(scrollG2, dx, 352f, "BGV: $bgvShort", "Next Video >", Color(0x00, 0xF5, 0xFF))
+                        draw3DActionSettingRow(scrollG2, dx, 264f, "BGV: $bgvShort", "Next Video >", Color(0x00, 0xF5, 0xFF))
 
-                        // Section Card 2: STAGE & LYRICS
-                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 226f, "STAGE & LYRICS", Color(0x00, 0xBF, 0xFF)) { ix, iy ->
+                        // Section Card 2: LYRICS ADJUSTER & STYLE
+                        drawSettingsSectionCard(scrollG2, dx + 10f, 320f, 380f, 420f, "LYRICS ADJUSTER & STYLE", Color(0x00, 0xBF, 0xFF)) { ix, iy ->
                             DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0x00, 0xBF, 0xFF))
                         }
+                        draw3DButton(
+                            scrollG2, text = "Reset", x = dx + 306f, y = 326f, w = 72f, h = 22f,
+                            topColor = Color(0x28, 0x38, 0x54), bottomColor = Color(0x14, 0x1E, 0x30),
+                            rimColor = Color(0x00, 0xBF, 0xFF), textColor = Color(0x00, 0xBF, 0xFF),
+                            fontSize = 10, cornerRadius = 5f
+                        )
+
+                        val lyricScale = stageSettings.lyricFontScale.coerceIn(0.60f, 2.00f)
+                        draw3DSliderSettingRow(
+                            scrollG2, dx, 354f,
+                            title = "Lyric Size",
+                            valueText = DesktopStageSettingsManager.formatLyricSizeLabel(lyricScale),
+                            fraction = ((lyricScale - 0.60f) / 1.40f).coerceIn(0f, 1f),
+                            accentColor = Color(0x29, 0xB6, 0xF6)
+                        )
+
+                        val lyricPos = stageSettings.lyricVerticalPos.coerceIn(0.0f, 1.0f)
+                        draw3DSliderSettingRow(
+                            scrollG2, dx, 404f,
+                            title = "Lyric Vertical Position",
+                            valueText = DesktopStageSettingsManager.formatLyricVerticalPosLabel(lyricPos),
+                            fraction = lyricPos,
+                            accentColor = Color(0xFF, 0xD7, 0x00)
+                        )
+
+                        val syncOffsetMs = stageSettings.lyricSyncOffsetMs.coerceIn(-250, 250)
+                        draw3DSliderSettingRow(
+                            scrollG2, dx, 454f,
+                            title = "Lyric Sync Offset",
+                            valueText = DesktopStageSettingsManager.formatLyricSyncOffsetLabel(syncOffsetMs),
+                            fraction = ((syncOffsetMs + 250f) / 500f).coerceIn(0f, 1f),
+                            accentColor = Color(0x00, 0xF5, 0xFF)
+                        )
+
+                        val scrimLevel = stageSettings.effectiveLyricScrimLevel.coerceIn(0f, 1f)
+                        val scrimLabel = DesktopStageSettingsManager.formatLyricScrimLabel(scrimLevel)
+                        draw3DSliderSettingRow(
+                            scrollG2, dx, 504f,
+                            title = "Lyric Contrast Scrim",
+                            valueText = scrimLabel,
+                            fraction = scrimLevel,
+                            accentColor = Color(0x00, 0xE6, 0x76)
+                        )
 
                         val activePreset = stageSettings.resolvedStylePreset
                         val presetColor = try {
@@ -6365,9 +8200,9 @@ class DesktopStageWindow(
                         } catch (_: Exception) {
                             Color(0x00, 0xF5, 0xFF)
                         }
-                        draw3DCompactSettingRow(scrollG2, dx, 442f, "Lyric Style Preset", activePreset.displayName, presetColor)
+                        draw3DCompactSettingRow(scrollG2, dx, 554f, "Lyric Style Preset", activePreset.displayName, presetColor)
 
-                        val paletteY = 486f
+                        val paletteY = 598f
                         scrollG2.color = Color(16, 24, 40)
                         scrollG2.fill(RoundRectangle2D.Float(dx + 16f, paletteY, 368f, 38f, 8f, 8f))
                         scrollG2.color = Color(35, 50, 75)
@@ -6399,7 +8234,7 @@ class DesktopStageWindow(
 
                         val glowPct = (stageSettings.lyricOutlineGlowIntensity.coerceIn(0f, 2.0f) * 100f).toInt()
                         draw3DSliderSettingRow(
-                            scrollG2, dx, 530f,
+                            scrollG2, dx, 642f,
                             title = "Outline / Glow Intensity",
                             valueText = "$glowPct%",
                             fraction = (stageSettings.lyricOutlineGlowIntensity / 2.0f).coerceIn(0f, 1f),
@@ -6408,7 +8243,7 @@ class DesktopStageWindow(
 
                         val cdLabel = if (stageSettings.isCountdownEnabled) "ON" else "OFF"
                         val cdColor = if (stageSettings.isCountdownEnabled) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
-                        draw3DCompactSettingRow(scrollG2, dx, 582f, "Pre-Lyric Countdown", cdLabel, cdColor)
+                        draw3DCompactSettingRow(scrollG2, dx, 692f, "Pre-Lyric Countdown", cdLabel, cdColor)
 
                         // Section Card 3: BGV VIDEO PICKER
                         drawSettingsSectionCard(
@@ -6539,10 +8374,10 @@ class DesktopStageWindow(
                         val duckColor = if (stageSettings.isVocalDuckingEnabled) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
                         draw3DActionSettingRow(scrollG2, dx, 332f, "Vocal Auto-Ducking", duckLabel, duckColor)
 
-                        val micLive = midiPlayer.pitchScorer.micCapture.isActive || stageSettings.isMicEnabled
+                        val micLive = isMicInputActive()
                         val micLabel = if (micLive) "LIVE (ON)" else "OFF"
                         val micColor = if (micLive) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
-                        draw3DActionSettingRow(scrollG2, dx, 376f, "Microphone Monitor", micLabel, micColor)
+                        draw3DActionSettingRow(scrollG2, dx, 376f, "Mic Input (Scoring & FX)", micLabel, micColor)
 
                         // Section Card 2: GUIDE MODE & SYNTH ENGINE
                         drawSettingsSectionCard(scrollG2, dx + 10f, 432f, 380f, 212f, "GUIDE MODE & SYNTH ENGINE", Color(0x00, 0xBF, 0xFF)) { ix, iy ->
@@ -6561,7 +8396,21 @@ class DesktopStageWindow(
                         val volPct = (stageSettings.softGuideVolume * 100).toInt()
                         draw3DCompactSettingRow(scrollG2, dx, 510f, "Soft Guide Volume", "$volPct%", Color(0x29, 0xB6, 0xF6))
 
-                        draw3DCompactSettingRow(scrollG2, dx, 554f, "Synthesizer Engine", stageSettings.synthEngine, Color(0xFF, 0xE6, 0x00))
+                        val isBassSelected = midiPlayer.synthEngine == "BASSMIDI"
+                        val bassReady = midiPlayer.isBassMidiAvailable
+                        val engValueText = when {
+                            isBassSelected && bassReady -> "BASSMIDI HD"
+                            isBassSelected && !bassReady -> "BASS (NO DLL)"
+                            DesktopAudioEngine.isRustAvailable -> "RUSTYSYNTH"
+                            else -> "OFFLINE"
+                        }
+                        val engValueColor = when {
+                            isBassSelected && bassReady -> Color(0xFF, 0xD7, 0x00)
+                            isBassSelected && !bassReady -> Color(0xFF, 0x8A, 0x80)
+                            DesktopAudioEngine.isRustAvailable -> Color(0x00, 0xF5, 0xA0)
+                            else -> Color(0xFF, 0x52, 0x52)
+                        }
+                        draw3DCompactSettingRow(scrollG2, dx, 554f, "Synthesizer Engine", engValueText, engValueColor)
 
                         val sfY = 598f
                         val sfH = 38f
@@ -6624,9 +8473,20 @@ class DesktopStageWindow(
                         val telemetry = DesktopAudioEngine.getEngineTelemetry()
                         draw3DCompactSettingRow(scrollG2, dx, 688f, "Max Polyphony", "${stageSettings.maxPolyphony} Voices", Color(0x00, 0xF5, 0xA0))
                         draw3DActionSettingRow(scrollG2, dx, 732f, "Audio Panic", "ALL NOTES OFF", Color(0xFF, 0x8A, 0x80))
-                        val streamText = if (telemetry.isStreamRunning) "RESTART (${telemetry.sampleRateHz}Hz)" else "START STREAM"
-                        val streamClr = if (telemetry.isStreamRunning) Color(0x00, 0xF5, 0xFF) else Color(0xFF, 0xB3, 0x00)
-                        draw3DActionSettingRow(scrollG2, dx, 776f, "WASAPI Stream", streamText, streamClr)
+                        val streamLabel = if (midiPlayer.isUsingBassMidi) "BASSMIDI Stream" else "WASAPI Stream"
+                        val streamText = when {
+                            midiPlayer.isUsingBassMidi -> "ACTIVE (44.1kHz)"
+                            midiPlayer.synthEngine == "BASSMIDI" && !midiPlayer.isBassMidiAvailable -> "NO bass.dll (RUST)"
+                            telemetry.isStreamRunning -> "RESTART (${telemetry.sampleRateHz}Hz)"
+                            else -> "START STREAM"
+                        }
+                        val streamClr = when {
+                            midiPlayer.isUsingBassMidi -> Color(0xFF, 0xD7, 0x00)
+                            midiPlayer.synthEngine == "BASSMIDI" && !midiPlayer.isBassMidiAvailable -> Color(0xFF, 0xB3, 0x00)
+                            telemetry.isStreamRunning -> Color(0x00, 0xF5, 0xFF)
+                            else -> Color(0xFF, 0xB3, 0x00)
+                        }
+                        draw3DActionSettingRow(scrollG2, dx, 776f, streamLabel, streamText, streamClr)
 
                         DesktopStageAudioExtrasDrawer.drawAudioExtrasCards(
                             g2 = scrollG2,
@@ -6670,13 +8530,17 @@ class DesktopStageWindow(
                             DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0xFF, 0x52, 0x52))
                         }
 
-                        val duetLabel = if (stageSettings.isDuetBattleEnabled) "ON (P1 vs P2)" else "OFF (Solo)"
-                        val duetColor = if (stageSettings.isDuetBattleEnabled) Color(0xFF, 0x8A, 0x80) else Color(140, 155, 175)
-                        draw3DCompactSettingRow(scrollG2, dx, 132f, "Duet Battle Mode", duetLabel, duetColor)
+                        val isDuetOn = stageSettings.isDuetBattleEnabled
+                        val duetLabel = if (isDuetOn) "DUET (P1 vs P2)" else "SOLO (Default)"
+                        val duetColor = if (isDuetOn) Color(0xFF, 0x8A, 0x80) else Color(0x00, 0xE6, 0x76)
+                        draw3DCompactSettingRow(scrollG2, dx, 132f, "Sing Mode", duetLabel, duetColor)
 
-                        draw3DActionSettingRow(scrollG2, dx, 176f, "P1: ${stageSettings.duetPlayer1Name.take(14)}", "Edit P1 >", Color(0x00, 0xF5, 0xFF))
-                        draw3DActionSettingRow(scrollG2, dx, 220f, "P2: ${stageSettings.duetPlayer2Name.take(14)}", "Edit P2 >", Color(0xFF, 0x8A, 0x80))
-                        draw3DActionSettingRow(scrollG2, dx, 264f, "Duet Battle Scores", "Reset (0 vs 0)", Color(0xFF, 0xD7, 0x00))
+                        val p1Color = if (isDuetOn) Color(0x00, 0xF5, 0xFF) else Color(115, 130, 150)
+                        val p2Color = if (isDuetOn) Color(0xFF, 0x8A, 0x80) else Color(115, 130, 150)
+                        val resetColor = if (isDuetOn) Color(0xFF, 0xD7, 0x00) else Color(115, 130, 150)
+                        draw3DActionSettingRow(scrollG2, dx, 176f, "P1: ${stageSettings.duetPlayer1Name.take(14)}", "Edit P1 >", p1Color)
+                        draw3DActionSettingRow(scrollG2, dx, 220f, "P2: ${stageSettings.duetPlayer2Name.take(14)}", "Edit P2 >", p2Color)
+                        draw3DActionSettingRow(scrollG2, dx, 264f, "Duet Battle Scores", "Reset (0 vs 0)", resetColor)
 
                         val diff = stageSettings.scoringDifficulty
                         val diffColor = when (diff) {
@@ -6691,7 +8555,7 @@ class DesktopStageWindow(
                         draw3DCompactSettingRow(scrollG2, dx, 352f, "Live Pitch Ribbon", pitchLabel, pitchColor)
 
                         // Section Card 2: PARTY SYSTEM & WEB ADMIN
-                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 388f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
+                        drawSettingsSectionCard(scrollG2, dx + 10f, 408f, 380f, 344f, "PARTY SYSTEM & WEB ADMIN", Color(0xFF, 0xE6, 0x00)) { ix, iy ->
                             DesktopIcons.drawStarIcon(scrollG2, ix + 6f, iy + 6f, 12f, Color(0xFF, 0xE6, 0x00))
                         }
 
@@ -6711,8 +8575,6 @@ class DesktopStageWindow(
                         draw3DActionSettingRow(scrollG2, dx, 662f, "Song Roulette / Wheel", "OPEN WHEEL >", Color(0xE0, 0x40, 0xFB))
 
                         draw3DActionSettingRow(scrollG2, dx, 706f, "Reserve Battle Track", "QUEUE P1 VS P2 >", Color(0xFF, 0x91, 0x00))
-
-                        draw3DActionSettingRow(scrollG2, dx, 750f, "Printable Songbook", "EXPORT HTML >", Color(0x00, 0xF5, 0xA0))
                     }
                 }
             } finally {
@@ -7177,6 +9039,97 @@ class DesktopStageWindow(
             g2.font = Font("Segoe UI", Font.BOLD, 13)
             g2.color = Color(0x00, 0xF5, 0xFF)
             g2.drawString(plusText, x + w - 16f, y + 21f)
+        }
+    }
+
+    companion object {
+        // Negative offset compensates for Rust audio ring-buffer (~46ms) + WASAPI (~15ms) - display (~16ms)
+        internal const val VOCAL_ATTACK_LEAD_MS = -35L
+
+        internal fun stepLyricScrimLevel(currentLevel: Float, isLeft: Boolean): Float {
+            val steps = DesktopStageSettingsManager.LYRIC_SCRIM_STEPS
+            val curIdx = steps.indices.minByOrNull { kotlin.math.abs(steps[it] - currentLevel) } ?: 0
+            val newIdx = if (isLeft) (curIdx - 1 + steps.size) % steps.size else (curIdx + 1) % steps.size
+            return steps[newIdx]
+        }
+
+        internal fun computePixelSweepFraction(charProg: Float, cumulativeWidths: DoubleArray): Double {
+            if (cumulativeWidths.size < 2) return 0.0
+            val totalW = cumulativeWidths.last()
+            if (totalW <= 0.0) return 0.0
+            val maxIdx = cumulativeWidths.size - 1
+            val clamped = charProg.toDouble().coerceIn(0.0, maxIdx.toDouble())
+            val whole = clamped.toInt().coerceIn(0, maxIdx)
+            if (whole >= maxIdx) return 1.0
+            val sub = clamped - whole
+            val w0 = cumulativeWidths[whole]
+            val w1 = cumulativeWidths[whole + 1]
+            return ((w0 + (w1 - w0) * sub) / totalW).coerceIn(0.0, 1.0)
+        }
+
+        internal fun computeAutoFitLyricFontSize(
+            stageWidth: Double,
+            stageHeight: Double,
+            fontScale: Float,
+            isCountingDown: Boolean,
+            hasScrim: Boolean,
+            measureMaxWidth: (candidatePx: Double) -> Double
+        ): Double {
+            val w = stageWidth.coerceAtLeast(320.0)
+            val h = stageHeight.coerceAtLeast(240.0)
+            val scale = fontScale.toDouble().coerceIn(0.60, 2.00)
+
+            val baseCeiling = kotlin.math.min(w * 0.095, h * 0.155).coerceIn(54.0, 160.0)
+            val maxFontPx = (baseCeiling * scale).coerceIn(28.0, 224.0)
+
+            val maxLineWidth = (w - 96.0).coerceAtLeast(300.0)
+            val scrimVPad = if (hasScrim) 24.0 else 0.0
+            val heightShare = if (scale > 1.0) (0.46 + ((scale - 1.0) * 0.14)).coerceAtMost(0.60) else 0.46
+            val maxLyricsH = (h * heightShare - scrimVPad).coerceAtLeast(150.0)
+
+            val maxHeightCapPx = ((maxLyricsH - 12.0) / 2.38).coerceIn(22.0, maxFontPx)
+            var loStep = 11 // 22.0 px
+            var hiStep = (maxHeightCapPx / 2.0).toInt().coerceAtLeast(loStep)
+            var bestPx = 22.0
+            while (loStep <= hiStep) {
+                val midStep = (loStep + hiStep) ushr 1
+                val candidatePx = (midStep * 2.0).coerceAtLeast(22.0)
+                val measuredW = measureMaxWidth(candidatePx) + (candidatePx * 0.22)
+                val estTotalH = (candidatePx * 2.38) + 12.0
+                if (measuredW <= maxLineWidth && estTotalH <= maxLyricsH) {
+                    bestPx = candidatePx
+                    loStep = midStep + 1
+                } else {
+                    hiStep = midStep - 1
+                }
+            }
+            return bestPx.coerceAtLeast(22.0)
+        }
+
+        internal fun computePitchRibbonBounds(stageW: Int, stageH: Int, topBannerActive: Boolean): RoundRectangle2D.Float {
+            val w = stageW.coerceAtLeast(480)
+            val h = stageH.coerceAtLeast(360)
+            val ribbonW = (w * 0.64f).coerceIn(440f, 840f)
+            val ribbonH = 92f
+            val ribbonX = (w - ribbonW) / 2f
+            val ribbonY = if (topBannerActive) {
+                (h * 0.21f).coerceIn(140f, 166f)
+            } else {
+                (h * 0.095f).coerceIn(66f, 82f)
+            }
+            return RoundRectangle2D.Float(ribbonX, ribbonY, ribbonW, ribbonH, 16f, 16f)
+        }
+
+        internal fun clipTextToWidth(text: String, fm: java.awt.FontMetrics, maxWidthPx: Float): String {
+            if (maxWidthPx <= 12f || fm.stringWidth(text) <= maxWidthPx) return text
+            val ellipsis = "..."
+            val ellipsisW = fm.stringWidth(ellipsis)
+            val targetW = (maxWidthPx - ellipsisW).coerceAtLeast(0f)
+            var end = text.length
+            while (end > 0 && fm.stringWidth(text.substring(0, end)) > targetW) {
+                end--
+            }
+            return if (end <= 0) ellipsis else text.substring(0, end).trimEnd() + ellipsis
         }
     }
 }

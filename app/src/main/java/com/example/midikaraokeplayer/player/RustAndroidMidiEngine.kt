@@ -5,6 +5,7 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -112,6 +113,12 @@ class RustAndroidMidiEngine(private val context: Context) {
 
     @Volatile
     private var loadingSoundFontName: String? = null
+
+    @Volatile
+    private var isBluetoothOutputActive: Boolean = false
+
+    @Volatile
+    private var preferredOutputDevice: AudioDeviceInfo? = null
 
     private val _telemetry = MutableStateFlow(buildTelemetrySnapshot())
     val telemetry: StateFlow<RustAudioTelemetry> = _telemetry.asStateFlow()
@@ -283,6 +290,10 @@ class RustAndroidMidiEngine(private val context: Context) {
         if (isReleased.get()) return false
         if (soundFontFile == null || !soundFontFile.exists() || soundFontFile.length() < 100L) {
             Log.w(TAG, "Invalid SoundFont file for RustySynth: ${soundFontFile?.absolutePath}")
+            return false
+        }
+        if (soundFontFile.extension.equals("sf3", ignoreCase = true)) {
+            Log.w(TAG, "RustySynth does not support compressed .sf3 SoundFonts (${soundFontFile.name}); please select an uncompressed .sf2 SoundFont.")
             return false
         }
         val path = soundFontFile.absolutePath
@@ -471,15 +482,52 @@ class RustAndroidMidiEngine(private val context: Context) {
         return ready
     }
 
-    fun loadMidiFile(file: File): Boolean {
-        if (!file.exists() || !file.canRead() || file.length() < 14L) return false
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return false
-        return loadMidiBytes(bytes)
+    /**
+     * Re-configures the AudioTrack (and auto sample rate if not manually overridden)
+     * when Bluetooth / USB / Wired audio routes connect or disconnect.
+     */
+    fun handleAudioRouteChanged(route: AudioRouteInfo, device: AudioDeviceInfo?): Boolean {
+        isBluetoothOutputActive = route.isBluetoothOutput
+        preferredOutputDevice = device
+        val hasExplicitRatePref = prefs.contains(KEY_SAMPLE_RATE)
+        val targetRate = if (!hasExplicitRatePref && !isAndroid7OrTvDevice()) {
+            route.recommendedSampleRateHz
+        } else {
+            sampleRate
+        }
+        return synchronized(sfSwapLock) {
+            withPausedAudioRender {
+                if (targetRate != sampleRate) {
+                    sampleRate = targetRate
+                    val sfPath = loadedSfPath.orEmpty()
+                    val nativeOk = runCatching {
+                        RustBridge.nativeSetMaxPolyphony(maxPolyphony)
+                        RustBridge.initAndroidRustEngine(sfPath, targetRate)
+                    }.getOrDefault(false)
+                    if (nativeOk) {
+                        reapplyActivePlaybackParameters()
+                    }
+                }
+                if (audioTrack != null) {
+                    rebuildAudioTrackLocked()
+                } else {
+                    true
+                }
+            }
+        }.also {
+            emitTelemetry()
+            Log.i(
+                TAG,
+                "Updated RustAudioTrack for route '${route.deviceName ?: "default"}' bt=${route.isBluetoothOutput} sr=${sampleRate}Hz"
+            )
+        }
     }
 
     private fun createConfiguredAudioTrack(): AudioTrack? {
         val sr = sampleRate
         val profile = bufferProfile
+        val btActive = isBluetoothOutputActive
+        val effectiveMultiplier = if (btActive) maxOf(profile.multiplier, 2.0f) else profile.multiplier
         val chunkFrames = profile.chunkFrames
         val frameBytes = CHANNELS * 2
         val rawMinBytes = AudioTrack.getMinBufferSize(
@@ -492,7 +540,7 @@ class RustAndroidMidiEngine(private val context: Context) {
         } else {
             rawMinBytes.coerceAtLeast(chunkFrames * frameBytes)
         }
-        val scaledBytes = (safeMinBytes * profile.multiplier).toInt()
+        val scaledBytes = (safeMinBytes * effectiveMultiplier).toInt()
         val alignedBytes = ((scaledBytes + frameBytes - 1) / frameBytes) * frameBytes
         val targetBufferBytes = maxOf(alignedBytes, chunkFrames * frameBytes * 2)
 
@@ -514,7 +562,7 @@ class RustAndroidMidiEngine(private val context: Context) {
                 .setTransferMode(AudioTrack.MODE_STREAM)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val perfMode = if (profile == RustAudioBufferProfile.LOW_LATENCY) {
+                val perfMode = if (!btActive && profile == RustAudioBufferProfile.LOW_LATENCY) {
                     AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
                 } else {
                     AudioTrack.PERFORMANCE_MODE_NONE
@@ -532,7 +580,10 @@ class RustAndroidMidiEngine(private val context: Context) {
             Log.e(TAG, "AudioTrack failed to initialize (state=${track.state})")
             return null
         }
-        Log.i(TAG, "AudioTrack initialized: sr=${sr}Hz profile=${profile.name} minBytes=$safeMinBytes bufferBytes=$targetBufferBytes")
+        preferredOutputDevice?.let { dev ->
+            runCatching { track.setPreferredDevice(dev) }
+        }
+        Log.i(TAG, "AudioTrack initialized: sr=${sr}Hz profile=${profile.name} bt=$btActive minBytes=$safeMinBytes bufferBytes=$targetBufferBytes")
         return track
     }
 
@@ -710,7 +761,7 @@ class RustAndroidMidiEngine(private val context: Context) {
                             consecutiveWriteIssues = 0
                         } else {
                             try {
-                                Thread.sleep(10L)
+                                Thread.sleep(2L)
                             } catch (_: InterruptedException) {
                                 Thread.currentThread().interrupt()
                                 return
@@ -884,10 +935,6 @@ class RustAndroidMidiEngine(private val context: Context) {
 
     fun setVocalDuckingEnabled(enabled: Boolean): Boolean {
         return runCatching { RustBridge.nativeSetVocalDuckingEnabled(enabled) }.getOrDefault(false)
-    }
-
-    fun updateMicActivityLevel(rms: Float): Boolean {
-        return runCatching { RustBridge.nativeUpdateMicActivityLevel(rms) }.getOrDefault(false)
     }
 
     fun triggerAudioPanic(): Boolean {

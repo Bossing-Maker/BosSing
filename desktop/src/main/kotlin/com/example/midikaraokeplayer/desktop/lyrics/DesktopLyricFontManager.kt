@@ -39,6 +39,7 @@ object DesktopLyricFontManager {
 
     private val fxFamilyCache = ConcurrentHashMap<String, String>()
     private val awtBaseFontCache = ConcurrentHashMap<String, AwtFont>()
+    private val verifiedCustomFontPathCache = ConcurrentHashMap<String, String>()
 
     fun resolveLyricFontDirectories(primaryRoot: File? = null): List<File> {
         val appDir = DesktopAppDirectoryResolver.resolveAppRootDir()
@@ -210,7 +211,9 @@ object DesktopLyricFontManager {
             }
         }
         if (candidate.isBlank()) return null
-        val file = File(candidate)
-        return if (file.exists() && file.isFile) file.absolutePath else null
+        return verifiedCustomFontPathCache.computeIfAbsent(candidate) { path ->
+            val file = File(path)
+            if (file.exists() && file.isFile) file.absolutePath else ""
+        }.ifEmpty { null }
     }
 }

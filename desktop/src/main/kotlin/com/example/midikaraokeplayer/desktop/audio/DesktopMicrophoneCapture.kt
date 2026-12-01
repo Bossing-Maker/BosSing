@@ -53,9 +53,20 @@ class DesktopMicrophoneCapture(
         return result
     }
 
+    companion object {
+        fun isBluetoothHandsFreeMicName(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.contains("hands-free") ||
+                lower.contains("hfp") ||
+                lower.contains("ag audio") ||
+                lower.contains("headset")
+        }
+    }
+
     /**
      * Starts microphone capture.
-     * @param mixerIndex index from getAvailableMicrophones(), or -1 for system default.
+     * @param mixerIndex index from getAvailableMicrophones(), or -1 for system default
+     *                   (preferring wired/built-in mics over Bluetooth HFP to keep A2DP speaker audio active).
      */
     @Synchronized
     fun start(mixerIndex: Int = -1): Boolean {
@@ -75,7 +86,19 @@ class DesktopMicrophoneCapture(
                     AudioSystem.getTargetDataLine(format)
                 }
             } else {
-                AudioSystem.getTargetDataLine(format)
+                // Avoid auto-opening a Bluetooth Hands-Free (HFP) mic when a non-Bluetooth mic exists,
+                // because Windows HFP capture silences/downgrades Bluetooth A2DP speaker output.
+                val availableMics = getAvailableMicrophones()
+                val preferredNonBt = availableMics.firstOrNull { !isBluetoothHandsFreeMicName(it.name) }
+                if (preferredNonBt != null) {
+                    runCatching {
+                        AudioSystem.getMixer(preferredNonBt.mixerInfo).getLine(lineInfo) as TargetDataLine
+                    }.getOrElse {
+                        AudioSystem.getTargetDataLine(format)
+                    }
+                } else {
+                    AudioSystem.getTargetDataLine(format)
+                }
             }
 
             line.open(format, bufferSize * 2)

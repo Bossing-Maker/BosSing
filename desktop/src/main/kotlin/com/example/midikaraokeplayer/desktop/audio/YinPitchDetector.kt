@@ -15,6 +15,7 @@ class YinPitchDetector(
     val threshold: Float = 0.15f
 ) {
     private val halfBuffer = bufferSize / 2
+    private val centeredBuffer = FloatArray(bufferSize)
     private val differenceBuffer = FloatArray(halfBuffer)
     private val cmndBuffer = FloatArray(halfBuffer)
 
@@ -29,9 +30,12 @@ class YinPitchDetector(
 
     companion object {
         private val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        const val MIN_VOCAL_HZ = 65f
+        const val MAX_VOCAL_HZ = 1150f
 
         fun midiNoteToName(midiNote: Float): String {
-            val rounded = midiNote.toInt().coerceIn(0, 127)
+            if (!midiNote.isFinite() || midiNote <= 0f) return "--"
+            val rounded = kotlin.math.round(midiNote).toInt().coerceIn(0, 127)
             val note = NOTE_NAMES[rounded % 12]
             val octave = (rounded / 12) - 1
             return "$note$octave"
@@ -74,26 +78,36 @@ class YinPitchDetector(
 
             if (rustResult != null && rustResult.size >= 5) {
                 val freq = rustResult[0]
-                val midiFloat = rustResult[1]
+                val midiRaw = rustResult[1]
                 val clarity = rustResult[2]
                 val rms = rustResult[3]
-                if (freq > 0f) {
+                if (freq.isFinite() && freq in MIN_VOCAL_HZ..MAX_VOCAL_HZ) {
+                    val calibratedMidi = if (midiRaw.isFinite() && midiRaw > 0f) midiRaw else hzToMidiNote(freq)
                     return PitchResult(
                         pitchHz = freq,
-                        midiNote = midiFloat,
-                        noteName = midiNoteToName(midiFloat),
+                        midiNote = calibratedMidi,
+                        noteName = midiNoteToName(calibratedMidi),
                         rmsVolume = rms,
                         isVoiced = true,
-                        certainty = clarity
+                        certainty = clarity.coerceIn(0f, 1f)
                     )
                 }
+                return PitchResult(0f, 0f, "--", rms.coerceAtLeast(0f), false, 0f)
             }
         }
 
-        // 1. Calculate RMS volume (energy)
+        // 1. Remove DC offset and compute clean AC RMS volume (eliminates mic DC bias false triggers)
+        var dcSum = 0f
+        for (i in 0 until n) {
+            dcSum += buffer[i]
+        }
+        val dcMean = dcSum / n
+
         var sumSquares = 0f
         for (i in 0 until n) {
-            sumSquares += buffer[i] * buffer[i]
+            val sample = buffer[i] - dcMean
+            centeredBuffer[i] = sample
+            sumSquares += sample * sample
         }
         val rms = sqrt(sumSquares / n)
 
@@ -101,11 +115,15 @@ class YinPitchDetector(
             return PitchResult(0f, 0f, "--", rms, false, 0f)
         }
 
-        // 2. YIN Difference function
-        for (tau in 0 until halfBuffer) {
+        val minTau = (sampleRate / MAX_VOCAL_HZ).toInt().coerceIn(2, halfBuffer - 2)
+        val maxTau = (sampleRate / MIN_VOCAL_HZ).toInt().coerceIn(minTau + 1, halfBuffer - 1)
+
+        // 2. YIN Difference function up to maxTau
+        differenceBuffer[0] = 0f
+        for (tau in 1..maxTau) {
             var diffSum = 0f
             for (i in 0 until halfBuffer) {
-                val delta = buffer[i] - buffer[i + tau]
+                val delta = centeredBuffer[i] - centeredBuffer[i + tau]
                 diffSum += delta * delta
             }
             differenceBuffer[tau] = diffSum
@@ -114,19 +132,19 @@ class YinPitchDetector(
         // 3. Cumulative mean normalized difference (CMND)
         cmndBuffer[0] = 1f
         var runningSum = 0f
-        for (tau in 1 until halfBuffer) {
+        for (tau in 1..maxTau) {
             runningSum += differenceBuffer[tau]
             cmndBuffer[tau] = if (runningSum > 0f) {
                 differenceBuffer[tau] * tau / runningSum
             } else 1f
         }
 
-        // 4. Absolute threshold searching
+        // 4. Absolute threshold search restricted to human singing vocal range (minTau..maxTau)
         var tauEstimate = -1
-        for (tau in 2 until halfBuffer) {
+        for (tau in minTau..maxTau) {
             if (cmndBuffer[tau] < threshold) {
                 var localMin = tau
-                while (localMin + 1 < halfBuffer && cmndBuffer[localMin + 1] < cmndBuffer[localMin]) {
+                while (localMin + 1 <= maxTau && cmndBuffer[localMin + 1] < cmndBuffer[localMin]) {
                     localMin++
                 }
                 tauEstimate = localMin
@@ -135,10 +153,10 @@ class YinPitchDetector(
         }
 
         if (tauEstimate == -1) {
-            // Find global minimum if no threshold dip was found
+            // Find global minimum within vocal bounds if no threshold dip was found
             var minVal = Float.MAX_VALUE
             var minIdx = -1
-            for (tau in 2 until halfBuffer) {
+            for (tau in minTau..maxTau) {
                 if (cmndBuffer[tau] < minVal) {
                     minVal = cmndBuffer[tau]
                     minIdx = tau
@@ -152,13 +170,14 @@ class YinPitchDetector(
         }
 
         // 5. Parabolic interpolation for sub-sample accuracy
-        val refinedTau: Float = if (tauEstimate > 0 && tauEstimate < halfBuffer - 1) {
+        val refinedTau: Float = if (tauEstimate > 1 && tauEstimate < maxTau) {
             val alpha = cmndBuffer[tauEstimate - 1]
             val beta = cmndBuffer[tauEstimate]
             val gamma = cmndBuffer[tauEstimate + 1]
             val denom = 2f * (2f * beta - alpha - gamma)
-            if (denom != 0f) {
-                tauEstimate + ((gamma - alpha) / denom)
+            if (kotlin.math.abs(denom) > 1e-6f) {
+                val delta = ((gamma - alpha) / denom).coerceIn(-1f, 1f)
+                tauEstimate + delta
             } else {
                 tauEstimate.toFloat()
             }
@@ -172,8 +191,8 @@ class YinPitchDetector(
 
         val pitchHz = sampleRate / refinedTau
 
-        // Human singing voice filter: roughly 65 Hz (C2) to 1100 Hz (C6)
-        if (pitchHz !in 65f..1150f) {
+        // Human singing voice filter: 65 Hz (C2) to 1150 Hz (~D6)
+        if (pitchHz !in MIN_VOCAL_HZ..MAX_VOCAL_HZ) {
             return PitchResult(0f, 0f, "--", rms, false, 0f)
         }
 

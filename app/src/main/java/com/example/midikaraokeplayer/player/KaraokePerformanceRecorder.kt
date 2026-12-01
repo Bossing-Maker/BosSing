@@ -9,95 +9,163 @@ import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Phase 27: Performance Vocal & Karaoke Audio Recorder.
- * Records live singing performance into `/sdcard/BosSing/Recordings/`.
+ * Records live singing performance into `/sdcard/BosSing/Recordings/` using a lock-free
+ * background writer queue so real-time audio DSP never stalls on flash I/O.
  */
-class KaraokePerformanceRecorder(private val context: Context) {
+class KaraokePerformanceRecorder(
+    private val context: Context? = null,
+    private val sampleRate: Int = KaraokeMicEngine.SAMPLE_RATE,
+    private val outputDirOverride: File? = null
+) {
 
     companion object {
         private const val TAG = "KaraokeRecorder"
+        private const val WRITE_QUEUE_CAPACITY = 256
+        private val STOP_SENTINEL = ByteArray(0)
     }
 
+    private val recordLock = Any()
     val isRecording = AtomicBoolean(false)
     private var currentFile: File? = null
     private var outputStream: FileOutputStream? = null
-    private var totalAudioLen: Long = 0L
-    private val sampleRate = 44100
+    private val totalAudioLen = AtomicLong(0L)
+    private var writeQueue: ArrayBlockingQueue<ByteArray>? = null
+    private var writerThread: Thread? = null
     private val channels = 1
     private val byteRate = sampleRate * channels * 2
 
     fun getRecordingsDir(): File {
+        if (outputDirOverride != null) {
+            if (!outputDirOverride.exists()) outputDirOverride.mkdirs()
+            return outputDirOverride
+        }
         val publicDir = File(Environment.getExternalStorageDirectory(), "BosSing/Recordings")
         if (!publicDir.exists()) publicDir.mkdirs()
         if (publicDir.exists() && publicDir.canWrite()) return publicDir
-        val fallback = File(context.getExternalFilesDir(null), "Recordings")
+        val fallback = File(context?.getExternalFilesDir(null) ?: File("."), "Recordings")
         if (!fallback.exists()) fallback.mkdirs()
         return fallback
     }
 
-    fun startRecording(songTitle: String? = null): File? {
-        if (isRecording.get()) return currentFile
+    fun startRecording(songTitle: String? = null): File? = synchronized(recordLock) {
+        if (isRecording.get()) return@synchronized currentFile
+        var fos: FileOutputStream? = null
         try {
             val dir = getRecordingsDir()
             val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
             val cleanTitle = songTitle?.replace(Regex("[^a-zA-Z0-9_-]"), "_")?.take(30)
             val fileName = if (!cleanTitle.isNullOrBlank()) "REC_${timeStamp}_${cleanTitle}.wav" else "REC_${timeStamp}.wav"
             val file = File(dir, fileName)
-            val fos = FileOutputStream(file)
+            fos = FileOutputStream(file)
             // Write placeholder 44-byte WAV header
             fos.write(ByteArray(44))
-            totalAudioLen = 0L
+            totalAudioLen.set(0L)
             outputStream = fos
             currentFile = file
+
+            val queue = ArrayBlockingQueue<ByteArray>(WRITE_QUEUE_CAPACITY)
+            writeQueue = queue
             isRecording.set(true)
-            Log.i(TAG, "Recording started: ${file.absolutePath}")
-            return file
+
+            writerThread = Thread {
+                try {
+                    while (true) {
+                        val chunk = queue.take()
+                        if (chunk.isEmpty()) break
+                        fos.write(chunk)
+                        totalAudioLen.addAndGet(chunk.size.toLong())
+                    }
+                } catch (_: InterruptedException) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error in recorder writer thread: ${e.message}")
+                }
+            }.apply {
+                name = "KaraokeRecorderWriter"
+                priority = Thread.NORM_PRIORITY - 1
+                isDaemon = true
+                start()
+            }
+
+            Log.i(TAG, "Recording started (${sampleRate}Hz): ${file.absolutePath}")
+            return@synchronized file
         } catch (e: Exception) {
+            runCatching { fos?.close() }
+            outputStream = null
+            writeQueue = null
+            writerThread = null
+            currentFile = null
+            isRecording.set(false)
             Log.e(TAG, "Failed to start recording: ${e.message}", e)
-            return null
+            return@synchronized null
         }
     }
 
     fun writePcmData(data: ShortArray, length: Int) {
-        if (!isRecording.get() || outputStream == null) return
-        try {
-            val bytes = ByteArray(length * 2)
-            for (i in 0 until length) {
-                val v = data[i].toInt()
-                bytes[i * 2] = (v and 0xFF).toByte()
-                bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
-            }
-            outputStream?.write(bytes)
-            totalAudioLen += bytes.size
-        } catch (e: Exception) {
-            Log.w(TAG, "Error writing PCM audio: ${e.message}")
+        if (!isRecording.get() || length <= 0) return
+        val queue = writeQueue ?: return
+        val safeLen = length.coerceAtMost(data.size)
+        val bytes = ByteArray(safeLen * 2)
+        for (i in 0 until safeLen) {
+            val v = data[i].toInt()
+            bytes[i * 2] = (v and 0xFF).toByte()
+            bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        // Non-blocking enqueue so the real-time audio DSP thread never stalls
+        if (!queue.offer(bytes)) {
+            Log.w(TAG, "Recorder write queue full, dropping ${bytes.size} bytes")
         }
     }
 
-    fun stopRecording(): File? {
-        if (!isRecording.get()) return null
+    fun stopRecording(): File? = synchronized(recordLock) {
+        if (!isRecording.get()) return@synchronized null
         isRecording.set(false)
-        val file = currentFile ?: return null
+        val queue = writeQueue
+        val worker = writerThread
+        writeQueue = null
+        writerThread = null
+
+        if (queue != null && worker != null) {
+            if (!queue.offer(STOP_SENTINEL)) {
+                worker.interrupt()
+            }
+            try {
+                worker.join(3000)
+            } catch (_: InterruptedException) {}
+        }
+
+        val file = currentFile
+        currentFile = null
         try {
             outputStream?.flush()
-            outputStream?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error flushing recording stream: ${e.message}")
+        } finally {
+            runCatching { outputStream?.close() }
             outputStream = null
+        }
 
+        if (file == null) return@synchronized null
+
+        val recordedAudioBytes = totalAudioLen.get()
+        return@synchronized try {
             // Update WAV header with final lengths
-            val totalDataLen = totalAudioLen + 36
+            val totalDataLen = recordedAudioBytes + 36
             RandomAccessFile(file, "rw").use { raf ->
-                val header = createWavHeader(totalAudioLen, totalDataLen, sampleRate.toLong(), channels, byteRate.toLong())
+                val header = createWavHeader(recordedAudioBytes, totalDataLen, sampleRate.toLong(), channels, byteRate.toLong())
                 raf.seek(0)
                 raf.write(header)
             }
             Log.i(TAG, "Recording finalized: ${file.absolutePath} (${file.length()} bytes)")
-            return file
+            file
         } catch (e: Exception) {
             Log.e(TAG, "Error finalizing recording: ${e.message}", e)
-            return file
+            file
         }
     }
 

@@ -1,6 +1,7 @@
 package com.example.midikaraokeplayer.desktop.ui
 
 import com.example.midikaraokeplayer.desktop.audio.DesktopPerformanceRecorder
+import com.example.midikaraokeplayer.desktop.audio.DesktopVocalEqPreset
 import com.example.midikaraokeplayer.desktop.audio.DesktopVocalPreset
 import com.example.midikaraokeplayer.desktop.model.DesktopStageSettings
 import com.example.midikaraokeplayer.desktop.player.DesktopMidiPlayer
@@ -16,19 +17,39 @@ import java.util.Locale
  * Shared rendering & hit-testing helpers for Parity Phase 5 Audio Extras in DesktopStageWindow:
  * - Live top-right [REC MM:SS] pill using vector icons
  * - SETTINGS -> AUDIO Card 4: VOCAL FX & MIC STUDIO (Monitor, Mic Vol, Echo, Vocal Preset, Gate, Keypad Voice)
+ * - SETTINGS -> AUDIO Card 4B: VOCAL EQUALIZER (3-Band EQ: Preset, Low 120Hz, Mid 1.25kHz, High 4.5kHz)
  * - SETTINGS -> AUDIO Card 5: PERFORMANCE RECORDER (Start/Stop, Open Folder, Play/Stop & Delete rows)
  */
 object DesktopStageAudioExtrasDrawer {
 
     const val CARD4_VOCAL_FX_Y = 836f
     const val CARD4_VOCAL_FX_H = 314f
-    const val CARD5_RECORDER_Y = 1160f
+    const val CARD4B_VOCAL_EQ_Y = 1160f
+    const val CARD4B_VOCAL_EQ_H = 234f
+    const val CARD5_RECORDER_Y = 1404f
+    const val CARD6_OUTPUT_DEVICE_H = 128f
     const val MAX_VISIBLE_RECORDINGS = 6
 
-    fun computeAudioTabTotalBottom(recorder: DesktopPerformanceRecorder): Int {
+    private fun formatEqDb(db: Float): String {
+        val rounded = (kotlin.math.round(db * 10.0f) / 10.0f)
+        return when {
+            kotlin.math.abs(rounded) < 0.05f -> "0.0 dB"
+            rounded > 0f -> String.format(Locale.US, "+%.1f dB", rounded)
+            else -> String.format(Locale.US, "%.1f dB", rounded)
+        }
+    }
+
+    fun computeCard5RecorderHeight(recorder: DesktopPerformanceRecorder): Float {
         val visibleCount = recorder.listRecordings().size.coerceIn(1, MAX_VISIBLE_RECORDINGS)
-        val cardH = 34f + 44f + (visibleCount * 42f) + 8f
-        return (CARD5_RECORDER_Y + cardH + 10f).toInt()
+        return 34f + 44f + (visibleCount * 42f) + 8f
+    }
+
+    fun computeCard6OutputDeviceY(recorder: DesktopPerformanceRecorder): Float {
+        return CARD5_RECORDER_Y + computeCard5RecorderHeight(recorder) + 10f
+    }
+
+    fun computeAudioTabTotalBottom(recorder: DesktopPerformanceRecorder): Int {
+        return (computeCard6OutputDeviceY(recorder) + CARD6_OUTPUT_DEVICE_H + 10f).toInt()
     }
 
     fun drawRecStatusPill(
@@ -105,7 +126,7 @@ object DesktopStageAudioExtrasDrawer {
         val monitorOn = midiPlayer.micFxEngine.isMonitorEnabled || stageSettings.isMicMonitorEnabled
         drawActionRow(
             870f,
-            "Live Mic Monitor",
+            "Speaker Mic Monitor",
             if (monitorOn) "ON (LIVE)" else "OFF",
             if (monitorOn) Color(0x00, 0xE6, 0x76) else Color(140, 155, 175)
         )
@@ -155,7 +176,66 @@ object DesktopStageAudioExtrasDrawer {
             if (voiceSfxOn) Color(0xFF, 0xE6, 0x00) else Color(140, 155, 175)
         )
 
-        // Section Card 5: PERFORMANCE RECORDER (1160..)
+        // Section Card 4B: VOCAL EQUALIZER (3-BAND EQ) (1160..1394)
+        drawSectionCard(dx + 10f, CARD4B_VOCAL_EQ_Y, 380f, CARD4B_VOCAL_EQ_H, "VOCAL EQUALIZER (3-BAND EQ)", Color(0x00, 0xE5, 0xFF)) { ix, iy ->
+            DesktopIcons.drawMicIcon(g2, ix, iy, 12f, Color(0x00, 0xE5, 0xFF))
+        }
+
+        drawButton(
+            "Reset Flat",
+            dx + 286f,
+            CARD4B_VOCAL_EQ_Y + 6f,
+            92f,
+            22f,
+            Color(0x28, 0x38, 0x54),
+            Color(0x14, 0x1E, 0x30),
+            Color(0x00, 0xE5, 0xFF),
+            Color(0x00, 0xE5, 0xFF),
+            10,
+            5f,
+            0f,
+            null
+        )
+
+        val eqPreset = midiPlayer.micFxEngine.vocalEqPreset
+        val eqPresetColor = when (eqPreset) {
+            DesktopVocalEqPreset.FLAT -> Color(165, 180, 200)
+            DesktopVocalEqPreset.WARM -> Color(0xFF, 0xB3, 0x00)
+            DesktopVocalEqPreset.BRIGHT -> Color(0x00, 0xF5, 0xFF)
+            DesktopVocalEqPreset.KARAOKE -> Color(0x00, 0xE6, 0x76)
+            DesktopVocalEqPreset.PRESENCE -> Color(0xFF, 0x40, 0x81)
+            DesktopVocalEqPreset.CUSTOM -> Color(0xE0, 0x40, 0xFB)
+        }
+        drawCompactRow(CARD4B_VOCAL_EQ_Y + 34f, "Vocal EQ Preset", eqPreset.displayName.uppercase(Locale.US), eqPresetColor)
+
+        val eqLow = midiPlayer.micFxEngine.vocalEqLowDb.coerceIn(-12f, 12f)
+        drawSliderRow(
+            CARD4B_VOCAL_EQ_Y + 78f,
+            "Vocal Low (120Hz)",
+            formatEqDb(eqLow),
+            ((eqLow + 12f) / 24f).coerceIn(0f, 1f),
+            Color(0xFF, 0xB3, 0x00)
+        )
+
+        val eqMid = midiPlayer.micFxEngine.vocalEqMidDb.coerceIn(-12f, 12f)
+        drawSliderRow(
+            CARD4B_VOCAL_EQ_Y + 128f,
+            "Vocal Mid (1.2kHz)",
+            formatEqDb(eqMid),
+            ((eqMid + 12f) / 24f).coerceIn(0f, 1f),
+            Color(0x00, 0xE6, 0x76)
+        )
+
+        val eqHigh = midiPlayer.micFxEngine.vocalEqHighDb.coerceIn(-12f, 12f)
+        drawSliderRow(
+            CARD4B_VOCAL_EQ_Y + 178f,
+            "Vocal High (4.5kHz)",
+            formatEqDb(eqHigh),
+            ((eqHigh + 12f) / 24f).coerceIn(0f, 1f),
+            Color(0x00, 0xE5, 0xFF)
+        )
+
+        // Section Card 5: PERFORMANCE RECORDER (1404..)
         val recorder = midiPlayer.performanceRecorder
         val recordings = recorder.listRecordings().take(MAX_VISIBLE_RECORDINGS)
         val visibleRows = recordings.size.coerceAtLeast(1)
@@ -190,13 +270,13 @@ object DesktopStageAudioExtrasDrawer {
             "Vocal Recording"
         }
         drawActionRow(
-            1194f,
+            CARD5_RECORDER_Y + 34f,
             recTitle,
             if (isRec) "STOP REC" else "START REC",
             if (isRec) Color(0xFF, 0x52, 0x52) else Color(0x00, 0xE6, 0x76)
         )
 
-        val listStartY = 1238f
+        val listStartY = CARD5_RECORDER_Y + 78f
         if (recordings.isEmpty()) {
             g2.font = Font("Segoe UI", Font.PLAIN, 11)
             g2.color = Color(145, 160, 185)
@@ -277,6 +357,18 @@ object DesktopStageAudioExtrasDrawer {
                 }
             }
         }
+        // Section Card 6: AUDIO OUTPUT DEVICE (Bluetooth / Speaker Routing)
+        val card6Y = computeCard6OutputDeviceY(recorder)
+        drawSectionCard(dx + 10f, card6Y, 380f, CARD6_OUTPUT_DEVICE_H, "AUDIO OUTPUT DEVICE", Color(0x00, 0xE5, 0xFF)) { ix, iy ->
+            DesktopIcons.drawMusicNoteIcon(g2, ix, iy, 12f, Color(0x00, 0xE5, 0xFF))
+        }
+
+        val selectedOut = stageSettings.audioOutputDeviceName.trim()
+        val routeLabel = if (selectedOut.isEmpty()) "AUTO (System)" else selectedOut.take(18)
+        drawCompactRow(card6Y + 34f, "Output Route", routeLabel, Color(0x00, 0xF5, 0xA0))
+
+        val activeOut = midiPlayer.getActiveOutputDeviceName().ifBlank { "System Default" }
+        drawActionRow(card6Y + 78f, "Active Speaker", activeOut.take(20), Color(0x00, 0xE5, 0xFF))
     }
 
     fun handleAudioExtrasClick(
@@ -337,9 +429,61 @@ object DesktopStageAudioExtrasDrawer {
             return true
         }
 
+        // Card 4B: VOCAL EQUALIZER (3-BAND EQ)
+        val card4bY = CARD4B_VOCAL_EQ_Y.toInt()
+        // Header Reset Flat button (Y ~ 1160..1190, X ~ 286..382)
+        if (cy in card4bY..(card4bY + 30) && x in 286..382) {
+            midiPlayer.resetVocalEq()
+            updateSettings {
+                it.copy(
+                    vocalEqPreset = DesktopVocalEqPreset.FLAT.name,
+                    vocalEqLowDb = 0.0f,
+                    vocalEqMidDb = 0.0f,
+                    vocalEqHighDb = 0.0f
+                )
+            }
+            return true
+        }
+        // Row: Vocal EQ Preset Stepper (Y ~ 1194..1232)
+        val eqPresetRowY = card4bY + 34
+        if (cy in eqPresetRowY..(eqPresetRowY + 38) && (isLeft || isRight || isAction)) {
+            val presets = DesktopVocalEqPreset.selectablePresets
+            val curIdx = presets.indexOf(midiPlayer.micFxEngine.vocalEqPreset).let { if (it >= 0) it else 0 }
+            val newIdx = if (isLeft) (curIdx - 1 + presets.size) % presets.size else (curIdx + 1) % presets.size
+            val nextEqPreset = midiPlayer.setVocalEqPreset(presets[newIdx])
+            updateSettings {
+                it.copy(
+                    vocalEqPreset = nextEqPreset.name,
+                    vocalEqLowDb = nextEqPreset.lowDb,
+                    vocalEqMidDb = nextEqPreset.midDb,
+                    vocalEqHighDb = nextEqPreset.highDb
+                )
+            }
+            return true
+        }
+        // Row: Vocal Low EQ Slider (Y ~ 1238..1282)
+        val eqLowRowY = card4bY + 78
+        if (cy in eqLowRowY..(eqLowRowY + 44) && x in 24..376) {
+            onStartSliderDrag("VOCAL_EQ_LOW", x)
+            return true
+        }
+        // Row: Vocal Mid EQ Slider (Y ~ 1288..1332)
+        val eqMidRowY = card4bY + 128
+        if (cy in eqMidRowY..(eqMidRowY + 44) && x in 24..376) {
+            onStartSliderDrag("VOCAL_EQ_MID", x)
+            return true
+        }
+        // Row: Vocal High EQ Slider (Y ~ 1338..1382)
+        val eqHighRowY = card4bY + 178
+        if (cy in eqHighRowY..(eqHighRowY + 44) && x in 24..376) {
+            onStartSliderDrag("VOCAL_EQ_HIGH", x)
+            return true
+        }
+
         // Card 5: PERFORMANCE RECORDER
-        // Header Open Folder button (Y ~ 1160..1190, X ~ 286..382)
-        if (cy in 1160..1190 && x in 286..382) {
+        val card5Y = CARD5_RECORDER_Y.toInt()
+        // Header Open Folder button (Y ~ 1404..1434, X ~ 286..382)
+        if (cy in card5Y..(card5Y + 30) && x in 286..382) {
             val opened = midiPlayer.performanceRecorder.openRecordingsFolder()
             midiPlayer.showHudMessage(
                 if (opened) "OPENED RECORDINGS FOLDER" else "RECORDINGS: ${midiPlayer.performanceRecorder.getRecordingsDir().absolutePath}"
@@ -347,16 +491,17 @@ object DesktopStageAudioExtrasDrawer {
             onRenderNeeded()
             return true
         }
-        // Row 6: Start / Stop Recording (Y ~ 1194..1232)
-        if (cy in 1194..1232 && (isLeft || isRight || isAction)) {
+        // Row: Start / Stop Recording (Y ~ 1438..1476)
+        val recActionY = card5Y + 34
+        if (cy in recActionY..(recActionY + 38) && (isLeft || isRight || isAction)) {
             midiPlayer.toggleRecording()
             onRenderNeeded()
             return true
         }
 
-        // Recording List rows (Y ~ 1238 onwards, stride 42)
+        // Recording List rows (Y ~ 1482 onwards, stride 42)
         val recordings = midiPlayer.performanceRecorder.listRecordings().take(MAX_VISIBLE_RECORDINGS)
-        val listStartY = 1238
+        val listStartY = card5Y + 78
         for (i in recordings.indices) {
             val ry = listStartY + (i * 42)
             if (cy in ry..(ry + 38)) {
@@ -381,6 +526,25 @@ object DesktopStageAudioExtrasDrawer {
                     return true
                 }
             }
+        }
+
+        // Card 6: AUDIO OUTPUT DEVICE
+        val card6Y = computeCard6OutputDeviceY(midiPlayer.performanceRecorder).toInt()
+        val routeRowY = card6Y + 34
+        val activeRowY = card6Y + 78
+        if (cy in routeRowY..(routeRowY + 38) && (isLeft || isRight || isAction)) {
+            val dir = if (isLeft) -1 else 1
+            val nextDevice = midiPlayer.cycleAudioOutputDevice(dir)
+            updateSettings { it.copy(audioOutputDeviceName = nextDevice) }
+            onRenderNeeded()
+            return true
+        }
+        if (cy in activeRowY..(activeRowY + 38) && isAction) {
+            java.util.concurrent.CompletableFuture.runAsync {
+                midiPlayer.restartAudioStream()
+                javax.swing.SwingUtilities.invokeLater { onRenderNeeded() }
+            }
+            return true
         }
         return false
     }

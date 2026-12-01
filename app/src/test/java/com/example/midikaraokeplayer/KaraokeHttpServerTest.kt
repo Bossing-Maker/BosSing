@@ -12,7 +12,9 @@ import org.junit.Before
 import org.junit.Test
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
+import java.nio.charset.StandardCharsets
 
 class KaraokeHttpServerTest {
 
@@ -1599,6 +1601,371 @@ class KaraokeHttpServerTest {
 
         assertFalse("html CSS must not contain overflow-x: clip or hidden", htmlRuleMatch.contains("overflow"))
         assertFalse("body CSS must not contain overflow-x: clip or hidden", bodyRuleMatch.contains("overflow"))
+    }
+
+    @Test
+    fun testRejectsOversizedHeadersWith431() {
+        val s = server ?: return
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val bigHeader = "X-Pad: " + "A".repeat(70_000) + "\r\n"
+            val req = "GET /api/status HTTP/1.1\r\nHost: localhost\r\n$bigHeader\r\n"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Expected 431 status, got: $statusLine", statusLine.startsWith("HTTP/1.1 431"))
+        }
+    }
+
+    @Test
+    fun testRejectsOversizedAndNegativeContentLength() {
+        val s = server ?: return
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val req = "POST /api/reserve HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Expected 413 status, got: $statusLine", statusLine.startsWith("HTTP/1.1 413"))
+        }
+
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val req = "POST /api/reserve HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Expected 400 status, got: $statusLine", statusLine.startsWith("HTTP/1.1 400"))
+        }
+    }
+
+    @Test
+    fun testJsonResponsesEscapeQuotesAndBackslashes() {
+        val customServer = KaraokeHttpServer(
+            port = 0,
+            getStatus = {
+                KaraokeHttpServer.ServerStatus(
+                    isPlaying = false,
+                    currentSongTitle = "Test",
+                    currentKey = 0,
+                    currentTempo = 0,
+                    queueCount = 0,
+                    queuedSongTitles = emptyList()
+                )
+            },
+            searchSongs = { emptyList() },
+            onReserveSong = { _, _ -> true },
+            onControlAction = { },
+            getSoundboardList = { listOf("""air"horn\1""") }
+        )
+        customServer.start()
+        try {
+            val sbUrl = URL("http://127.0.0.1:${customServer.activePort}/api/soundboard/list")
+            val sbConn = sbUrl.openConnection() as HttpURLConnection
+            assertEquals(200, sbConn.responseCode)
+            val sbJson = sbConn.inputStream.bufferedReader().use { it.readText() }
+            assertTrue("Soundboard list JSON must escape quotes/backslashes: $sbJson", sbJson.contains("""air\"horn\\1"""))
+            org.json.JSONObject(sbJson) // Must parse as valid JSON
+
+            val checkInUrl = URL("http://127.0.0.1:${customServer.activePort}/api/checkin")
+            val checkInConn = (checkInUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(checkInConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"singerName":"Boss\\Singer","avatar":"🎤"}""")
+            }
+            assertEquals(200, checkInConn.responseCode)
+            val checkInJson = checkInConn.inputStream.bufferedReader().use { it.readText() }
+            assertTrue("Check-in response must escape backslash: $checkInJson", checkInJson.contains("""Boss\\Singer"""))
+            val parsedCheckIn = org.json.JSONObject(checkInJson) // Must parse as valid JSON
+            assertTrue(parsedCheckIn.getBoolean("success"))
+            assertTrue(parsedCheckIn.getString("message").contains("""Boss\Singer"""))
+        } finally {
+            customServer.stop()
+        }
+    }
+
+    @Test
+    fun testResetLeaderboardRequiresAdminWhenPasswordConfigured() {
+        var resetCalled = false
+        val customServer = KaraokeHttpServer(
+            port = 0,
+            getStatus = {
+                KaraokeHttpServer.ServerStatus(
+                    isPlaying = false,
+                    currentSongTitle = "",
+                    currentKey = 0,
+                    currentTempo = 0,
+                    queueCount = 0,
+                    queuedSongTitles = emptyList()
+                )
+            },
+            searchSongs = { emptyList() },
+            onReserveSong = { _, _, _ -> true },
+            onControlAction = {},
+            getAdminPassword = { "BosSingAdmin" },
+            onResetLeaderboard = { resetCalled = true }
+        )
+        customServer.start()
+        try {
+            val resetUrl = URL("http://127.0.0.1:${customServer.activePort}/api/leaderboard/reset")
+
+            // 1. Missing adminKey -> 403 Forbidden
+            val noKeyConn = (resetUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+            }
+            assertEquals(403, noKeyConn.responseCode)
+            assertFalse(resetCalled)
+
+            // 2. Wrong adminKey -> 403 Forbidden
+            val badKeyConn = (resetUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(badKeyConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"adminKey":"WrongPass"}""")
+            }
+            assertEquals(403, badKeyConn.responseCode)
+            assertFalse(resetCalled)
+
+            // 3. Valid adminKey -> 200 OK
+            val okConn = (resetUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(okConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"adminKey":"BosSingAdmin"}""")
+            }
+            assertEquals(200, okConn.responseCode)
+            assertTrue(resetCalled)
+        } finally {
+            customServer.stop()
+        }
+    }
+
+    @Test
+    fun testRemoveQueueBlankSingerDeniedWhenAdminPasswordConfigured() {
+        var controlCalled = false
+        val customServer = KaraokeHttpServer(
+            port = 0,
+            getStatus = {
+                KaraokeHttpServer.ServerStatus(
+                    isPlaying = false,
+                    currentSongTitle = "",
+                    currentKey = 0,
+                    currentTempo = 0,
+                    queueCount = 1,
+                    queuedSongTitles = listOf("My Way"),
+                    queuedSongs = listOf(
+                        KaraokeHttpServer.QueuedSongInfo(
+                            index = 0,
+                            title = "My Way",
+                            artist = "Frank Sinatra",
+                            songNumber = 1001,
+                            singerName = "Owner Singer"
+                        )
+                    )
+                )
+            },
+            searchSongs = { emptyList() },
+            onReserveSong = { _, _, _ -> true },
+            onControlAction = { controlCalled = true },
+            getAdminPassword = { "BosSingAdmin" }
+        )
+        customServer.start()
+        try {
+            val controlUrl = URL("http://127.0.0.1:${customServer.activePort}/api/control")
+            val conn = (controlUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"action":"remove_queue","index":0}""")
+            }
+            assertEquals(403, conn.responseCode)
+            assertFalse(controlCalled)
+        } finally {
+            customServer.stop()
+        }
+    }
+
+    @Test
+    fun testCrossOriginPostBlockedWith403() {
+        val s = server ?: return
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val body = """{"action":"play"}"""
+            val req = "POST /api/control HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:${s.activePort}\r\n" +
+                "Origin: https://evil.example.com\r\n" +
+                "Content-Length: ${body.length}\r\n\r\n$body"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Cross-origin POST should be rejected with 403, got: $statusLine", statusLine.startsWith("HTTP/1.1 403"))
+        }
+
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val body = """{"action":"play"}"""
+            val req = "POST /api/control HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:${s.activePort}\r\n" +
+                "Origin: http://127.0.0.1:${s.activePort}\r\n" +
+                "Content-Length: ${body.length}\r\n\r\n$body"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Same-origin POST should succeed with 200, got: $statusLine", statusLine.startsWith("HTTP/1.1 200"))
+        }
+
+        Socket("127.0.0.1", s.activePort).use { socket ->
+            socket.soTimeout = 3000
+            val body = """{"action":"play"}"""
+            val req = "POST /api/control HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:${s.activePort}\r\n" +
+                "Origin: null\r\n" +
+                "Content-Length: ${body.length}\r\n\r\n$body"
+            socket.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
+            socket.getOutputStream().flush()
+
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: ""
+            assertTrue("Opaque null Origin POST should be rejected with 403, got: $statusLine", statusLine.startsWith("HTTP/1.1 403"))
+        }
+    }
+
+    @Test
+    fun testAdminVerifyRateLimit429AndMixerAuthAndEscapedJson() {
+        val actionsReceived = mutableListOf<String>()
+        var lastGreetingMsg = ""
+        var lastGreetingSender: String? = null
+
+        val customServer = KaraokeHttpServer(
+            port = 0,
+            context = null,
+            getStatus = {
+                KaraokeHttpServer.ServerStatus(false, "", "", 0, 0, 0, emptyList())
+            },
+            searchSongs = { emptyList() },
+            onReserveSong = { _, _, _ -> true },
+            onControlAction = { actionsReceived.add(it) },
+            getAdminPassword = { "BosSingSecret" },
+            onSendGreeting = { msg, sender ->
+                lastGreetingMsg = msg
+                lastGreetingSender = sender
+                true
+            },
+            getSoundBytes = { name -> "sound:$name".toByteArray(StandardCharsets.UTF_8) }
+        )
+        customServer.start()
+        try {
+            val port = customServer.activePort
+
+            // 1. Escaped quotes & backslashes in /api/greeting parsed via JSONObject
+            val greetConn = (URL("http://127.0.0.1:$port/api/greeting").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(greetConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"message":"Happy \"B-Day\"\\Party!","senderName":"DJ \"Ace\""}""")
+            }
+            assertEquals(200, greetConn.responseCode)
+            assertEquals("""Happy "B-Day"\Party!""", lastGreetingMsg)
+            assertEquals("""DJ "Ace"""", lastGreetingSender)
+
+            // 2. Host mixer actions require admin when password is configured
+            val micConn = (URL("http://127.0.0.1:$port/api/control").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(micConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"action":"mic_toggle"}""")
+            }
+            assertEquals(403, micConn.responseCode)
+
+            val micVolConn = (URL("http://127.0.0.1:$port/api/control").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(micVolConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"action":"mic_volume","volume":1.2}""")
+            }
+            assertEquals(403, micVolConn.responseCode)
+
+            // 3. Removing someone else's singer is denied without admin, but self check-in removal is allowed
+            val checkInConn = (URL("http://127.0.0.1:$port/api/checkin").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(checkInConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"singerName":"Alice","avatar":"🎤"}""")
+            }
+            assertEquals(200, checkInConn.responseCode)
+
+            val removeOtherConn = (URL("http://127.0.0.1:$port/api/control").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(removeOtherConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"action":"remove_singer:Bob"}""")
+            }
+            assertEquals(403, removeOtherConn.responseCode)
+
+            val removeSelfConn = (URL("http://127.0.0.1:$port/api/control").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(removeSelfConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"action":"remove_singer:Alice"}""")
+            }
+            assertEquals(200, removeSelfConn.responseCode)
+            assertFalse(actionsReceived.contains("mic_toggle"))
+
+            // 4. Sound path traversal blocked with 404
+            val soundTraversalConn = URL("http://127.0.0.1:$port/api/sound/..%2Fsecret").openConnection() as HttpURLConnection
+            assertEquals(404, soundTraversalConn.responseCode)
+
+            // 5. 5 failed admin verify attempts trigger HTTP 429 Too Many Requests lockout
+            val verifyUrl = URL("http://127.0.0.1:$port/api/admin/verify")
+            repeat(5) {
+                val c = (verifyUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                OutputStreamWriter(c.outputStream, StandardCharsets.UTF_8).use {
+                    it.write("""{"password":"Wrong$it"}""")
+                }
+                assertEquals(200, c.responseCode)
+            }
+
+            val lockedConn = (verifyUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            OutputStreamWriter(lockedConn.outputStream, StandardCharsets.UTF_8).use {
+                it.write("""{"password":"BosSingSecret"}""")
+            }
+            assertEquals(429, lockedConn.responseCode)
+        } finally {
+            customServer.stop()
+        }
     }
 }
 

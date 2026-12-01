@@ -191,6 +191,12 @@ object DesktopRustBridge {
 
     @JvmStatic external fun nativeSetRustAudioVolume(volume: Float): Boolean
 
+    @JvmStatic external fun nativeListRustOutputDevices(): Array<String>?
+
+    @JvmStatic external fun nativeGetActiveRustOutputDevice(): String?
+
+    @JvmStatic external fun nativeSetRustOutputDevice(deviceName: String): Boolean
+
     @JvmStatic external fun nativeLoadRustMidiBytes(midiBytes: ByteArray): Boolean
 
     @JvmStatic external fun nativePlayRustSequencer(): Boolean
@@ -312,6 +318,27 @@ object DesktopRustBridge {
     fun setRustAudioVolume(volume: Float): Boolean {
         if (!isRustLoaded) return false
         return runCatching { nativeSetRustAudioVolume(volume) }.getOrDefault(false)
+    }
+
+    fun listRustOutputDevices(): List<String> {
+        if (!isRustLoaded) return emptyList()
+        return runCatching {
+            nativeListRustOutputDevices()
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.distinct()
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    fun getActiveRustOutputDevice(): String {
+        if (!isRustLoaded) return ""
+        return runCatching { nativeGetActiveRustOutputDevice()?.trim().orEmpty() }.getOrDefault("")
+    }
+
+    fun setRustOutputDevice(deviceName: String): Boolean {
+        if (!isRustLoaded) return false
+        return runCatching { nativeSetRustOutputDevice(deviceName.trim()) }.getOrDefault(false)
     }
 
     fun loadRustMidiBytes(midiBytes: ByteArray): Boolean {
