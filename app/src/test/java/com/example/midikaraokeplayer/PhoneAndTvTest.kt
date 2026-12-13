@@ -92,7 +92,10 @@ class PhoneAndTvTest {
 
     @Test
     fun testManifestLeanbackAndTouchscreenCompatibility() {
-        val manifestFile = File("E:/MidiKaraokePlayer/app/src/main/AndroidManifest.xml")
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.exists() } ?: File("src/main/AndroidManifest.xml")
         assertTrue("AndroidManifest.xml should exist", manifestFile.exists())
 
         val manifestContent = manifestFile.readText()

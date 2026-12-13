@@ -517,7 +517,9 @@ class DesktopBlobSongLibraryRepository @JvmOverloads constructor(
             dirsToScan.add(File("E:/BosSingKaraokePC/Assets/UserSongs"))
             dirsToScan.add(File("C:/Program Files/SongHub/assets/songs"))
             if (java.lang.Boolean.getBoolean("bossing.scan.dev.dirs")) {
-                dirsToScan.add(File("E:/MidiKaraokeDataCreator/midi"))
+                System.getenv("BOSSING_DEV_MIDI_DIR")?.takeIf { it.isNotBlank() }?.let {
+                    dirsToScan.add(File(it))
+                }
             }
         }
 

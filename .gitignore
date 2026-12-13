@@ -1,12 +1,7 @@
 *.iml
 .gradle
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+.idea/
 .DS_Store
 build/
 **/build/
@@ -15,6 +10,28 @@ build/
 .externalNativeBuild
 .cxx
 local.properties
+
+# Environment, cloud & secret files (never commit to git)
+.env
+.env.*
+.dev.vars
+.wrangler/
+node_modules/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Runtime databases, backups & local scratch files
+*.bak
+*.bak*
+*.db
+!**/src/test/resources/*.db
+*.db-shm
+*.db-wal
+*.db-journal
+/TestPlayRealMidi.java
+/sc.png
 
 # Build artifacts
 *.apk

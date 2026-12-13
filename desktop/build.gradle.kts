@@ -247,7 +247,9 @@ object DesktopRuntimeResolver {
 
         candidateSources.add(Pair("System JDK 17 (C:/Program Files/Java/jdk-17)", File("C:/Program Files/Java/jdk-17")))
         candidateSources.add(Pair("Android Studio Default JBR (C:/Program Files/Android/Android Studio/jbr)", File("C:/Program Files/Android/Android Studio/jbr")))
-        candidateSources.add(Pair("Android Studio JBR (E:/Android Studio/jbr)", File("E:/Android Studio/jbr")))
+        System.getenv("ANDROID_STUDIO_JBR")?.takeIf { it.isNotBlank() }?.let { jbrPath ->
+            candidateSources.add(Pair("ANDROID_STUDIO_JBR environment variable", File(jbrPath)))
+        }
 
         val diagnostics = mutableListOf<String>()
 

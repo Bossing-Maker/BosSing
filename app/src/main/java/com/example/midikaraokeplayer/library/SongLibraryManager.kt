@@ -682,7 +682,9 @@ class SongLibraryManager(private val context: Context) {
             list.add(File(root, "Karaoke/Data"))
             list.add(File(root, "Download"))
         }
-        list.add(File("E:/MidiKaraokeDataCreator/output"))
+        System.getenv("BOSSING_DATA_CREATOR_OUT")?.takeIf { it.isNotBlank() }?.let {
+            list.add(File(it))
+        }
         return list.distinctBy { it.absolutePath }
     }
 

@@ -458,7 +458,7 @@ class DesktopCoreEngineTest {
         val candidates = listOf(
             File("build/install/desktop/Assets"),
             File("desktop/build/install/desktop/Assets"),
-            File("E:/MidiKaraokePlayer/desktop/build/install/desktop/Assets"),
+            File("../desktop/build/install/desktop/Assets"),
             File("E:/BosSingKaraokePC/Assets")
         )
         return candidates.firstOrNull { dir ->
@@ -1843,7 +1843,7 @@ class DesktopCoreEngineTest {
             )
 
             // 3. Verify Packaged Distribution Artifacts (Tasks 3, 4, 5, 7)
-            val projectRoot = File("E:/MidiKaraokePlayer")
+            val projectRoot = if (File("desktop/build.gradle.kts").exists()) File(".") else File("..")
             val distRoot = File(projectRoot, "desktop/build/install/desktop")
             if (distRoot.exists()) {
                 // 3a. Verify bundled runtime is Java 17 (Task 4)
@@ -1903,7 +1903,7 @@ class DesktopCoreEngineTest {
 
     @Test
     fun testPhase42PortableReleaseStagingAndEndToEndSmokeTest() {
-        val projectRoot = File("E:/MidiKaraokePlayer")
+        val projectRoot = if (File("desktop/build.gradle.kts").exists()) File(".") else File("..")
         val sourceDistDir = File(projectRoot, "desktop/build/install/desktop")
         org.junit.Assume.assumeTrue("Source distribution must exist", sourceDistDir.exists() && sourceDistDir.isDirectory)
 
@@ -2378,7 +2378,7 @@ class DesktopCoreEngineTest {
 
     @Test
     fun testPhase43FinalPortablePackageCreationAndArchiveVerification() {
-        val projectRoot = File("E:/MidiKaraokePlayer")
+        val projectRoot = if (File("desktop/build.gradle.kts").exists()) File(".") else File("..")
         val stagingDir = File(projectRoot, "release_staging/BosSingKaraokePC")
         org.junit.Assume.assumeTrue("Verified Phase 4.2 staging directory must exist", stagingDir.exists() && stagingDir.isDirectory)
 
@@ -2659,7 +2659,7 @@ class DesktopCoreEngineTest {
 
     @Test
     fun testPhase43aFinalPackageIntegrityCompletion() {
-        val projectRoot = File("E:/MidiKaraokePlayer")
+        val projectRoot = if (File("desktop/build.gradle.kts").exists()) File(".") else File("..")
         val stagingDir = File(projectRoot, "release_staging/BosSingKaraokePC")
         val verificationDir = File(projectRoot, "release_verification/BosSingKaraokePC")
         val releasePackagesDir = File(projectRoot, "release_packages")
@@ -6692,8 +6692,9 @@ class DesktopCoreEngineTest {
             val candidateDirs = com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.getCandidateDirectories()
             assertTrue("Candidate DLL directories must include libs/x64", candidateDirs.any { it.path.replace('\\', '/').contains("libs/x64") })
 
-            val hasLocalWin64Dlls = File("E:/MidiKaraokePlayer/desktop/libs/x64/bass.dll").isFile &&
-                File("E:/MidiKaraokePlayer/desktop/libs/x64/bassmidi.dll").isFile
+            val libsRoot = if (File("libs/x64").exists()) File("libs/x64") else File("desktop/libs/x64")
+            val hasLocalWin64Dlls = File(libsRoot, "bass.dll").isFile &&
+                File(libsRoot, "bassmidi.dll").isFile
             if (hasLocalWin64Dlls) {
                 assertTrue(
                     "DesktopBassNative.isAvailable must be true when bass.dll & bassmidi.dll exist (${com.example.midikaraokeplayer.desktop.bridge.DesktopBassNative.lastLoadError})",

@@ -46,6 +46,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GDRIVE_SONG_PACK_ID: ${{ secrets.GDRIVE_SONG_PACK_ID }}
         run: ./gradlew assembleRelease --stacktrace
 
       - name: Upload APK Artifact

@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import com.example.midikaraokeplayer.BuildConfig
 import java.io.File
 
 /**
@@ -24,15 +25,16 @@ object GDriveDownloaderManager {
     private const val TAG = "GDriveDownloader"
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Default configurable Google Drive File ID & Direct Download URL
+    // Configurable Google Drive File ID injected via BuildConfig (local.properties or GDRIVE_SONG_PACK_ID env var)
     @Volatile
-    var gDriveFileId: String = ""
+    var gDriveFileId: String = BuildConfig.GDRIVE_SONG_PACK_ID.trim()
         set(value) {
             field = value.trim()
         }
 
     fun getDirectDownloadUrl(fileId: String = gDriveFileId): String {
-        val cleanId = fileId.trim().ifEmpty { "" }
+        val cleanId = fileId.trim().ifEmpty { BuildConfig.GDRIVE_SONG_PACK_ID.trim() }
+        if (cleanId.isEmpty()) return ""
         return "https://drive.usercontent.google.com/download?id=$cleanId&export=download&confirm=t"
     }
 
@@ -45,6 +47,10 @@ object GDriveDownloaderManager {
                 ?: return -1L
 
             val downloadUrl = getDirectDownloadUrl(fileId)
+            if (downloadUrl.isBlank()) {
+                Log.w(TAG, "GDRIVE_SONG_PACK_ID is not configured; skipping native download.")
+                return -1L
+            }
             val request = DownloadManager.Request(Uri.parse(downloadUrl)).apply {
                 setTitle("BosSing Karaoke 48k Song Pack")
                 setDescription("Downloading BosSing master songs.blob & soundbanks...")
@@ -391,6 +397,10 @@ object GDriveDownloaderManager {
         onProgress: (bytesRead: Long, totalBytes: Long, percent: Int) -> Unit
     ): File? {
         val downloadUrl = getDirectDownloadUrl(fileId)
+        if (downloadUrl.isBlank()) {
+            Log.w(TAG, "GDRIVE_SONG_PACK_ID is not configured; skipping direct download.")
+            return null
+        }
         val targetFile = getWritableDownloadFile(context, "BosSing.zip")
         var activeConnection: java.net.HttpURLConnection? = null
         var downloadSucceeded = false

@@ -1,7 +1,23 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
+
+val localProps = Properties().apply {
+    val propFile = rootProject.file("local.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+val gdriveSongPackId = (
+    localProps.getProperty("GDRIVE_SONG_PACK_ID")
+        ?: findProperty("GDRIVE_SONG_PACK_ID")?.toString()
+        ?: System.getenv("GDRIVE_SONG_PACK_ID")
+        ?: ""
+).trim().replace("\\", "\\\\").replace("\"", "\\\"")
 
 android {
     namespace = "com.example.midikaraokeplayer"
@@ -15,6 +31,7 @@ android {
         targetSdk = 37
         versionCode = 3
         versionName = "1.0.3"
+        buildConfigField("String", "GDRIVE_SONG_PACK_ID", "\"$gdriveSongPackId\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -67,6 +84,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     androidResources {
         noCompress += listOf("mp4", "sf2")
@@ -226,8 +244,12 @@ val launchDebug = tasks.register<Exec>("launchDebug") {
     description = "Automatically launches MainActivity on connected Android devices after installDebug"
     isIgnoreExitValue = true
 
-    val adbFile = File("E:/Android/Sdk/platform-tools/adb.exe")
-    val adbCmd = if (adbFile.exists()) adbFile.absolutePath else "adb"
+    val sdkRoot = localProps.getProperty("sdk.dir")
+        ?: System.getenv("ANDROID_HOME")
+        ?: System.getenv("ANDROID_SDK_ROOT")
+        ?: System.getenv("LOCALAPPDATA")?.let { "$it/Android/Sdk" }
+    val adbFile = sdkRoot?.let { File(it, "platform-tools/adb.exe") }
+    val adbCmd = if (adbFile != null && adbFile.exists()) adbFile.absolutePath else "adb"
 
     commandLine(
         "powershell",

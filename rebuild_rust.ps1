@@ -12,9 +12,32 @@ if (-not $projectRoot) {
     $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 }
 
-# Android NDK configuration
-$ndkPath = "E:\Android\Sdk\ndk\28.2.13676358"
-if (Test-Path $ndkPath) {
+# Android NDK configuration (resolve from env vars or local.properties without hardcoded machine paths)
+$ndkPath = @($env:ANDROID_NDK_HOME, $env:NDK_HOME) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $ndkPath) {
+    $sdkRoots = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA "Android\Sdk"))
+    $localPropsFile = Join-Path $projectRoot "local.properties"
+    if (Test-Path $localPropsFile) {
+        Get-Content $localPropsFile | ForEach-Object {
+            if ($_ -match '^\s*ndk\.dir\s*=\s*(.+)$') {
+                $p = ($Matches[1].Trim() -replace '\\:', ':' -replace '\\\\', '\')
+                if (Test-Path $p) { $ndkPath = $p }
+            } elseif ($_ -match '^\s*sdk\.dir\s*=\s*(.+)$') {
+                $sdkRoots = @(($Matches[1].Trim() -replace '\\:', ':' -replace '\\\\', '\')) + $sdkRoots
+            }
+        }
+    }
+    if (-not $ndkPath) {
+        foreach ($sdk in ($sdkRoots | Where-Object { $_ -and (Test-Path $_) })) {
+            $ndkDir = Join-Path $sdk "ndk"
+            if (Test-Path $ndkDir) {
+                $latest = Get-ChildItem -Path $ndkDir -Directory | Sort-Object Name -Descending | Select-Object -First 1
+                if ($latest) { $ndkPath = $latest.FullName; break }
+            }
+        }
+    }
+}
+if ($ndkPath -and (Test-Path $ndkPath)) {
     $env:ANDROID_NDK_HOME = $ndkPath
     $env:NDK_HOME = $ndkPath
 }

@@ -142,8 +142,9 @@ class CustomBlobLibraryReaderTest {
 
     @Test
     fun testRealCustomLibraryIfPresent() {
-        val indexFile = File("E:/MidiKaraokeDataCreator/output/songs.idx")
-        val blobFile = File("E:/MidiKaraokeDataCreator/output/songs.blob")
+        val outDir = System.getenv("BOSSING_DATA_CREATOR_OUT")?.takeIf { it.isNotBlank() } ?: return
+        val indexFile = File(outDir, "songs.idx")
+        val blobFile = File(outDir, "songs.blob")
 
         if (!indexFile.exists() || !blobFile.exists()) {
             println("Skipping real custom library test: files not found at ${indexFile.absolutePath}")
